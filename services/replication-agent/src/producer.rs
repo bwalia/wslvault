@@ -226,7 +226,11 @@ mod tests {
             url,
             ..Default::default()
         };
-        DbPool::connect(&config).await.ok()
+        Some(
+            DbPool::connect(&config)
+                .await
+                .expect("DATABASE_URL is set but unreachable"),
+        )
     }
 
     async fn page(pool: &DbPool, after: (i64, i64), marker: &str) -> Vec<String> {

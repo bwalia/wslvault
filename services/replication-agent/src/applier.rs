@@ -880,9 +880,9 @@ mod tests {
             url,
             ..Default::default()
         };
-        let Ok(pool) = DbPool::connect(&config).await else {
-            return;
-        };
+        let pool = DbPool::connect(&config)
+            .await
+            .expect("DATABASE_URL is set but unreachable");
         let db = pool.inner();
         let tenant = uuid::Uuid::now_v7();
         sqlx::query(
@@ -962,9 +962,9 @@ mod api_key_mfa_tests {
             url,
             ..Default::default()
         };
-        let Ok(pool) = DbPool::connect(&config).await else {
-            return;
-        };
+        let pool = DbPool::connect(&config)
+            .await
+            .expect("DATABASE_URL is set but unreachable");
         let db = pool.inner();
         let tenant = uuid::Uuid::now_v7();
         let key = uuid::Uuid::now_v7();
