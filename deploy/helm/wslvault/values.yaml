@@ -231,7 +231,6 @@ edgeIngress:
     - { path: /v1/tenants, component: identity-service, port: 8082 }
     - { path: /v1/api-keys, component: identity-service, port: 8082 }
     - { path: /v1/quotas, component: identity-service, port: 8082 }
-    - { path: /scim, component: identity-service, port: 8082 }
     - { path: /v1/secret, component: secret-engine, port: 8081 }
     # HashiCorp Vault KV v2 compatibility mount (services/secret-engine/src/kv2.rs).
     # This is what the External Secrets Operator talks to: `path: kv` in its

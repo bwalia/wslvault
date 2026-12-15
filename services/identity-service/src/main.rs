@@ -221,7 +221,6 @@ async fn main() -> Result<(), anyhow::Error> {
     let principal_store = PrincipalStore::new();
     // Clone before `principal_store` is moved into `IdentityServiceImpl` so
     // the SCIM handlers can share the same store for principal provisioning.
-    let principal_store_for_scim = principal_store.clone();
 
     // Build the optional mTLS manager when mTLS authentication is enabled.
     let mtls_manager: Option<Arc<MtlsManager>> = if config.mtls_enabled {
@@ -572,26 +571,6 @@ async fn main() -> Result<(), anyhow::Error> {
         challenges: mfa::ChallengeStore::new(),
     };
 
-    // Construct the SCIM shared state.  When DATABASE_URL is set, use
-    // PostgreSQL for durable SCIM persistence; otherwise fall back to the
-    // in-memory store (suitable for tests and single-instance dev).
-    let scim_state = match std::env::var("DATABASE_URL") {
-        Ok(database_url) if !database_url.is_empty() => {
-            info!("SCIM: connecting to PostgreSQL for persistent storage");
-            let scim_pool = sqlx::postgres::PgPoolOptions::new()
-                .max_connections(5)
-                .connect(&database_url)
-                .await
-                .map_err(|e| anyhow::anyhow!("failed to connect to PostgreSQL for SCIM: {e}"))?;
-            let pg_store = scim::scim_store::PgScimStore::new(scim_pool);
-            scim::ScimState::with_store(std::sync::Arc::new(pg_store), principal_store_for_scim)
-        }
-        _ => {
-            warn!("SCIM: DATABASE_URL not set; using in-memory store (data lost on restart)");
-            scim::ScimState::new(principal_store_for_scim)
-        }
-    };
-
     // Build the quota management state.  Requires DATABASE_URL for the
     // PostgreSQL-backed tenant_quotas table; falls back to None (endpoints
     // return 503) when no database is configured.
@@ -743,19 +722,20 @@ async fn main() -> Result<(), anyhow::Error> {
     // probes and the Swagger docs are intentionally left open.
     // Fold optional auth-method routers into the protected route set.
     // Each is `Option<Router>` — absent when the feature is not configured.
-    let mut protected_routes: Router = tenant_handlers::router(tenant_store, admin_auth.clone())
-        .merge(api_keys::router(api_key_state, admin_auth.clone()))
-        // Quotas and SCIM are platform administration. They relied on the
-        // gateway secret alone, which is unset in Helm, so both were open to
-        // anyone who could reach the service.
-        .merge(
-            quota_handlers::router(quota_state)
-                .merge(scim::router().with_state(scim_state))
-                .layer(axum::middleware::from_fn_with_state(
-                    admin_auth.clone(),
-                    api_keys::require_admin,
-                )),
-        );
+    let mut protected_routes: Router =
+        tenant_handlers::router(tenant_store, admin_auth.clone())
+            .merge(api_keys::router(api_key_state, admin_auth.clone()))
+            // Quotas are platform administration. They relied on the gateway
+            // secret alone, which is unset in Helm, so they were open to anyone
+            // who could reach the service.
+            //
+            // SCIM is not served. It stored users and groups, but nothing that
+            // issues tokens read them, so an IdP's group assignments granted
+            // nothing while the endpoints answered as if they had. It stays off
+            // until group membership feeds API-key policies.
+            .merge(quota_handlers::router(quota_state).layer(
+                axum::middleware::from_fn_with_state(admin_auth.clone(), api_keys::require_admin),
+            ));
 
     // Tenant invitations. Needs a database: an invitation is a durable,
     // single-use record, and an in-memory one would be silently forgotten on
