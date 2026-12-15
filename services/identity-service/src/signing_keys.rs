@@ -68,6 +68,18 @@ pub struct Jwk {
     pub kid: String,
     /// base64url-unpadded public key.
     pub x: String,
+    /// Tenant this key signs for, or `system` for the superuser key. Verifiers
+    /// check it with `wslvault_core::auth::key_may_sign`.
+    #[serde(rename = "wslv_owner")]
+    pub owner: String,
+}
+
+/// The `wslv_owner` label for a key owned by `tenant_id` (`None` = system key).
+fn owner_label(tenant_id: Option<Uuid>) -> String {
+    tenant_id.map_or_else(
+        || wslvault_core::auth::SYSTEM_KEY_OWNER.to_string(),
+        |t| t.to_string(),
+    )
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -83,8 +95,8 @@ pub struct SigningKeys {
     /// kid → decoded private key, so the crypto-service is consulted once per
     /// key per process rather than once per token.
     cache: Arc<RwLock<HashMap<String, Arc<Vec<u8>>>>>,
-    /// kid → public key, for verifying tokens this service issued.
-    public_cache: Arc<RwLock<HashMap<String, Vec<u8>>>>,
+    /// kid → (public key, owner label), for verifying tokens this service issued.
+    public_cache: Arc<RwLock<HashMap<String, (Vec<u8>, String)>>>,
 }
 
 impl SigningKeys {
@@ -145,7 +157,7 @@ impl SigningKeys {
             .kid
             .ok_or_else(|| "EdDSA token carries no kid".to_string())?;
 
-        let public_key = self.public_key_for(&kid).await?;
+        let (public_key, owner) = self.public_key_for(&kid).await?;
 
         // Issuer and audience are validated by the caller's own TokenManager
         // config where it matters; here the signature and expiry are what
@@ -153,18 +165,22 @@ impl SigningKeys {
         let mut validation = Validation::new(Algorithm::EdDSA);
         validation.validate_aud = false;
 
-        decode::<crate::token::TokenClaims>(
+        let claims = decode::<crate::token::TokenClaims>(
             token,
             &DecodingKey::from_ed_der(&public_key),
             &validation,
         )
         .map(|d| d.claims)
-        .map_err(|e| format!("invalid token: {e}"))
+        .map_err(|e| format!("invalid token: {e}"))?;
+        if !wslvault_core::auth::key_may_sign(Some(&owner), &claims.tenant_id, claims.superuser) {
+            return Err(format!("key {kid:?} is not allowed to sign this token"));
+        }
+        Ok(claims)
     }
 
     /// Public key for a `kid`, cached. Keys are immutable per `kid`, so a hit
     /// never needs invalidating.
-    async fn public_key_for(&self, kid: &str) -> Result<Vec<u8>, String> {
+    async fn public_key_for(&self, kid: &str) -> Result<(Vec<u8>, String), String> {
         if let Some(hit) = self.public_cache.read().await.get(kid) {
             return Ok(hit.clone());
         }
@@ -181,11 +197,12 @@ impl SigningKeys {
             return Err("stored public key is not an Ed25519 key".to_string());
         }
 
+        let entry = (raw, owner_label(record.tenant_id));
         self.public_cache
             .write()
             .await
-            .insert(kid.to_string(), raw.clone());
-        Ok(raw)
+            .insert(kid.to_string(), entry.clone());
+        Ok(entry)
     }
 
     /// Public keys for every signature a live token might carry.
@@ -201,6 +218,7 @@ impl SigningKeys {
                     crv: "Ed25519",
                     alg: "EdDSA",
                     use_: "sig",
+                    owner: owner_label(r.tenant_id),
                     kid: r.kid,
                     x: r.public_key,
                 })
