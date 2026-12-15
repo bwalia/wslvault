@@ -56,6 +56,13 @@ spec:
               containerPort: {{ .Values.pkiEngine.httpPort }}
               protocol: TCP
           env:
+            # policy-engine refuses gRPC calls without it once it is set.
+            - name: VAULT_INTERNAL_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "wslvault.internalTokenSecretName" . }}
+                  key: {{ include "wslvault.internalTokenSecretKey" . }}
+                  optional: true
             - name: HTTP_PORT
               value: {{ .Values.pkiEngine.httpPort | quote }}
             # Root KEK that envelope-encrypts tenant CA private keys at rest
@@ -76,6 +83,11 @@ spec:
                   optional: false
             - name: VAULT_JWKS_URL
               value: "http://{{ include "wslvault.componentFullname" (dict "component" "identity-service" "context" $) }}:8082/v1/identity/.well-known/jwks.json"
+            # Every request is authorized here before it touches a CA.
+            - name: POLICY_ENGINE_ENDPOINT
+              value: {{ printf "http://%s:%s"
+                          (include "wslvault.componentFullname" (dict "component" "policy-engine" "context" $))
+                          (.Values.policyEngine.grpcPort | toString) }}
             # Without a database the engine keeps CAs in memory: lost on restart
             # and different on each replica.
             - name: DB_PASSWORD

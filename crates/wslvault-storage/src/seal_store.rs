@@ -3,7 +3,7 @@
 //! Stores only the root key encrypted under an unseal key that is never stored.
 //! See `023_seal.sql` and `wslvault_core::seal` for why that division matters.
 
-use sqlx::Row;
+use sqlx::{PgConnection, Row};
 
 use crate::pool::DbPool;
 use wslvault_core::seal::SealMaterial;
@@ -59,4 +59,27 @@ pub async fn save_initial(pool: &DbPool, material: &SealMaterial) -> Result<(), 
         });
     }
     Ok(())
+}
+
+/// Whether any key is already wrapped under some root key, in any tenant.
+///
+/// Tenant KEKs are wrapped under the root key and DEKs under a KEK, so either
+/// means a root key existed. Transit keys share the table but are wrapped under
+/// transit-engine's own key, so they do not count.
+///
+/// `sys/init` mints a new root key. If keys exist, they were wrapped under a
+/// root key this vault does not hold (for example, one that came from
+/// `VAULT_ROOT_KEY` and was then removed from the environment), and a second
+/// root key would orphan every one of them. Cross-tenant by nature: open the
+/// connection with `begin_cross_tenant`.
+pub async fn any_wrapped_key(conn: &mut PgConnection) -> Result<bool, VaultError> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM system.key_descriptors
+                        WHERE purpose IN ('tenant_kek', 'data_encryption'))",
+    )
+    .fetch_one(conn)
+    .await
+    .map_err(|e| VaultError::Database {
+        reason: format!("could not check for existing keys: {e}"),
+    })
 }
