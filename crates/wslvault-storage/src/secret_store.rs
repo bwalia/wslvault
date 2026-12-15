@@ -331,10 +331,19 @@ pub async fn upsert_secret_version(
     // Each is kept when the caller did not supply it: KV v2 and gRPC writes
     // carry no metadata, and overwriting unconditionally wiped the tags and
     // custom metadata and reset the environment to INT on every such write.
+    //
+    // A NEW secret with no environment takes the tenant's default. The column
+    // default is 'INT', so a KV v2 or gRPC write into a PROD-only tenant used
+    // to create a secret in an environment that tenant may not hold.
     let meta_update = (!custom_metadata.is_empty()).then_some(&meta_json);
     sqlx::query(
         "UPDATE shared.secrets
-         SET environment = COALESCE($3, environment),
+         SET environment = COALESCE(
+                 $3,
+                 CASE WHEN $6 = 1 THEN
+                     (SELECT t.default_environment FROM system.tenants t WHERE t.id = $1)
+                 END,
+                 environment),
              tags = COALESCE($4, tags),
              custom_metadata = COALESCE($5, custom_metadata),
              updated_at = now()
@@ -345,6 +354,7 @@ pub async fn upsert_secret_version(
     .bind(environment.map(|e| e.as_str()))
     .bind(tags)
     .bind(meta_update)
+    .bind(new_version as i32)
     .execute(&mut *conn)
     .await
     .map_err(|e| VaultError::Database {
@@ -631,4 +641,66 @@ pub async fn get_active_rotation(
         grace_ends_at: r.get("grace_ends_at"),
         expires_at: r.get("expires_at"),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A new secret written without an environment lands in the tenant's
+    /// default one, and a later write without one leaves it alone.
+    #[tokio::test]
+    async fn a_new_secret_takes_the_tenant_default_environment() {
+        let Ok(url) = std::env::var("DATABASE_URL") else {
+            return;
+        };
+        let config = wslvault_core::config::DatabaseConfig {
+            url,
+            ..Default::default()
+        };
+        let Ok(pool) = crate::pool::DbPool::connect(&config).await else {
+            return;
+        };
+        let tenant = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO system.tenants
+                 (id, slug, display_name, tier, root_key_id, tenant_kind,
+                  allowed_environments, default_environment)
+             VALUES ($1, $2, 'env test', 'shared', 'test', 'production', ARRAY['PROD'], 'PROD')",
+        )
+        .bind(tenant)
+        .bind(format!("env-test-{tenant}"))
+        .execute(pool.inner())
+        .await
+        .unwrap();
+
+        let tid = wslvault_core::TenantId(tenant);
+        let mut scope = pool.begin_tenant(&tid).await.unwrap();
+        for _ in 0..2 {
+            upsert_secret_version(
+                scope.conn(),
+                &tid,
+                "app/db",
+                &SecretEngine::KvV2,
+                "ciphertext",
+                &Uuid::now_v7().to_string(),
+                None,
+                10,
+                false,
+                &HashMap::new(),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        }
+        let env: String = sqlx::query_scalar(
+            "SELECT environment FROM shared.secrets WHERE tenant_id = $1 AND path = 'app/db'",
+        )
+        .bind(tenant)
+        .fetch_one(&mut *scope.conn())
+        .await
+        .unwrap();
+        assert_eq!(env, "PROD");
+    }
 }
