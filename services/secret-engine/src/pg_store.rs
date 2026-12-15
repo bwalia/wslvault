@@ -77,26 +77,21 @@ impl PgSecretBackend {
     }
 
     /// Write a replication event to the outbox table for cross-region sync.
+    ///
+    /// Best-effort: called after the write commits, and a failure is logged by
+    /// the caller rather than failing a write that already landed.
     async fn emit_replication_event(
         &self,
-        tenant_id: &str,
-        path: &str,
-        ciphertext: &str,
-        dek_id: &str,
+        event_type: &str,
+        payload: serde_json::Value,
     ) -> Result<(), VaultError> {
-        let payload = serde_json::json!({
-            "tenant_id": tenant_id,
-            "path": path,
-            "ciphertext": ciphertext,
-            "dek_id": dek_id,
-        });
-
         sqlx::query(
             r#"
             INSERT INTO system.replication_events (event_type, source_region, payload)
-            VALUES ('secret_upsert', $1, $2)
+            VALUES ($1, $2, $3)
             "#,
         )
+        .bind(event_type)
         .bind(&self.region_id)
         .bind(payload)
         .execute(self.pool.inner())
@@ -247,10 +242,13 @@ impl SecretStoreBackend for PgSecretBackend {
 
         // Emit a replication event so cross-region agents can propagate this write.
         // This is best-effort: failure to write the event does not fail the write.
-        if let Err(e) = self
-            .emit_replication_event(tenant_id, path, &ciphertext, &dek_id)
-            .await
-        {
+        let payload = serde_json::json!({
+            "tenant_id": tenant_id,
+            "path": path,
+            "ciphertext": ciphertext,
+            "dek_id": dek_id,
+        });
+        if let Err(e) = self.emit_replication_event("secret_upsert", payload).await {
             warn!(
                 error = %e,
                 path,
@@ -285,6 +283,17 @@ impl SecretStoreBackend for PgSecretBackend {
 
         let deleted = secret_store::soft_delete_versions(scope.conn(), &meta.id, &targets).await?;
         scope.commit().await?;
+
+        // Peers already apply secret_delete; nothing emitted it, so a secret
+        // deleted here stayed readable in every other region.
+        let payload = serde_json::json!({
+            "tenant_id": tenant_id,
+            "path": path,
+            "versions": targets,
+        });
+        if let Err(e) = self.emit_replication_event("secret_delete", payload).await {
+            warn!(error = %e, path, "failed to emit replication event for secret delete");
+        }
         Ok(deleted)
     }
 
@@ -324,6 +333,16 @@ impl SecretStoreBackend for PgSecretBackend {
 
         let destroyed = secret_store::destroy_versions(scope.conn(), &meta.id, &targets).await?;
         scope.commit().await?;
+
+        // As for delete: without this, destroyed ciphertext lived on in peers.
+        let payload = serde_json::json!({
+            "tenant_id": tenant_id,
+            "path": path,
+            "versions": targets,
+        });
+        if let Err(e) = self.emit_replication_event("secret_destroy", payload).await {
+            warn!(error = %e, path, "failed to emit replication event for secret destroy");
+        }
         Ok(destroyed)
     }
 
