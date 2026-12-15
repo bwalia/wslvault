@@ -141,7 +141,15 @@ async fn run_compilation_task(
     loop {
         ticker.tick().await;
 
-        let all_docs = store.get_all().await;
+        // A failed read keeps the snapshot already serving. Rebuilding it from
+        // an empty result (what this did) silently dropped every grant.
+        let all_docs = match store.get_all().await {
+            Ok(docs) => docs,
+            Err(e) => {
+                warn!(error = %e, "policy store unreadable; keeping the previous snapshot");
+                continue;
+            }
+        };
         let mut new_snapshot = CompiledPolicies::new();
 
         for (tenant_id, doc) in all_docs {
@@ -231,7 +239,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Perform an initial synchronous compilation so the first request is not
     // served against an empty snapshot.
     {
-        let all_docs = store.get_all().await;
+        let all_docs = store.get_all().await.unwrap_or_else(|e| {
+            error!(error = %e, "policy store unreadable at startup; serving no policies until the next compile");
+            Vec::new()
+        });
         let mut snapshot = compiled.write().await;
         for (tenant_id, doc) in all_docs {
             snapshot.upsert(tenant_id, doc.name.clone(), doc.rules);
