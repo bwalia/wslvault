@@ -15,10 +15,9 @@ use axum::{
     Json, Router,
 };
 use serde::{Deserialize, Serialize};
-use tracing::error;
 
 use crate::identity_client::IdentityClient;
-use crate::store::{LeaseId, LeaseRecord, LeaseStoreBackend};
+use crate::store::{revoke_lease_and_token, LeaseId, LeaseRecord, LeaseStoreBackend, RevokeError};
 use wslvault_core::auth::{self, Identity};
 
 #[derive(Clone)]
@@ -253,35 +252,18 @@ async fn revoke_lease(
         Err(r) => return r,
     };
 
-    if record.state.as_str() != "revoked" {
-        if let Some((hash, principal_id, expires_at)) = record.token_revocation() {
-            match &state.identity {
-                Some(client) => {
-                    if let Err(e) = client
-                        .revoke_token_by_hash(&hash, &record.tenant_id, &principal_id, expires_at)
-                        .await
-                    {
-                        return json_error(StatusCode::SERVICE_UNAVAILABLE, "unavailable", e);
-                    }
-                }
-                None => {
-                    error!(
-                        lease_id = %lease_id,
-                        "IDENTITY_SERVICE_GRPC unset; token lease row will be revoked but the JWT stays live until exp"
-                    );
-                }
-            }
+    match revoke_lease_and_token(state.store.as_ref(), state.identity.as_ref(), &record).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(RevokeError::IdentityUnavailable(e)) => {
+            json_error(StatusCode::SERVICE_UNAVAILABLE, "unavailable", e)
         }
-
-        if let Err(e) = state.store.revoke_lease(&lease_id).await {
-            if e.contains("not found") {
-                return json_error(StatusCode::NOT_FOUND, "not_found", "lease not found");
-            }
-            return json_error(StatusCode::INTERNAL_SERVER_ERROR, "internal", e);
+        Err(RevokeError::NotFound) => {
+            json_error(StatusCode::NOT_FOUND, "not_found", "lease not found")
+        }
+        Err(RevokeError::Internal(e)) => {
+            json_error(StatusCode::INTERNAL_SERVER_ERROR, "internal", e)
         }
     }
-
-    StatusCode::NO_CONTENT.into_response()
 }
 
 /// Routes for `/v1/leases`. Mount next to `/health` (which stays unauthenticated).

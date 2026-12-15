@@ -10,7 +10,10 @@ use std::sync::Arc;
 use tonic::{Request, Response, Status};
 use uuid::Uuid;
 
-use crate::store::{LeaseId, LeaseRecord, LeaseState, LeaseStoreBackend};
+use crate::identity_client::IdentityClient;
+use crate::store::{
+    revoke_lease_and_token, LeaseId, LeaseRecord, LeaseState, LeaseStoreBackend, RevokeError,
+};
 
 use proto::lease_service_server::LeaseService;
 use proto::{
@@ -27,11 +30,12 @@ pub mod proto {
 #[derive(Clone)]
 pub struct LeaseServiceImpl {
     store: Arc<dyn LeaseStoreBackend>,
+    identity: Option<IdentityClient>,
 }
 
 impl LeaseServiceImpl {
-    pub fn new(store: Arc<dyn LeaseStoreBackend>) -> Self {
-        Self { store }
+    pub fn new(store: Arc<dyn LeaseStoreBackend>, identity: Option<IdentityClient>) -> Self {
+        Self { store, identity }
     }
 }
 
@@ -192,10 +196,19 @@ impl LeaseService for LeaseServiceImpl {
             .parse::<LeaseId>()
             .map_err(|_| Status::invalid_argument("invalid lease_id format"))?;
 
-        self.store
-            .revoke_lease(&lease_id)
+        let record = self
+            .store
+            .get_lease(&lease_id)
             .await
-            .map_err(Status::not_found)?;
+            .ok_or_else(|| Status::not_found(format!("lease not found: {lease_id}")))?;
+
+        revoke_lease_and_token(self.store.as_ref(), self.identity.as_ref(), &record)
+            .await
+            .map_err(|e| match e {
+                RevokeError::IdentityUnavailable(e) => Status::unavailable(e),
+                RevokeError::NotFound => Status::not_found(format!("lease not found: {lease_id}")),
+                RevokeError::Internal(e) => Status::internal(e),
+            })?;
 
         Ok(Response::new(RevokeLeaseResponse {}))
     }
@@ -286,12 +299,13 @@ mod tests {
         serde_json::to_string(&wslvault_core::types::lease::LeaseTarget::Token {
             token_id: hash.into(),
             principal_id: principal.into(),
+            token_expires_at: 0,
         })
         .unwrap()
     }
 
     async fn svc() -> LeaseServiceImpl {
-        LeaseServiceImpl::new(Arc::new(InMemoryLeaseStore::new()))
+        LeaseServiceImpl::new(Arc::new(InMemoryLeaseStore::new()), None)
     }
 
     #[tokio::test]
@@ -345,6 +359,48 @@ mod tests {
             .unwrap()
             .into_inner();
         assert_eq!(renewed.lease_id, created.lease_id);
+
+        // Without identity-service the token cannot be revoked, so neither is
+        // the lease: reporting success would leave the JWT working.
+        let err = svc
+            .revoke_lease(Request::new(RevokeLeaseRequest {
+                lease_id: created.lease_id.clone(),
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Unavailable);
+
+        let after = svc
+            .get_lease(Request::new(GetLeaseRequest {
+                lease_id: created.lease_id,
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(after.state, "active");
+    }
+
+    #[tokio::test]
+    async fn a_lease_without_a_token_revokes_without_identity() {
+        let svc = svc().await;
+        let created = svc
+            .create_lease(Request::new(CreateLeaseRequest {
+                tenant_id: uuid::Uuid::now_v7().to_string(),
+                target_type: "dynamic_secret".into(),
+                target_data: serde_json::to_string(
+                    &wslvault_core::types::lease::LeaseTarget::DynamicSecret {
+                        path: "db/creds".into(),
+                        role: "readonly".into(),
+                    },
+                )
+                .unwrap(),
+                ttl_seconds: 3600,
+                max_ttl_seconds: 86_400,
+                renewable: false,
+            }))
+            .await
+            .unwrap()
+            .into_inner();
 
         svc.revoke_lease(Request::new(RevokeLeaseRequest {
             lease_id: created.lease_id.clone(),
