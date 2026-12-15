@@ -124,7 +124,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     // Build the gRPC service.
-    let lease_service = LeaseServiceImpl::new(Arc::clone(&lease_store));
+    let lease_service = LeaseServiceImpl::new(Arc::clone(&lease_store), identity_client.clone());
     let grpc_addr = "0.0.0.0:50055".parse()?;
 
     // HTTP: unauthenticated /health plus authenticated /v1/leases*.

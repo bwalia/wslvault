@@ -78,6 +78,7 @@ fn record_to_core_lease(record: &LeaseRecord) -> Result<Lease, String> {
         LeaseTarget::Token {
             token_id: record.target_data.clone(),
             principal_id: String::new(),
+            token_expires_at: 0,
         }
     });
 
