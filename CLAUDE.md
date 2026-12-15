@@ -23,7 +23,7 @@ Facts and line numbers are as of 2026-12-15. Check a line before acting on it.
   - `pool.rs`: `DbPool`.
 - `crates/wslvault-cluster`, `crates/wslvault-connectors`: replication and region support; sync connectors.
 - `proto/wslvault/<svc>/*.proto`: gRPC contracts.
-- `storage/postgres/init/NNN_*.sql`: migrations 001–043. **Mirror** in `deploy/helm/wslvault/files/migrations/`, and keep both identical. The only intended difference is `019_rls_enforce.sql.disabled`.
+- `storage/postgres/init/NNN_*.sql`: migrations 001–044. **Mirror** in `deploy/helm/wslvault/files/migrations/`, and keep both identical. The only intended difference is `019_rls_enforce.sql.disabled`.
 - `ui/apps/vault-ui`: Next 15, Tailwind v4, SWR.
 - `gateway/`: OpenResty (compose only).
 - `deploy/helm/wslvault`: the real deploy.
@@ -325,6 +325,7 @@ Ports 8088, 3011 and 6379 are often held by the user's **other** projects' conta
 - **`GatewayAuth` does nothing while `VAULT_GATEWAY_SECRET` is unset**, and it is unset in Helm.
 - **Audit**: truncating the tail of the chain is undetectable.
 - **Replication**:
+  - A peer reads the outbox by position `(txid, seq)` (044), and only events older than every running write transaction: a long write transaction holds replication back. An event that fails to apply stops that peer's replication until it applies; to skip it, set the peer's `cursor_txid`/`cursor_seq` in `system.region_sequences` to the event's position, which the error log prints.
   - A policy delete is last-write-wins against `updated_at`, with no tombstone. A concurrent update in the peer region can resurrect it.
   - MFA `last_used_step` is per region, so a TOTP code can be replayed once in the other region within its window.
 - **`cargo audit`** still fails:

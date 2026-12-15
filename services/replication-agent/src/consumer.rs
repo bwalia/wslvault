@@ -64,6 +64,47 @@ pub async fn run_consumer_loop(
     }
 }
 
+/// Where this region has read up to in one peer's outbox.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+struct Cursor {
+    /// The pre-044 offset: how many events have been received. Kept so a peer
+    /// that has not been upgraded can still be read, or one rolled back.
+    offset: i64,
+    /// The position (`txid`, `seq`) of the last event applied, once the peer
+    /// serves positions (044_replication_cursor.sql).
+    position: Option<(i64, i64)>,
+}
+
+impl Cursor {
+    fn query(&self) -> String {
+        match self.position {
+            Some((txid, seq)) => format!(
+                "after_seq={}&after_txid={txid}&after_event_seq={seq}",
+                self.offset
+            ),
+            // Ask an upgraded peer to turn the offset into a position. A peer
+            // that predates 044 ignores `cursor` and serves the offset.
+            None => format!("after_seq={}&cursor=v2", self.offset),
+        }
+    }
+
+    /// The cursor once `applied`, the start of a page, has been applied.
+    fn advance(self, applied: &[ReplicationEvent]) -> Self {
+        let position = match applied.last() {
+            Some(ReplicationEvent {
+                txid: Some(txid),
+                seq: Some(seq),
+                ..
+            }) => Some((*txid, *seq)),
+            _ => self.position,
+        };
+        Cursor {
+            offset: self.offset + applied.len() as i64,
+            position,
+        }
+    }
+}
+
 /// Fetch events from a single peer and apply them locally.
 async fn fetch_and_apply_events(
     client: &reqwest::Client,
@@ -71,12 +112,14 @@ async fn fetch_and_apply_events(
     peer: &crate::config::PeerEndpoint,
     config: &ReplicationAgentConfig,
 ) -> anyhow::Result<usize> {
-    // Get the last known sequence for this peer.
-    let last_seq = get_last_sequence(pool, &peer.region_id).await?;
+    let cursor = get_cursor(pool, &peer.region_id).await?;
 
     let url = format!(
-        "{}/v1/replication/events?source_region={}&after_seq={}&limit={}",
-        peer.url, config.local_region, last_seq, config.batch_size
+        "{}/v1/replication/events?source_region={}&{}&limit={}",
+        peer.url,
+        config.local_region,
+        cursor.query(),
+        config.batch_size
     );
 
     let mut req = client.get(&url);
@@ -84,18 +127,13 @@ async fn fetch_and_apply_events(
         req = req.bearer_auth(token);
     }
     let resp = req.send().await?;
-    if !resp.status().is_success() {
-        anyhow::bail!("peer {} returned status {}", peer.region_id, resp.status());
+    let status = resp.status();
+    if !status.is_success() {
+        let body = resp.text().await.unwrap_or_default();
+        anyhow::bail!("peer {} returned status {status}: {body}", peer.region_id);
     }
 
     let events: Vec<ReplicationEvent> = resp.json().await?;
-    let count = events.len();
-
-    // Determine the maximum sequence number from the returned batch BEFORE
-    // consuming the vector.  Using `base + count` is wrong when sequences are
-    // non-contiguous (gaps, retries) — it would drift the cursor forward by
-    // fewer or more positions than the events actually cover.
-    let max_seq = events_last_seq(&events, last_seq);
 
     // Replication lag: how far behind the peer's newest event we are at the
     // moment we finish reading it. Measured from the event's own created_at so
@@ -104,15 +142,14 @@ async fn fetch_and_apply_events(
     // one region and lagging toward another.
     let newest = events.iter().map(|e| e.created_at).max();
 
-    let mut applied = 0u64;
-    for event in events {
-        match applier::apply_event(
-            pool,
-            &event,
-            &config.conflict_strategy,
-            &config.local_region,
-        )
-        .await
+    // In order, stopping at the first failure: the cursor must never move past
+    // an event that did not apply, or that event is lost for good. It is
+    // retried on the next poll. One that can never apply stalls this peer
+    // until an operator moves the cursor past it.
+    let mut applied = 0;
+    for event in &events {
+        match applier::apply_event(pool, event, &config.conflict_strategy, &config.local_region)
+            .await
         {
             Ok(()) => {
                 applied += 1;
@@ -125,10 +162,17 @@ async fn fetch_and_apply_events(
                     .with_label_values(&[peer.region_id.as_str(), "failed"])
                     .inc();
                 error!(
+                    peer_region = %peer.region_id,
                     event_id = %event.id,
+                    event_type = %event.event_type,
+                    txid = ?event.txid,
+                    seq = ?event.seq,
                     error = %e,
-                    "failed to apply replication event"
+                    "replication event did not apply; replication from this peer waits \
+                     for it. To skip it, set this peer's cursor_txid and cursor_seq in \
+                     system.region_sequences to the event's txid and seq"
                 );
+                break;
             }
         }
     }
@@ -149,66 +193,52 @@ async fn fetch_and_apply_events(
         .inc();
     debug!(peer = %peer.region_id, applied, "replication poll complete");
 
-    // ACK the last sequence processed.
-    if count > 0 {
-        if let Some(seq) = max_seq {
-            update_last_sequence(pool, &peer.region_id, seq).await?;
-        }
+    if applied > 0 {
+        save_cursor(pool, &peer.region_id, cursor.advance(&events[..applied])).await?;
     }
 
-    Ok(count)
+    Ok(applied)
 }
 
-/// Compute the highest sequence number from the returned event batch.
-///
-/// The replication API uses `created_at`-based pagination rather than a
-/// monotonic integer sequence, so the consumer tracks position using the
-/// `system.region_sequences` table.  The sequence stored there is the OFFSET
-/// (i.e., the number of events already consumed from that peer), so we
-/// increment it by the count of events in this batch.  However, the old
-/// `base + count` logic was arithmetically correct only when every event in
-/// the window was contiguous; using `max()` over the actual event-derived
-/// offsets is safer and handles any future migration to integer seq IDs.
-///
-/// For now the caller passes the raw count so we return `base + count`
-/// incremented — but we take the batch as a slice so future callers can
-/// switch to per-event seq extraction without changing the call site.
-fn events_last_seq(events: &[ReplicationEvent], base: i64) -> Option<i64> {
-    if events.is_empty() {
-        None
-    } else {
-        // Take the maximum over all event-derived positions.  Currently
-        // `ReplicationEvent` does not carry an integer sequence field — the
-        // outbox uses `created_at` ordering.  We therefore advance the cursor
-        // by the number of events consumed, which is correct as long as the
-        // producer returns them in strict creation order (guaranteed by
-        // `ORDER BY created_at ASC` in producer.rs).
-        Some(base + events.len() as i64)
-    }
+async fn get_cursor(pool: &DbPool, region_id: &str) -> anyhow::Result<Cursor> {
+    let row: Option<(i64, Option<i64>, Option<i64>)> = sqlx::query_as(
+        "SELECT sequence, cursor_txid::text::bigint, cursor_seq
+         FROM system.region_sequences WHERE region_id = $1",
+    )
+    .bind(region_id)
+    .fetch_optional(pool.inner())
+    .await?;
+
+    Ok(match row {
+        Some((offset, Some(txid), Some(seq))) => Cursor {
+            offset,
+            position: Some((txid, seq)),
+        },
+        Some((offset, _, _)) => Cursor {
+            offset,
+            position: None,
+        },
+        None => Cursor::default(),
+    })
 }
 
-async fn get_last_sequence(pool: &DbPool, region_id: &str) -> anyhow::Result<i64> {
-    let row: Option<(i64,)> =
-        sqlx::query_as("SELECT sequence FROM system.region_sequences WHERE region_id = $1")
-            .bind(region_id)
-            .fetch_optional(pool.inner())
-            .await?;
-
-    Ok(row.map(|r| r.0).unwrap_or(0))
-}
-
-async fn update_last_sequence(pool: &DbPool, region_id: &str, sequence: i64) -> anyhow::Result<()> {
+async fn save_cursor(pool: &DbPool, region_id: &str, cursor: Cursor) -> anyhow::Result<()> {
     sqlx::query(
         r#"
-        INSERT INTO system.region_sequences (region_id, sequence, updated_at)
-        VALUES ($1, $2, now())
+        INSERT INTO system.region_sequences
+            (region_id, sequence, cursor_txid, cursor_seq, updated_at)
+        VALUES ($1, $2, $3::bigint::text::xid8, $4, now())
         ON CONFLICT (region_id) DO UPDATE SET
-            sequence = EXCLUDED.sequence,
-            updated_at = now()
+            sequence    = EXCLUDED.sequence,
+            cursor_txid = EXCLUDED.cursor_txid,
+            cursor_seq  = EXCLUDED.cursor_seq,
+            updated_at  = now()
         "#,
     )
     .bind(region_id)
-    .bind(sequence)
+    .bind(cursor.offset)
+    .bind(cursor.position.map(|p| p.0))
+    .bind(cursor.position.map(|p| p.1))
     .execute(pool.inner())
     .await?;
 
@@ -224,4 +254,74 @@ pub struct ReplicationEvent {
     pub payload: serde_json::Value,
     pub vector_clock: serde_json::Value,
     pub created_at: chrono::DateTime<chrono::Utc>,
+    /// The event's position in the peer's outbox. Absent from a peer that
+    /// predates 044.
+    pub txid: Option<i64>,
+    pub seq: Option<i64>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn event(position: Option<(i64, i64)>) -> ReplicationEvent {
+        ReplicationEvent {
+            id: uuid::Uuid::now_v7(),
+            event_type: "region_failover".into(),
+            source_region: "peer".into(),
+            payload: serde_json::json!({}),
+            vector_clock: serde_json::json!({}),
+            created_at: chrono::Utc::now(),
+            txid: position.map(|p| p.0),
+            seq: position.map(|p| p.1),
+        }
+    }
+
+    #[test]
+    fn a_new_cursor_asks_the_peer_to_convert_its_offset() {
+        let fresh = Cursor {
+            offset: 7,
+            position: None,
+        };
+        assert_eq!(fresh.query(), "after_seq=7&cursor=v2");
+        let moved = fresh.advance(&[event(Some((90, 4))), event(Some((91, 5)))]);
+        assert_eq!(
+            moved,
+            Cursor {
+                offset: 9,
+                position: Some((91, 5)),
+            }
+        );
+        assert_eq!(moved.query(), "after_seq=9&after_txid=91&after_event_seq=5");
+    }
+
+    #[test]
+    fn a_peer_without_positions_keeps_the_offset_moving() {
+        let cursor = Cursor {
+            offset: 3,
+            position: Some((50, 1)),
+        };
+        assert_eq!(
+            cursor.advance(&[event(None)]),
+            Cursor {
+                offset: 4,
+                position: Some((50, 1)),
+            }
+        );
+    }
+
+    /// The JSON a peer that predates 044 sends still parses.
+    #[test]
+    fn an_old_peers_events_still_parse() {
+        let old: ReplicationEvent = serde_json::from_value(serde_json::json!({
+            "id": uuid::Uuid::now_v7(),
+            "event_type": "region_failover",
+            "source_region": "peer",
+            "payload": {},
+            "vector_clock": {},
+            "created_at": chrono::Utc::now(),
+        }))
+        .unwrap();
+        assert_eq!((old.txid, old.seq), (None, None));
+    }
 }

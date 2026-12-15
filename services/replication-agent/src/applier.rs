@@ -931,6 +931,8 @@ mod tests {
             payload: serde_json::json!({ "tenant_id": tenant.to_string(), "name": "peer" }),
             vector_clock: serde_json::json!({}),
             created_at: chrono::Utc::now(),
+            txid: None,
+            seq: None,
         };
         apply_event(&pool, &event, "lww", "local").await.unwrap();
         let left: i64 = sqlx::query_scalar(
@@ -1039,6 +1041,8 @@ mod api_key_mfa_tests {
             payload,
             vector_clock: serde_json::json!({}),
             created_at: chrono::Utc::now(),
+            txid: None,
+            seq: None,
         };
         apply_event(&pool, &event(payload.clone()), "lww", "local")
             .await

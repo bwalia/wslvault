@@ -103,10 +103,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // probes and Prometheus keep working.
     let peer_routes = Router::new()
         .route("/v1/replication/events", get(producer::get_events_handler))
-        .route(
-            "/v1/replication/ack",
-            axum::routing::post(producer::ack_handler),
-        )
         .layer(axum::middleware::from_fn_with_state(
             auth::PeerToken(agent_config.peer_token.clone()),
             auth::require_peer_token,
