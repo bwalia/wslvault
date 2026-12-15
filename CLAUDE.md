@@ -1,0 +1,350 @@
+# CLAUDE.md — WSLVault
+
+Multi-tenant secrets vault (HashiCorp-Vault-like) in Rust, with a Next.js UI.
+Read this before opening files: it maps where things live and lists the traps.
+Facts and line numbers are as of 2026-12-15. Check a line before acting on it.
+
+> README says the repo is **unmaintained**: the product was rebranded **Vault10x** and moved to
+> `bwalia/tenthmatrix/products/vault10x`. But `main` still takes PRs here. Before large work, ask
+> which repo the change belongs in.
+
+## Layout
+
+- `services/*`: one binary each, using tokio + axum 0.7 (HTTP) + tonic 0.12 (gRPC) + sqlx 0.8 (Postgres).
+- `crates/wslvault-core`:
+  - `auth.rs`: identity, the single source of who the caller is.
+  - `middleware.rs`: `GatewayAuth`.
+  - `seal.rs`: Shamir seal.
+  - `crypto/`: AES-256-GCM envelope.
+  - Also errors, metrics and types.
+- `crates/wslvault-storage`:
+  - `*_store.rs`: SQL functions.
+  - `tenant_scope.rs`: `ScopedTx`, for RLS.
+  - `pool.rs`: `DbPool`.
+- `crates/wslvault-cluster`, `crates/wslvault-connectors`: replication and region support; sync connectors.
+- `proto/wslvault/<svc>/*.proto`: gRPC contracts.
+- `storage/postgres/init/NNN_*.sql`: migrations 001–037. **Mirror** in `deploy/helm/wslvault/files/migrations/`, and keep both identical. The only intended difference is `019_rls_enforce.sql.disabled`.
+- `ui/apps/vault-ui`: Next 15, Tailwind v4, SWR.
+- `gateway/`: OpenResty (compose only).
+- `deploy/helm/wslvault`: the real deploy.
+- `deploy/k8s`, Kustomize, Terraform: stale or non-functional.
+- `sdks/`, `wslvault-cli/`, `examples/`: client code. See Known issues: most clients have drifted from the API.
+
+## Services and ports
+
+| Service | HTTP | gRPC | Notes |
+|---|---|---|---|
+| crypto-service | 8080 | 50051 | key hierarchy, seal (`/v1/sys/init`, `unseal`, `seal`, `seal-status`); ports hard-coded |
+| secret-engine | 8081 | 50052 | `/v1/secret/*` native, `/v1/kv/*` Vault KV2 compatible, `/v1/auth/token/*`, `/v1/sys/health` |
+| identity-service | 8082 | 50054 | API keys, JWTs, tenants, invitations, MFA, SCIM, quotas, auth methods; binary defaults to 8080, compose/Helm set 8082 |
+| policy-engine | 8083 | 50053 | policy CRUD and `Authorize` |
+| lease-manager | 8084 | 50055 | leases, rotation sweep, version cleanup |
+| audit-service | 8085 | 50056 | HMAC-chained audit log; env var is `AUDIT_SIGNING_KEY` |
+| transit-engine | 8086 | – | encryption as a service; uses `VAULT_ROOT_KEY` directly |
+| mcp-server | 8087 | – | |
+| pki-engine | 8088 | – | per-tenant CA; uses `PKI_ROOT_KEY` |
+| replication-agent | 8091 | – | |
+| region-health | 8092 | – | `/v1/sys/regions`, `/v1/sys/cluster` |
+| sync-scheduler | 8093 | – | |
+| agent-proxy | 8094 | – | |
+
+Metrics are on 9090. The UI runs on 3011 (`start-dev.sh`) or 3012 (`start.sh`).
+
+Helm's `HTTP_PORT`/`GRPC_PORT` env vars are **ignored** by the binaries. Each binary uses its own default or its own env name (`HTTP_ADDR`, `VAULT_HTTP_ADDR`, …).
+
+## Routing
+
+**Live (Helm `edgeIngress`, Traefik) routes straight to services.** The OpenResty gateway is disabled there.
+
+| Service | Paths |
+|---|---|
+| identity:8082 | `/v1/auth`, `/v1/tenants`, `/v1/api-keys`, `/v1/quotas`, `/scim` |
+| secret-engine:8081 | `/v1/secret`, `/v1/kv`, `/v1/auth/token`, `/v1/sys`, `/healthz`, `/readyz` |
+| region-health:8092 | `/v1/sys/regions`, `/v1/sys/cluster` |
+| transit:8086 | `/v1/transit` |
+| policy:8083 | `/v1/policies` |
+| pki:8088 | `/v1/pki` |
+| mcp:8087 | `/v1/mcp` |
+| lease:8084 | `/v1/leases` |
+
+**Compose: OpenResty `gateway/conf.d/main.conf`, host 8088 → 8080.**
+- `/v1/auth/` is open. Everything else needs only a token to be *present*; services verify it.
+- It strips `X-Tenant-Id` and `X-Vault-*`.
+- It has no route for `/v1/kv`, `/v1/sys` or `/v1/invitations`.
+- It misroutes `/v1/auth/token/*` to identity.
+
+**UI.** Next rewrites map `/api/<svc>/*` → `<SVC>_URL`. They are frozen at build time. `/api/gateway` actually points at region-health. There is no Next middleware.
+
+## Authentication
+
+### Login
+
+1. Admin creates an API key: `wslv_` + base64url(32 random bytes).
+   - Stored as SHA-256 in `shared.api_keys`.
+   - `key_prefix` holds the first 8 chars, for display.
+2. `POST /v1/auth/api-key` → `{token, expires_in, lease_id, …}`. The token is a JWT with a 1 h TTL (`API_KEY_JWT_TTL_SECONDS`).
+3. If the key has `mfa_required`, the response is instead `{mfa_required, challenge, expires_in_seconds}`. Then:
+   - `POST /v1/auth/mfa/totp` `{challenge, code}` → token.
+   - Challenge TTL is 120 s and skew is ±1 step.
+   - Replay is blocked by `last_used_step`.
+   - There are 8 recovery codes.
+   - The challenge store is **in-process**, so multiple replicas need session affinity.
+4. Enrolment routes (`/v1/auth/mfa/totp/{enroll,confirm,recovery-codes}`) are authorised by the pasted API key. `GET …/status` is authorised by the session token.
+5. `mfa_store::confirm` also sets `mfa_required`.
+
+### JWT
+
+- Claims: `sub` (API key id), `tenant_id`, `policies[]`, `superuser`, `iss`, `aud`, `iat`, `exp`.
+- **EdDSA**: per-tenant Ed25519 keys (`services/identity-service/src/signing_keys.rs`).
+  - kid is `wslv-<uuidv7>`.
+  - The private key is wrapped by crypto-service with AAD `wslvault:signing-key:{kid}`.
+  - JWKS is served at `GET /v1/identity/.well-known/jwks.json`.
+  - Superuser tokens are signed with the system key (wrap tenant = nil UUID).
+  - Signing keys exist only when **both** `DATABASE_URL` and `CRYPTO_SERVICE_ENDPOINT` are set.
+- **HS256** under `VAULT_JWT_SECRET` (≥32 bytes, shared by every verifier):
+  - It is the fallback for API-key login.
+  - It is the only format issued by every other auth method: k8s, LDAP, device flow, OIDC, mTLS, AWS IAM, Azure, gRPC service accounts.
+
+### Verifying a request: `wslvault_core::auth::resolve_identity` (`crates/wslvault-core/src/auth.rs`)
+
+1. Tier 1 headers: `X-Tenant-Id`, `X-Principal-Id`, `X-Policies`.
+2. Tier 2 headers: `X-Vault-Tenant-ID`, `X-Vault-Principal-ID`, `X-Vault-Policies`.
+   - Both header tiers apply **only** if `VAULT_TRUST_GATEWAY_HEADERS=true`. The default is off; leave it off.
+3. Tier 3: `X-Vault-Token` or `Authorization: Bearer`.
+   - EdDSA is verified via the JWKS (`VAULT_JWKS_URL`, cached, refetched at most every 10 s). Otherwise HS256.
+   - `validate_aud=false`.
+   - Then the revocation list (`system.revoked_tokens`, SHA-256 of the token) is checked, fail-closed, **but only if** the service called `revocation_store::install_auth_revocation_checker`. secret-engine, lease-manager and identity install it. transit and audit do not.
+
+### Admins and superusers
+
+- **Platform admin**: policy `VAULT_ADMIN_POLICY`, default `wslvault:platform-admin`.
+- **Bootstrap credential**: header `X-Admin-Token` = `VAULT_ADMIN_TOKEN`. It must name the tenant, via `X-Tenant-Id` or the body.
+- **`AdminAuth`/`require_admin`** in `services/identity-service/src/api_keys.rs`:
+  - 401 means unauthenticated; 403 means the policy is missing.
+  - JWT admins are pinned to their own tenant for key management.
+- **Superuser**:
+  - Granted only by the signed `superuser` claim, which comes from the `is_superuser` column. A DB CHECK forces MFA on such keys.
+  - Only a superuser can mint a superuser key.
+  - It crosses tenants with the `X-Vault-Act-Tenant` header (`act_as_tenant`). The crossing is meant to be audited; secret-engine only `warn!`s it.
+- `GatewayAuth` (header `x-gateway-auth` vs `VAULT_GATEWAY_SECRET`) **does nothing when the env var is unset**, and it is unset in Helm. Do not count it as a security layer.
+
+## Tenancy
+
+### Tenant record
+
+`system.tenants` columns:
+- `slug` ([a-z0-9-]), `display_name`.
+- `tier`: shared, dedicated or sovereign.
+- `root_key_id`: a free string.
+- `tenant_kind`: `project` or `production`.
+- `allowed_environments` ⊆ INT/TEST/ACC/PROD. Production tenants are PROD-only.
+- `default_environment`, `tags`.
+- Soft delete via `deleted_at`.
+
+A new tenant gets a seeded `default` policy: `secret/**` read/write/list/delete and `transit/**` read/write/list.
+
+**Routes** (`services/identity-service/src/tenant_handlers.rs`, `invitations.rs`):
+- `POST/GET /v1/tenants` and `DELETE /v1/tenants/:id`: admin.
+- `GET /v1/tenants/:id`: admin, or a member for their own tenant.
+- Invitations:
+  - `POST/GET/DELETE /v1/tenants/:tid/invitations[/:id]`: admin.
+  - `GET /v1/invitations/:token` and `POST /v1/invitations/:token/accept`: public.
+  - TTL is 72 h by default, 14 days max.
+
+### Policies (policy-engine)
+
+- Format: JSON `{name, rules:[{paths:[glob], capabilities}]}`.
+- Deny wins. `*` matches one path segment; `**` matches many.
+- The snapshot is keyed by (tenant_id, name) and recompiled every 5 s.
+
+### Isolation layers, strongest first
+
+1. Tenant comes from the signed token.
+2. Encryption AAD is `"{tenant_id}:{normalized_path}"`.
+3. Queries use `WHERE tenant_id`.
+4. Schema has `UNIQUE(tenant_id, path)`.
+5. RLS exists but is **not enforced** (below).
+
+### RLS: pattern and status
+
+- Migrations 018 and 029 define policies via `shared.rls_tenant_visible()`. They fail closed and are **not FORCEd**.
+- Services connect as the table owner, so RLS changes nothing today.
+- The real switch is Helm `postgresql.appRole.username: wslvault_app`. Leave it unset until every store is scoped, or unscoped services will see an empty DB.
+
+**The pattern**: a store function takes `&mut PgConnection`, never `&DbPool`. The caller gets a connection only from:
+- `DbPool::begin_tenant(tenant)`, which runs `set_config('app.current_tenant_id',$1,true)`, or
+- `begin_cross_tenant("reason")`, which sets `app.bypass_rls`.
+
+Both are transaction-scoped. **Commit writes explicitly.**
+
+**Scoped so far**:
+- `secret_store` (secret-engine `pg_store.rs`)
+- `api_key_store`
+- `mfa_store`
+- `quota_store::check_write_quota`
+
+Everything else uses the raw pool.
+
+**Declared bypasses** (only add one when the operation truly spans tenants, never just to make code compile):
+- api key auth (`find_by_hash`)
+- replication applier
+- rotation sweep (×2)
+- version cleanup
+
+Also:
+- The `pki.*` schema has no RLS and no `wslvault_app` grants.
+- Migration 029's grants never ran on existing installs.
+- Test harness: `.github/workflows/gitops-validate.yml`. It covers `shared.secrets` only.
+
+## Encryption
+
+Root key → tenant KEK (AAD `tenant-kek:{tenant}`) → DEK (AAD `dek:reload:{key_id}`) → payload: AES-256-GCM, `base64(nonce‖ct‖tag)`, caller AAD.
+
+crypto-service (`services/crypto-service/src/kek_store.rs`):
+- Owns the hierarchy.
+- Callers send the tenant_id in the request.
+- Decrypt input is `"{dek_id}:{ciphertext_b64}"`.
+
+Where the root key comes from:
+- **Seal path**: `crates/wslvault-core/src/seal.rs`, Shamir via `blahaj`, persisted in `system.seal_config`.
+- **Legacy path**: `VAULT_ROOT_KEY` env (base64, 32 bytes) boots unsealed. **Helm uses this one.**
+- `aws-kms` is behind a Cargo feature.
+
+transit and pki keep their own keys outside the seal.
+
+## Rules for changes
+
+- **Identity**: always use `resolve_identity` (plus `act_as_tenant` where crossing is allowed).
+  - Never read tenant or principal headers yourself.
+  - Never use `middleware::TenantContext`. It trusts raw headers; it is dead code and a foot-gun.
+- **Every new DB call** goes through a `ScopedTx`, following the RLS pattern above.
+- **Don't swallow errors.** The dominant bug class here is reporting success while doing nothing: a trait returns `Option`/`Vec`/`()`, so the Postgres impl logs and drops the error. Return `Result`. Postgres paths run only in prod; in-memory paths are the only ones with tests.
+- **New migration**: give it the next `NNN_` number and put it in **both** migration dirs. Helm's `migrate.sh` keeps a ledger in `system.schema_migrations`. Don't add `FORCE ROW LEVEL SECURITY` yet.
+- **Secrets**: never read or print `.env.local` (from `scripts/gen-local-secrets.sh`) or `.local-login` (from `scripts/seed-local.sh`).
+- **Commits**: don't commit or push unless asked. Branch off `main`.
+
+## Build, test, verify
+
+### Rust
+
+There is **no local cargo** on the usual dev machine, so build in Docker. Requirements:
+- `lld`: `.cargo/config.toml` forces `-fuse-ld=lld`.
+- `protobuf-compiler`.
+- `curl`: the utoipa-swagger-ui build script uses it.
+- `pkg-config`, `libssl-dev`.
+
+On Apple Silicon add `--platform linux/arm64`, `-j 4` and `CARGO_TARGET_DIR=/tmp/t`. Otherwise you get Rosetta OOMs that look like "can't find crate X".
+
+```sh
+docker run --rm --platform linux/arm64 -v "$PWD":/app -w /app \
+  -v wslvault-cargo-registry:/usr/local/cargo/registry -e CARGO_TARGET_DIR=/tmp/t \
+  rust:1-bookworm bash -c "apt-get update -qq && apt-get install -y -qq lld protobuf-compiler \
+  pkg-config libssl-dev curl && cargo test -p secret-engine -j 4"
+```
+
+### CI parity (`.github/workflows/ci.yml`)
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --all-targets --all-features -- -D warnings \
+  -A clippy::needless_borrows_for_generic_args -A clippy::result_large_err \
+  -A clippy::too_many_arguments -A clippy::explicit_auto_deref \
+  -A clippy::doc_overindented_list_items -A clippy::needless_lifetimes \
+  -A clippy::double_must_use -A dead_code
+cargo check --workspace
+cargo test --workspace --all-features   # CI applies migrations to Postgres first
+```
+
+- Run `cargo fmt --all` after creating any new file.
+- With a pipe, `$?` is the last command's status: use `set -o pipefail`.
+
+### Toolchain
+
+Stable, MSRV 1.94. rustfmt `max_width = 100`.
+
+### Migrations against real Postgres
+
+Run `postgres:16-alpine` and pipe each file through `psql -v ON_ERROR_STOP=1`.
+
+The `POSTGRES_USER` role is superuser with bypassrls, so **test RLS as a separate non-superuser role**.
+
+### UI
+
+`cd ui/apps/vault-ui && npx tsc --noEmit && npx next build`.
+
+**Never** run npm on the host while the `wv-ui` container is up: it clobbers the bind-mounted `.next` and `node_modules`. Use a throwaway `node:22-alpine` container instead.
+
+The UI renders nothing server-side, so curl 200s prove routing only.
+
+### Images
+
+CI builds 15 amd64 images to `ghcr.io/bwalia/wslvault-*` on `main`. Deploy and publish are gated on the repo vars `CI_PUBLISH_WWW` and `CI_SEED_RING_PROMOTER`.
+
+## Local stacks
+
+| Stack | What it runs | Notes |
+|---|---|---|
+| `docker-compose.yml` | the full stack | Host ports: postgres 5433, crypto 18080, identity 18082 (gRPC 15054), lease 18084/15055, audit 18085/15056, transit 18086, pki 18088, replication 18091, region-health 18092, sync 18093, gateway 8088, prometheus 9090, grafana 3000. **Broken parts:** audit (wrong env name), transit (no `VAULT_ROOT_KEY`), identity and policy (no DB, no admin token). |
+| `start.sh` | `wv-*` containers per `docs/operations/local-testing.md` | Postgres on 55432, UI on 3012. |
+| `start-dev.sh` | compose plus the host UI | UI on 3011. |
+
+Ports 8088, 3011 and 6379 are often held by the user's **other** projects' containers. Ask before stopping anything you did not start.
+
+## Stale docs: trust code over these
+
+| Doc | What is stale |
+|---|---|
+| `docs/tenant-authentication.md` | claims RLS works, that no header can pick a tenant, and that there is no revocation |
+| `docs/UI-API-AUDIT.md` | badly out of date |
+| `docs/operations/obtaining-credentials.md` | wrong bootstrap header (it is `X-Admin-Token`) and wrong admin policy default |
+| `auth.rs` doc comment, ~lines 20-32 | says the gateway doesn't scrub headers; it does now |
+| `invitations.rs` module doc | says the chart pins `admin` |
+| Helm `values.yaml` crypto `replicaCount` comment | out of date |
+
+`docs/STATUS.md` and `docs/BUG-SWEEP.md` hold the backlog. They are snapshots: verify each item before acting on it.
+
+## Known issues (verified 2026-12-15), most severe first
+
+**Unauthenticated access**
+- **gRPC servers have no auth interceptor.** The tenant comes from the request body. NetworkPolicy is the only guard, and it exists only in Helm.
+  - identity `CreateServiceAccount` mints a token for any tenant with any policies, admin included, and `RevokeToken` is open (`services/identity-service/src/grpc.rs`). The server has no interceptor (`main.rs`). Compose publishes it on host 15054.
+  - crypto `Encrypt`/`Decrypt` decrypt any tenant's data for whoever names it (`services/crypto-service/src/server.rs:65`).
+  - secret-engine gRPC takes principal and policies from metadata.
+  - audit `EmitEvent` accepts forged events.
+  - lease `Get`/`Renew`/`Revoke` don't check the tenant.
+- **pki-engine** takes the tenant from the raw `X-Tenant-Id` header, with no token, policy or audit (`services/pki-engine/src/http.rs:76-89`). It is publicly routed.
+- **Open while `VAULT_GATEWAY_SECRET` is unset:** `/v1/quotas` (including PATCH), all of `/scim/v2/*` (also via the UI's `/api/identity` proxy), and policy-engine gRPC.
+
+**Seal and keys**
+- **`POST /v1/sys/init` is unauthenticated** and does not refuse a vault already unsealed from `VAULT_ROOT_KEY`. `Seal::init` checks only `material` (`crates/wslvault-core/src/seal.rs:195`). On a Helm install it would mint a new root key, and after the next restart every existing KEK would fail to unwrap.
+- `Seal::seal()` only drops the root key; cached KEKs and DEKs keep serving.
+- **crypto `rotate_dek`** re-inserts `key_descriptors` with the same UUID PK, so it always fails after marking v1 RotatingOut. No caller exists yet.
+- KEKs and DEKs are cached in memory before they are persisted (`kek_store.rs` `get_or_create_tenant_kek`, `generate_and_store_dek`).
+
+**Token and auth-method weaknesses**
+- HS256 is accepted forever, under a secret every service holds.
+- EdDSA verification does not bind kid to tenant, and does not require the system key for `superuser` tokens.
+- AWS IAM: the STS URL guard accepts any `https://sts.` host prefix. Unmapped AWS accounts and Azure tenants fall back to the tenant the caller claims.
+- Replication drops `mfa_required` and `is_superuser` from API keys. `shared.mfa_totp` doesn't replicate either.
+
+**Unenforced controls**
+- Soft-deleted tenants' API keys still authenticate (`api_key_store::find_by_hash`, no tenant join). Soft-deleted tenants can still write (`tenant_store::get_tenant` ignores `deleted_at`).
+- API key `path_prefixes` and `rate_limit_per_minute` are stored but never enforced.
+- MFA can be brute-forced: challenges per key are unlimited, and `/totp/recovery-codes` accepts unlimited guesses and issues new codes on success. No rate limit exists outside the compose gateway.
+
+**Data integrity**
+- The KV write path calls `shared.vault_upsert_secret` (migration 010), which resets `secret_type` to `STALE_TTL` on every write. KV2 and gRPC writes also wipe `tags` and `custom_metadata` and reset environment to INT (`secret_store::upsert_secret_version`).
+- `POST /v1/secret/confirm/*path` checks that the rotation belongs to the tenant, not that it matches the path (`secret_store.rs:463-479`).
+- Deletes never replicate.
+- `PolicyStoreBackend` swallows errors.
+- On Postgres, policy DELETE returns 404.
+- Audit chain verification fails on Postgres round-trip.
+
+**Deploy**
+- Helm runs transit and pki **in memory** with 2 replicas: no `DATABASE_URL`, so keys are lost and diverge between pods.
+
+**Clients**
+- Clients (SDKs, CLI, MCP `write_secret`) send secret `data` as a JSON object, but the server wants a base64 string, so they get 422.
+- Examples use header auth, which returns 401.
+- UI transit sign/verify sends `input`; the backend expects `data`.
+- UI Bootstrap omits `root_key_id`.
