@@ -65,8 +65,9 @@ impl PolicyClient {
         action: &str,
         resource: &str,
     ) -> Result<(), VaultError> {
-        let mut client = PolicyServiceClient::connect(self.endpoint.clone())
+        let mut client = wslvault_core::grpc_auth::connect(self.endpoint.clone())
             .await
+            .map(PolicyServiceClient::new)
             .map_err(|connect_err| {
                 warn!(
                     error = %connect_err,

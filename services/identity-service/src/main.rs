@@ -476,7 +476,9 @@ async fn main() -> Result<(), anyhow::Error> {
         azure_workload_manager,
         revocation_pool,
     );
-    let grpc_service = IdentityServiceServer::new(identity_svc);
+    wslvault_core::grpc_auth::warn_if_unconfigured("identity-service");
+    let grpc_service =
+        IdentityServiceServer::with_interceptor(identity_svc, wslvault_core::grpc_auth::check);
 
     // Build the tenant store (database-backed when DATABASE_URL is set,
     // otherwise in-memory fallback).

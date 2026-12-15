@@ -92,11 +92,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     info!("health server listening on {}", health_addr);
     info!("metrics server listening on {}", metrics_addr);
 
+    wslvault_core::grpc_auth::warn_if_unconfigured("audit-service");
     tokio::try_join!(
         // gRPC server
         async {
             GrpcServer::builder()
-                .add_service(AuditServiceServer::new(audit_service))
+                .add_service(AuditServiceServer::with_interceptor(
+                    audit_service,
+                    wslvault_core::grpc_auth::check,
+                ))
                 .serve(grpc_addr)
                 .await
                 .map_err(|e| -> Box<dyn std::error::Error> { Box::new(e) })

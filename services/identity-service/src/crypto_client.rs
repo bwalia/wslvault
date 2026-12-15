@@ -43,7 +43,8 @@ impl CryptoClient {
         plaintext: &[u8],
         aad: Vec<u8>,
     ) -> Result<String, String> {
-        let mut client = CryptoServiceClient::new(self.channel.clone());
+        let mut client =
+            CryptoServiceClient::new(wslvault_core::grpc_auth::authed(self.channel.clone()));
         let resp = client
             .encrypt(crypto_proto::EncryptRequest {
                 tenant_id,
@@ -67,7 +68,8 @@ impl CryptoClient {
         wrapped: &str,
         aad: Vec<u8>,
     ) -> Result<Vec<u8>, String> {
-        let mut client = CryptoServiceClient::new(self.channel.clone());
+        let mut client =
+            CryptoServiceClient::new(wslvault_core::grpc_auth::authed(self.channel.clone()));
         let resp = client
             .decrypt(crypto_proto::DecryptRequest {
                 tenant_id,

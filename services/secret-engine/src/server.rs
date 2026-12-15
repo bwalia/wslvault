@@ -161,7 +161,10 @@ async fn run_grpc(
         policy_client,
         lease_client,
     );
-    let svc = SecretServiceServer::new(service_impl);
+    // The gRPC surface takes the tenant from the body and the principal and
+    // policies from metadata, so only other wslvault services may call it.
+    wslvault_core::grpc_auth::warn_if_unconfigured("secret-engine");
+    let svc = SecretServiceServer::with_interceptor(service_impl, wslvault_core::grpc_auth::check);
 
     info!(addr = %addr, "starting gRPC server");
 
