@@ -1,16 +1,20 @@
 // WSLVault Secret Lifecycle Example — Go
 //
 // Shows the full flow:
+//   0. Exchange an API key for a short-lived JWT via /v1/auth/api-key
 //   1. Write a secret (base64-encoded payload)
 //   2. Read the secret back and decode it
 //   3. List secrets
 //   4. Read a specific version
 //   5. Soft-delete a version
-//   6. (Optional) Exchange an API key for a JWT via /v1/auth/api-key
+//
+// The tenant, principal and policies all come from the signed token; services
+// ignore X-Tenant-Id / X-Policies headers.
 //
 // Usage:
 //   VAULT_ADDR=http://localhost:8081 \
-//   VAULT_TENANT_ID=019d813d-74bc-7660-89a7-f02fd9f2736d \
+//   VAULT_IDENTITY_ADDR=http://localhost:18082 \
+//   VAULT_API_KEY=wslv_... \
 //   go run wslvault_example.go
 //
 // No external dependencies — uses only the standard library.
@@ -50,21 +54,13 @@ type deleteRequest struct {
 
 // vaultClient holds the configuration for making requests to WSLVault.
 type vaultClient struct {
-	vaultAddr   string
-	tenantID    string
-	principalID string
-	policies    string
-	http        *http.Client
+	vaultAddr string
+	token     string // JWT from /v1/auth/api-key; empty only for the login call
+	http      *http.Client
 }
 
-func newVaultClient(vaultAddr, tenantID, principalID, policies string) *vaultClient {
-	return &vaultClient{
-		vaultAddr:   vaultAddr,
-		tenantID:    tenantID,
-		principalID: principalID,
-		policies:    policies,
-		http:        &http.Client{},
-	}
+func newVaultClient(vaultAddr string) *vaultClient {
+	return &vaultClient{vaultAddr: vaultAddr, http: &http.Client{}}
 }
 
 // do sends an authenticated HTTP request and decodes the JSON response into dest.
@@ -84,12 +80,10 @@ func (c *vaultClient) do(method, url string, body any, dest any) error {
 		return fmt.Errorf("build request: %w", err)
 	}
 
-	// In production the gateway injects X-Principal-Id / X-Policies from the JWT.
-	// When calling the secret-engine directly (dev / service mesh), pass them manually.
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("X-Tenant-Id", c.tenantID)
-	req.Header.Set("X-Principal-Id", c.principalID)
-	req.Header.Set("X-Policies", c.policies)
+	if c.token != "" {
+		req.Header.Set("Authorization", "Bearer "+c.token)
+	}
 
 	resp, err := c.http.Do(req)
 	if err != nil {
@@ -114,24 +108,39 @@ func (c *vaultClient) do(method, url string, body any, dest any) error {
 	return nil
 }
 
-// Optional: exchange an API key for a JWT.
-//
-//	func exchangeAPIKey(identityAddr, apiKey, tenantID string) (string, error) {
-//	    body := fmt.Sprintf(`{"api_key":"%s","tenant_id":"%s"}`, apiKey, tenantID)
-//	    req, _ := http.NewRequest("POST", identityAddr+"/v1/auth/api-key",
-//	        strings.NewReader(body))
-//	    req.Header.Set("Content-Type", "application/json")
-//	    resp, err := http.DefaultClient.Do(req)
-//	    // ... parse resp.body["token"]
-//	}
+// login exchanges a raw API key for a short-lived JWT.
+func login(identityAddr, apiKey string) (string, error) {
+	var out struct {
+		Token string `json:"token"`
+	}
+	err := newVaultClient(identityAddr).do("POST", identityAddr+"/v1/auth/api-key",
+		map[string]string{"api_key": apiKey}, &out)
+	if err != nil {
+		return "", err
+	}
+	if out.Token == "" {
+		// Keys with MFA enabled answer with a challenge instead of a token.
+		return "", fmt.Errorf("API key login returned no token (MFA required?)")
+	}
+	return out.Token, nil
+}
 
 func main() {
 	vaultAddr := envOrDefault("VAULT_ADDR", "http://localhost:8081")
-	tenantID := envOrDefault("VAULT_TENANT_ID", "019d813d-74bc-7660-89a7-f02fd9f2736d")
-	principalID := envOrDefault("VAULT_PRINCIPAL_ID", "go-example")
-	policies := envOrDefault("VAULT_POLICIES", "admin")
+	identityAddr := envOrDefault("VAULT_IDENTITY_ADDR", "http://localhost:18082")
+	apiKey := os.Getenv("VAULT_API_KEY")
+	if apiKey == "" {
+		fatalf("set VAULT_API_KEY to a wslv_... API key")
+	}
 
-	client := newVaultClient(vaultAddr, tenantID, principalID, policies)
+	// ── 0. Log in ──────────────────────────────────────────────────────────────
+	fmt.Println("==> 0. Exchanging API key for JWT...")
+	token, err := login(identityAddr, apiKey)
+	if err != nil {
+		fatalf("login: %v", err)
+	}
+	client := newVaultClient(vaultAddr)
+	client.token = token
 
 	// ── 1. Write a secret ──────────────────────────────────────────────────────
 	fmt.Printf("==> 1. Writing secret to '%s'...\n", secretPath)

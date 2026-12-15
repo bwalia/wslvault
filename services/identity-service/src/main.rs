@@ -476,7 +476,6 @@ async fn main() -> Result<(), anyhow::Error> {
         azure_workload_manager,
         revocation_pool,
     );
-    let grpc_service = IdentityServiceServer::new(identity_svc);
 
     // Build the tenant store (database-backed when DATABASE_URL is set,
     // otherwise in-memory fallback).
@@ -556,6 +555,11 @@ async fn main() -> Result<(), anyhow::Error> {
     // operation would break silently.
     let admin_auth = api_keys::AdminAuth::from_env(token_manager_for_api_keys.clone())
         .with_signing_keys(signing_keys.clone());
+    wslvault_core::grpc_auth::warn_if_unconfigured("identity-service");
+    let grpc_service = IdentityServiceServer::with_interceptor(
+        identity_svc.with_admin_auth(admin_auth.clone()),
+        wslvault_core::grpc_auth::check,
+    );
 
     let api_key_state = api_keys::ApiKeyState {
         manager: api_key_manager,
@@ -737,8 +741,17 @@ async fn main() -> Result<(), anyhow::Error> {
     // Each is `Option<Router>` — absent when the feature is not configured.
     let mut protected_routes: Router = tenant_handlers::router(tenant_store, admin_auth.clone())
         .merge(api_keys::router(api_key_state, admin_auth.clone()))
-        .merge(quota_handlers::router(quota_state))
-        .merge(scim::router().with_state(scim_state));
+        // Quotas and SCIM are platform administration. They relied on the
+        // gateway secret alone, which is unset in Helm, so both were open to
+        // anyone who could reach the service.
+        .merge(
+            quota_handlers::router(quota_state)
+                .merge(scim::router().with_state(scim_state))
+                .layer(axum::middleware::from_fn_with_state(
+                    admin_auth.clone(),
+                    api_keys::require_admin,
+                )),
+        );
 
     // Tenant invitations. Needs a database: an invitation is a durable,
     // single-use record, and an in-memory one would be silently forgotten on

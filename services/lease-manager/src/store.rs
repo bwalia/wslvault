@@ -107,13 +107,65 @@ impl LeaseRecord {
         let target: wslvault_core::types::lease::LeaseTarget =
             serde_json::from_str(&self.target_data).ok()?;
         match target {
+            // The revocation must outlive the JWT. The lease's own expiry was
+            // used alone, and the lease TTL is capped at max_ttl, so a longer
+            // token came back to life once its revocation row was reaped.
             wslvault_core::types::lease::LeaseTarget::Token {
                 token_id,
                 principal_id,
-            } => Some((token_id, principal_id, self.expires_at.timestamp())),
+                token_expires_at,
+            } => Some((
+                token_id,
+                principal_id,
+                self.expires_at.timestamp().max(token_expires_at),
+            )),
             _ => None,
         }
     }
+}
+
+/// Why a lease could not be revoked.
+#[derive(Debug)]
+pub enum RevokeError {
+    /// The lease backs a token, and identity-service could not be told to
+    /// revoke it.
+    IdentityUnavailable(String),
+    NotFound,
+    Internal(String),
+}
+
+/// Revoke a lease, revoking the token it backs (if any) first.
+///
+/// Marking a token lease revoked without putting the token on identity's
+/// revocation list leaves the JWT working until its exp, while the caller is
+/// told it was revoked. That is refused rather than reported as success. HTTP
+/// and gRPC both come through here; gRPC used to skip the token entirely.
+pub async fn revoke_lease_and_token(
+    store: &dyn LeaseStoreBackend,
+    identity: Option<&crate::identity_client::IdentityClient>,
+    record: &LeaseRecord,
+) -> Result<(), RevokeError> {
+    if record.state == LeaseState::Revoked {
+        return Ok(());
+    }
+    if let Some((hash, principal_id, expires_at)) = record.token_revocation() {
+        let client = identity.ok_or_else(|| {
+            RevokeError::IdentityUnavailable(
+                "IDENTITY_SERVICE_GRPC is unset, so the lease's token cannot be revoked".into(),
+            )
+        })?;
+        client
+            .revoke_token_by_hash(&hash, &record.tenant_id, &principal_id, expires_at)
+            .await
+            .map_err(RevokeError::IdentityUnavailable)?;
+    }
+    store.revoke_lease(&record.id).await.map_err(|e| {
+        if e.contains("not found") {
+            RevokeError::NotFound
+        } else {
+            RevokeError::Internal(e)
+        }
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -291,5 +343,48 @@ impl LeaseStoreBackend for InMemoryLeaseStore {
             record.state = LeaseState::Expired;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn token_lease(lease_expires_at: i64, token_expires_at: i64) -> LeaseRecord {
+        let target = wslvault_core::types::lease::LeaseTarget::Token {
+            token_id: "a".repeat(64),
+            principal_id: "p".into(),
+            token_expires_at,
+        };
+        LeaseRecord {
+            id: LeaseId::new(),
+            tenant_id: "t".into(),
+            target_type: "token".into(),
+            target_data: serde_json::to_string(&target).unwrap(),
+            state: LeaseState::Active,
+            ttl_seconds: 60,
+            max_ttl_seconds: 60,
+            renewable: true,
+            issued_at: Utc::now(),
+            expires_at: DateTime::from_timestamp(lease_expires_at, 0).unwrap(),
+            revoked_at: None,
+        }
+    }
+
+    /// A revocation must last until the later of the lease and the token.
+    #[test]
+    fn a_token_revocation_outlives_both_lease_and_token() {
+        let (_, _, until) = token_lease(1_000, 5_000).token_revocation().unwrap();
+        assert_eq!(
+            until, 5_000,
+            "a capped lease must not cut the revocation short"
+        );
+
+        let (_, _, until) = token_lease(9_000, 5_000).token_revocation().unwrap();
+        assert_eq!(until, 9_000);
+
+        // Rows written before token_expires_at existed fall back to the lease.
+        let (_, _, until) = token_lease(1_000, 0).token_revocation().unwrap();
+        assert_eq!(until, 1_000);
     }
 }

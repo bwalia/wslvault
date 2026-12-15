@@ -91,19 +91,25 @@ fn parse_display_name_filter(filter: &str) -> Option<String> {
 
 /// Adds a policy to a user's `PrincipalRecord` in the principal store.
 ///
-/// No-ops silently if the user principal does not exist or the policy is
-/// already present, so group-member sync is idempotent.
+/// Idempotent: a policy already present is left alone. A member with no
+/// principal is skipped (nothing to grant to). `Err` means the store could not
+/// be read or written; the handler must then fail the request so the IdP
+/// retries, instead of believing access moved when it did not.
 /// Tenant SCIM-provisioned principals are created under (see `create_user`).
 const SCIM_TENANT: &str = "scim";
 
-fn add_policy_to_principal(state: &ScimState, user_id: &str, policy_name: &str) {
+fn add_policy_to_principal(
+    state: &ScimState,
+    user_id: &str,
+    policy_name: &str,
+) -> Result<(), String> {
     // SCIM users are stored under the "scim" tenant by create_user, so the
     // record is located by scanning that tenant.
     let records = match state.principals.list_principals(SCIM_TENANT) {
         Ok(r) => r,
         Err(e) => {
             warn!(error = %e, "could not list principals during policy sync");
-            return;
+            return Err(e.to_string());
         }
     };
 
@@ -112,11 +118,11 @@ fn add_policy_to_principal(state: &ScimState, user_id: &str, policy_name: &str) 
             user_id = %user_id,
             "SCIM: group member has no matching principal; not granting"
         );
-        return;
+        return Ok(());
     };
 
     if record.policies.iter().any(|p| p == policy_name) {
-        return; // Already granted — group sync is idempotent.
+        return Ok(()); // Already granted — group sync is idempotent.
     }
 
     let mut merged = record.policies.clone();
@@ -126,37 +132,49 @@ fn add_policy_to_principal(state: &ScimState, user_id: &str, policy_name: &str) 
         .principals
         .update_policies(SCIM_TENANT, user_id, merged)
     {
-        Ok(()) => info!(
-            user_id = %user_id,
-            policy = %policy_name,
-            "SCIM: policy granted to principal"
-        ),
-        Err(e) => error!(
-            user_id = %user_id,
-            policy = %policy_name,
-            error = %e,
-            "SCIM: FAILED to grant policy — the IdP believes access was granted"
-        ),
+        Ok(()) => {
+            info!(
+                user_id = %user_id,
+                policy = %policy_name,
+                "SCIM: policy granted to principal"
+            );
+            Ok(())
+        }
+        Err(e) => {
+            error!(
+                user_id = %user_id,
+                policy = %policy_name,
+                error = %e,
+                "SCIM: FAILED to grant policy; failing the request so the IdP retries"
+            );
+            Err(e.to_string())
+        }
     }
 }
 
-/// Removes a policy from a user's `PrincipalRecord`.
-fn remove_policy_from_principal(state: &ScimState, user_id: &str, policy_name: &str) {
+/// Removes a policy from a user's `PrincipalRecord`. `Err` as for
+/// [`add_policy_to_principal`]; this is the direction where a swallowed
+/// failure leaves a deprovisioned user with access.
+fn remove_policy_from_principal(
+    state: &ScimState,
+    user_id: &str,
+    policy_name: &str,
+) -> Result<(), String> {
     let records = match state.principals.list_principals(SCIM_TENANT) {
         Ok(r) => r,
         Err(e) => {
             warn!(error = %e, "could not list principals during policy removal");
-            return;
+            return Err(e.to_string());
         }
     };
 
     let Some(record) = records.into_iter().find(|r| r.id == user_id) else {
         // Nothing to revoke from. Not an error: the user may already be gone.
-        return;
+        return Ok(());
     };
 
     if !record.policies.iter().any(|p| p == policy_name) {
-        return; // Already revoked.
+        return Ok(()); // Already revoked.
     }
 
     let remaining: Vec<String> = record
@@ -170,20 +188,30 @@ fn remove_policy_from_principal(state: &ScimState, user_id: &str, policy_name: &
         .principals
         .update_policies(SCIM_TENANT, user_id, remaining)
     {
-        Ok(()) => info!(
-            user_id = %user_id,
-            policy = %policy_name,
-            "SCIM: policy revoked from principal"
-        ),
-        // Deprovisioning is the direction that matters: the IdP has been told
-        // the user lost access. Log at ERROR so it cannot pass unnoticed.
-        Err(e) => error!(
-            user_id = %user_id,
-            policy = %policy_name,
-            error = %e,
-            "SCIM: FAILED to revoke policy — the user MAY STILL HAVE ACCESS"
-        ),
+        Ok(()) => {
+            info!(
+                user_id = %user_id,
+                policy = %policy_name,
+                "SCIM: policy revoked from principal"
+            );
+            Ok(())
+        }
+        Err(e) => {
+            error!(
+                user_id = %user_id,
+                policy = %policy_name,
+                error = %e,
+                "SCIM: FAILED to revoke policy; failing the request so the IdP retries"
+            );
+            Err(e.to_string())
+        }
     }
+}
+
+/// Response for a principal-store failure during group sync. 500 makes the
+/// IdP retry; the group change is not saved, so the retry redoes all of it.
+fn sync_failed(detail: String) -> axum::response::Response {
+    internal_error(format!("could not update member policies: {detail}")).into_response()
 }
 
 // ---------------------------------------------------------------------------
@@ -231,7 +259,9 @@ pub async fn create_group(
 
     // Sync initial members to principal store.
     for member in &body.members {
-        add_policy_to_principal(&state, &member.value, &body.display_name);
+        if let Err(e) = add_policy_to_principal(&state, &member.value, &body.display_name) {
+            return sync_failed(e);
+        }
     }
 
     if let Err(e) = state.store.insert_group(&body).await {
@@ -316,22 +346,20 @@ pub async fn replace_group(
         }
     };
 
-    let policy_name = body.display_name.clone();
-
-    // Compute member deltas for policy sync.
-    let old_member_ids: std::collections::HashSet<&str> =
-        existing.members.iter().map(|m| m.value.as_str()).collect();
-    let new_member_ids: std::collections::HashSet<&str> =
-        body.members.iter().map(|m| m.value.as_str()).collect();
-
-    // Members added — grant policy.
-    for added_id in new_member_ids.difference(&old_member_ids) {
-        add_policy_to_principal(&state, added_id, &policy_name);
+    // Revoke the old grant from every old member, then grant the new one to
+    // every new member. Both steps are idempotent, so this covers member
+    // changes and a rename alike. Diffing members under the NEW name alone
+    // left a renamed group's members holding the old policy for good.
+    for member in &existing.members {
+        if let Err(e) = remove_policy_from_principal(&state, &member.value, &existing.display_name)
+        {
+            return sync_failed(e);
+        }
     }
-
-    // Members removed — revoke policy.
-    for removed_id in old_member_ids.difference(&new_member_ids) {
-        remove_policy_from_principal(&state, removed_id, &policy_name);
+    for member in &body.members {
+        if let Err(e) = add_policy_to_principal(&state, &member.value, &body.display_name) {
+            return sync_failed(e);
+        }
     }
 
     // Preserve server-assigned ID, timestamps.
@@ -373,6 +401,8 @@ pub async fn update_group(
         }
     };
 
+    let original_name = group.display_name.clone();
+
     for op in patch.operations {
         match (op.op, op.path.as_deref(), op.value) {
             // Add member(s) to the group.
@@ -380,7 +410,10 @@ pub async fn update_group(
                 let policy_name = group.display_name.clone();
                 if let Ok(new_members) = serde_json::from_value::<Vec<ScimMemberRef>>(val) {
                     for member in new_members {
-                        add_policy_to_principal(&state, &member.value, &policy_name);
+                        if let Err(e) = add_policy_to_principal(&state, &member.value, &policy_name)
+                        {
+                            return sync_failed(e);
+                        }
                         if !group.members.iter().any(|m| m.value == member.value) {
                             group.members.push(member);
                         }
@@ -397,13 +430,20 @@ pub async fn update_group(
                         .filter_map(|v| v.get("value")?.as_str().map(|s| s.to_string()))
                         .collect();
                     for user_id in &ids_to_remove {
-                        remove_policy_from_principal(&state, user_id, &policy_name);
+                        if let Err(e) = remove_policy_from_principal(&state, user_id, &policy_name)
+                        {
+                            return sync_failed(e);
+                        }
                     }
                     group.members.retain(|m| !ids_to_remove.contains(&m.value));
                 } else {
                     // No value — remove all members.
                     for member in &group.members {
-                        remove_policy_from_principal(&state, &member.value, &group.display_name);
+                        if let Err(e) =
+                            remove_policy_from_principal(&state, &member.value, &group.display_name)
+                        {
+                            return sync_failed(e);
+                        }
                     }
                     group.members.clear();
                 }
@@ -432,6 +472,18 @@ pub async fn update_group(
         }
     }
 
+    // A rename moves the grant: members lose the old policy name and get the
+    // new one. Without this they kept the old policy after the rename.
+    if group.display_name != original_name {
+        for member in &group.members {
+            if let Err(e) = remove_policy_from_principal(&state, &member.value, &original_name)
+                .and_then(|()| add_policy_to_principal(&state, &member.value, &group.display_name))
+            {
+                return sync_failed(e);
+            }
+        }
+    }
+
     // Update lastModified.
     if let Some(meta) = group.meta.as_mut() {
         meta.last_modified = Utc::now().to_rfc3339();
@@ -454,6 +506,23 @@ pub async fn delete_group(
     State(state): State<ScimState>,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
+    // Revoke first, delete second. Deleting first meant a failed revoke could
+    // never be retried: the IdP's retry found no group (404) and stopped.
+    let group = match state.store.get_group(&id).await {
+        Ok(Some(g)) => g,
+        Ok(None) => return not_found(&id).into_response(),
+        Err(e) => {
+            warn!(error = %e, "SCIM store error getting group for delete");
+            return internal_error("group store unavailable").into_response();
+        }
+    };
+
+    for member in &group.members {
+        if let Err(e) = remove_policy_from_principal(&state, &member.value, &group.display_name) {
+            return sync_failed(e);
+        }
+    }
+
     let deleted_group = match state.store.delete_group(&id).await {
         Ok(Some(g)) => g,
         Ok(None) => return not_found(&id).into_response(),
@@ -462,11 +531,6 @@ pub async fn delete_group(
             return internal_error("group store unavailable").into_response();
         }
     };
-
-    // Revoke the policy from all former members.
-    for member in &deleted_group.members {
-        remove_policy_from_principal(&state, &member.value, &deleted_group.display_name);
-    }
 
     info!(group_id = %id, display_name = %deleted_group.display_name, "SCIM group deleted");
     StatusCode::NO_CONTENT.into_response()
@@ -541,7 +605,7 @@ mod tests {
     #[test]
     fn adding_a_group_member_grants_the_policy() {
         let (state, id) = state_with_user(&["default"]);
-        add_policy_to_principal(&state, &id, "engineering");
+        add_policy_to_principal(&state, &id, "engineering").unwrap();
         let got = policies_of(&state, &id);
         assert!(
             got.contains(&"engineering".to_string()),
@@ -556,7 +620,7 @@ mod tests {
     #[test]
     fn removing_a_group_member_revokes_the_policy() {
         let (state, id) = state_with_user(&["default", "engineering"]);
-        remove_policy_from_principal(&state, &id, "engineering");
+        remove_policy_from_principal(&state, &id, "engineering").unwrap();
         let got = policies_of(&state, &id);
         assert!(
             !got.contains(&"engineering".to_string()),
@@ -571,15 +635,15 @@ mod tests {
     #[test]
     fn group_sync_is_idempotent() {
         let (state, id) = state_with_user(&["engineering"]);
-        add_policy_to_principal(&state, &id, "engineering");
+        add_policy_to_principal(&state, &id, "engineering").unwrap();
         assert_eq!(
             policies_of(&state, &id),
             vec!["engineering"],
             "no duplicate"
         );
 
-        remove_policy_from_principal(&state, &id, "engineering");
-        remove_policy_from_principal(&state, &id, "engineering");
+        remove_policy_from_principal(&state, &id, "engineering").unwrap();
+        remove_policy_from_principal(&state, &id, "engineering").unwrap();
         assert!(policies_of(&state, &id).is_empty());
     }
 
@@ -587,12 +651,97 @@ mod tests {
     fn a_member_with_no_principal_is_not_silently_ignored_as_success() {
         let (state, _) = state_with_user(&[]);
         // Must not panic, and must not invent a record.
-        add_policy_to_principal(&state, "nobody", "engineering");
+        add_policy_to_principal(&state, "nobody", "engineering").unwrap();
         assert!(state
             .principals
             .list_principals(SCIM_TENANT)
             .unwrap()
             .iter()
             .all(|r| r.id != "nobody"));
+    }
+
+    fn group(name: &str, members: &[&str]) -> ScimGroup {
+        serde_json::from_value(serde_json::json!({
+            "schemas": [SCHEMA_GROUP],
+            "displayName": name,
+            "members": members.iter().map(|m| serde_json::json!({ "value": m })).collect::<Vec<_>>(),
+        }))
+        .unwrap()
+    }
+
+    async fn only_group_id(state: &ScimState) -> String {
+        let (groups, _) = state.store.list_groups(None, 0, 10).await.unwrap();
+        groups[0].id.clone().unwrap()
+    }
+
+    /// Renaming a group moves its grant. Members used to keep the old
+    /// policy after a rename, and never got the new one.
+    #[tokio::test]
+    async fn renaming_a_group_by_patch_moves_its_policy() {
+        let (state, id) = state_with_user(&["default"]);
+        let created = create_group(State(state.clone()), Json(group("admins", &[&id])))
+            .await
+            .into_response();
+        assert_eq!(created.status(), StatusCode::CREATED);
+        assert!(policies_of(&state, &id).contains(&"admins".to_string()));
+
+        let patch: super::super::schemas::ScimPatchOp = serde_json::from_value(serde_json::json!({
+            "schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+            "Operations": [{ "op": "replace", "path": "displayName", "value": "readers" }],
+        }))
+        .unwrap();
+        let gid = only_group_id(&state).await;
+        let patched = update_group(State(state.clone()), Path(gid), Json(patch))
+            .await
+            .into_response();
+        assert_eq!(patched.status(), StatusCode::OK);
+
+        let got = policies_of(&state, &id);
+        assert!(
+            !got.contains(&"admins".to_string()),
+            "old grant kept: {got:?}"
+        );
+        assert!(
+            got.contains(&"readers".to_string()),
+            "new grant missing: {got:?}"
+        );
+        assert!(got.contains(&"default".to_string()));
+    }
+
+    #[tokio::test]
+    async fn renaming_a_group_by_put_moves_its_policy() {
+        let (state, id) = state_with_user(&[]);
+        let created = create_group(State(state.clone()), Json(group("admins", &[&id])))
+            .await
+            .into_response();
+        assert_eq!(created.status(), StatusCode::CREATED);
+        let gid = only_group_id(&state).await;
+
+        let replaced = replace_group(
+            State(state.clone()),
+            Path(gid),
+            Json(group("readers", &[&id])),
+        )
+        .await
+        .into_response();
+        assert_eq!(replaced.status(), StatusCode::OK);
+        assert_eq!(policies_of(&state, &id), vec!["readers"]);
+    }
+
+    /// Deleting a group revokes from its members.
+    #[tokio::test]
+    async fn deleting_a_group_revokes_its_policy() {
+        let (state, id) = state_with_user(&[]);
+        let created = create_group(State(state.clone()), Json(group("admins", &[&id])))
+            .await
+            .into_response();
+        assert_eq!(created.status(), StatusCode::CREATED);
+        let gid = only_group_id(&state).await;
+
+        let deleted = delete_group(State(state.clone()), Path(gid))
+            .await
+            .into_response();
+        assert_eq!(deleted.status(), StatusCode::NO_CONTENT);
+        assert!(policies_of(&state, &id).is_empty());
     }
 }

@@ -76,9 +76,10 @@ fn row_to_tenant(row: sqlx::postgres::PgRow) -> Tenant {
 }
 
 /// Retrieve a tenant by its ID.
+/// A soft-deleted tenant is reported as not found, like `get_tenant_by_slug`.
 pub async fn get_tenant(pool: &DbPool, tenant_id: &TenantId) -> Result<Tenant, VaultError> {
     let row = sqlx::query(&format!(
-        "SELECT {TENANT_COLS} FROM system.tenants WHERE id = $1"
+        "SELECT {TENANT_COLS} FROM system.tenants WHERE id = $1 AND deleted_at IS NULL"
     ))
     .bind(tenant_id.as_uuid())
     .fetch_optional(pool.inner())

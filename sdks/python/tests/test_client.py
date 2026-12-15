@@ -136,3 +136,52 @@ async def test_context_manager() -> None:
     """Test that the async context manager protocol works."""
     async with WslVaultClient(endpoint="https://vault.test") as client:
         assert client is not None
+
+
+async def test_policies_list_accepts_bare_array(
+    client: WslVaultClient, mock_api: respx.MockRouter
+) -> None:
+    mock_api.get("/v1/policies").respond(
+        200, json=[{"name": "default", "rules": []}, {"name": "admin", "rules": []}]
+    )
+
+    resp = await client.policies.list()
+    assert [p.name for p in resp.policies] == ["default", "admin"]
+
+
+async def test_audit_query_sends_from_and_to(
+    client: WslVaultClient, mock_api: respx.MockRouter
+) -> None:
+    from wslvault.models import AuditQueryFilters
+
+    route = mock_api.get("/v1/audit/events").respond(200, json={"events": [], "total": 0})
+
+    await client.audit.query(
+        AuditQueryFilters(start_time="2025-01-01T00:00:00Z", end_time="2025-01-02T00:00:00Z")
+    )
+    params = route.calls.last.request.url.params
+    assert params["from"] == "2025-01-01T00:00:00Z"
+    assert params["to"] == "2025-01-02T00:00:00Z"
+
+
+async def test_audit_query_parses_server_events(
+    client: WslVaultClient, mock_api: respx.MockRouter
+) -> None:
+    # The shape audit-service's AuditEventView serialises.
+    event = {
+        "event_id": "evt-001",
+        "principal": "user-1",
+        "action": "secret.read",
+        "resource": "prod/db",
+        "outcome": "success",
+        "timestamp": "2024-06-01T12:00:00Z",
+        "ip_address": "10.0.0.1",
+        "metadata": {"version": 3},
+        "verified": True,
+    }
+    mock_api.get("/v1/audit/events").respond(200, json={"events": [event], "total": 1})
+
+    resp = await client.audit.query()
+    assert resp.events[0].event_id == "evt-001"
+    assert resp.events[0].principal == "user-1"
+    assert resp.events[0].verified is True

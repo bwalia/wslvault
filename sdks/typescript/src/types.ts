@@ -75,14 +75,16 @@ export interface AuditQueryFilters {
 
 /** A single immutable audit event record. */
 export interface AuditEvent {
-  id: string;
-  tenant_id: string;
-  principal_id: string;
+  event_id: string;
+  principal: string;
   action: string;
   resource: string;
   outcome: string;
   outcome_detail?: string;
-  client_ip?: string;
+  ip_address?: string;
+  metadata?: unknown;
+  /** Whether the record's signature checked out when it was read back. */
+  verified?: boolean;
   timestamp: string;
 }
 
@@ -143,10 +145,6 @@ export interface TransitSignResponse {
 
 export interface TransitVerifyResponse {
   valid: boolean;
-}
-
-export interface TransitHashResponse {
-  hash: string;
 }
 
 export interface TransitHmacResponse {

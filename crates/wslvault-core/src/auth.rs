@@ -154,8 +154,11 @@ pub fn extract_token(headers: &HeaderMap) -> Option<String> {
 /// A miss re-fetches at most once every [`JWKS_MIN_REFETCH`], so an
 /// unrecognised `kid` — which is what a forged token looks like — cannot be
 /// used to hammer the identity-service.
+/// A JWKS entry as cached: the public key and its `wslv_owner`.
+type PublishedKey = (Vec<u8>, Option<String>);
+
 struct JwksCache {
-    keys: tokio::sync::RwLock<std::collections::HashMap<String, Vec<u8>>>,
+    keys: tokio::sync::RwLock<std::collections::HashMap<String, PublishedKey>>,
     last_fetch: tokio::sync::Mutex<Option<std::time::Instant>>,
 }
 
@@ -181,10 +184,39 @@ struct JwkEntry {
     kid: String,
     /// base64url-unpadded Ed25519 public key.
     x: String,
+    /// Tenant the key signs for, or [`SYSTEM_KEY_OWNER`].
+    #[serde(default, rename = "wslv_owner")]
+    owner: Option<String>,
+}
+
+/// `wslv_owner` value of the key that signs superuser tokens.
+pub const SYSTEM_KEY_OWNER: &str = "system";
+
+/// Whether a key published with `owner` may sign a token for `tenant_id`.
+///
+/// A tenant's key signs only that tenant's ordinary tokens, and the system key
+/// signs only superuser tokens. Without this check any tenant's key could sign
+/// a token naming another tenant, or a superuser token, and it would verify.
+///
+/// `None` means the JWKS came from an identity-service that predates the
+/// field. It is accepted so a rolling upgrade does not reject every token.
+// ponytail: remove the None arm once every region publishes wslv_owner.
+pub fn key_may_sign(owner: Option<&str>, tenant_id: &str, superuser: bool) -> bool {
+    match owner {
+        None => true,
+        Some(SYSTEM_KEY_OWNER) => superuser,
+        Some(t) => {
+            !superuser
+                && matches!(
+                    (uuid::Uuid::parse_str(t), uuid::Uuid::parse_str(tenant_id)),
+                    (Ok(a), Ok(b)) if a == b
+                )
+        }
+    }
 }
 
 impl JwksCache {
-    async fn public_key_for(&self, kid: &str) -> Result<Vec<u8>, AuthFailure> {
+    async fn public_key_for(&self, kid: &str) -> Result<PublishedKey, AuthFailure> {
         if let Some(k) = self.keys.read().await.get(kid) {
             return Ok(k.clone());
         }
@@ -234,7 +266,7 @@ impl JwksCache {
         for entry in doc.keys {
             match base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(&entry.x) {
                 Ok(raw) if raw.len() == 32 => {
-                    keys.insert(entry.kid, raw);
+                    keys.insert(entry.kid, (raw, entry.owner));
                 }
                 _ => {
                     tracing::warn!(kid = %entry.kid, "skipping malformed JWKS entry");
@@ -273,13 +305,20 @@ async fn verify_token_async(token: &str) -> Result<TokenClaims, AuthFailure> {
             let kid = header
                 .kid
                 .ok_or_else(|| AuthFailure("EdDSA token carries no kid".to_string()))?;
-            let public_key = jwks_cache().public_key_for(&kid).await?;
+            let (public_key, owner) = jwks_cache().public_key_for(&kid).await?;
 
             let mut validation = Validation::new(Algorithm::EdDSA);
             validation.validate_aud = false;
-            decode::<TokenClaims>(token, &DecodingKey::from_ed_der(&public_key), &validation)
-                .map(|d| d.claims)
-                .map_err(|e| AuthFailure(format!("invalid token: {e}")))
+            let claims =
+                decode::<TokenClaims>(token, &DecodingKey::from_ed_der(&public_key), &validation)
+                    .map(|d| d.claims)
+                    .map_err(|e| AuthFailure(format!("invalid token: {e}")))?;
+            if !key_may_sign(owner.as_deref(), &claims.tenant_id, claims.superuser) {
+                return Err(AuthFailure(format!(
+                    "key {kid:?} is not allowed to sign this token"
+                )));
+            }
+            Ok(claims)
         }
         Algorithm::HS256 => verify_token(token),
         other => Err(AuthFailure(format!(
@@ -309,13 +348,24 @@ fn verify_token(token: &str) -> Result<TokenClaims, AuthFailure> {
     // its own tokens. The EdDSA path beside it has always cleared the flag.
     let mut validation = Validation::new(Algorithm::HS256);
     validation.validate_aud = false;
-    decode::<TokenClaims>(
+    let claims = decode::<TokenClaims>(
         token,
         &DecodingKey::from_secret(secret.as_bytes()),
         &validation,
     )
     .map(|data| data.claims)
-    .map_err(|e| AuthFailure(format!("invalid token: {e}")))
+    .map_err(|e| AuthFailure(format!("invalid token: {e}")))?;
+
+    // identity-service never issues a superuser token under this secret
+    // (`issue_for_tenant` refuses), but every service that verifies these
+    // tokens holds it and so could forge one, and the claim grants every
+    // tenant. Only the system key may sign it.
+    if claims.superuser {
+        return Err(AuthFailure(
+            "a superuser token must be signed by the system key, not the shared secret".to_string(),
+        ));
+    }
+    Ok(claims)
 }
 
 /// Optional lookup into the durable token-revocation list.
@@ -760,6 +810,36 @@ mod tests {
         );
     }
 
+    /// Every service holds the shared secret, so a superuser claim under it is
+    /// one any of them could have forged.
+    #[tokio::test]
+    async fn a_shared_secret_superuser_token_is_refused() {
+        use jsonwebtoken::{encode, EncodingKey, Header};
+
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        std::env::set_var(JWT_SECRET_ENV, "test-secret-at-least-32-bytes-long!!");
+        std::env::remove_var(TRUST_GATEWAY_HEADERS_ENV);
+
+        let token = encode(
+            &Header::new(Algorithm::HS256),
+            &serde_json::json!({
+                "sub": "forger",
+                "tenant_id": "acme",
+                "policies": [],
+                "superuser": true,
+                "exp": chrono::Utc::now().timestamp() + 3600,
+            }),
+            &EncodingKey::from_secret(b"test-secret-at-least-32-bytes-long!!"),
+        )
+        .expect("test token should encode");
+
+        let result =
+            resolve_identity(&headers(&[("authorization", &format!("Bearer {token}"))])).await;
+        std::env::remove_var(JWT_SECRET_ENV);
+
+        assert!(result.is_err(), "a forged superuser token must not verify");
+    }
+
     // ── Superuser ────────────────────────────────────────────────────────────
 
     fn identity(superuser: bool) -> Identity {
@@ -834,5 +914,26 @@ mod tests {
             .build()
             .expect("runtime")
             .block_on(f)
+    }
+
+    #[test]
+    fn a_tenant_key_signs_only_its_own_ordinary_tokens() {
+        let t = "0190c0de-0000-7000-8000-000000000001";
+        let other = "0190c0de-0000-7000-8000-000000000002";
+        assert!(key_may_sign(Some(t), t, false));
+        assert!(key_may_sign(Some(t), &t.to_uppercase(), false));
+        assert!(!key_may_sign(Some(t), other, false), "another tenant's key");
+        assert!(
+            !key_may_sign(Some(t), t, true),
+            "a tenant key minting a superuser"
+        );
+        assert!(!key_may_sign(Some(t), "not-a-uuid", false));
+    }
+
+    #[test]
+    fn the_system_key_signs_only_superuser_tokens() {
+        let t = "0190c0de-0000-7000-8000-000000000001";
+        assert!(key_may_sign(Some(SYSTEM_KEY_OWNER), t, true));
+        assert!(!key_may_sign(Some(SYSTEM_KEY_OWNER), t, false));
     }
 }

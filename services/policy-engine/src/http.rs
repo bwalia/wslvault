@@ -240,13 +240,27 @@ async fn health_handler() -> impl IntoResponse {
     )
 }
 
+/// A store failure as a response. A missing policy is `Ok(None)`, so an error
+/// means the store could not answer, which is not the caller's fault.
+fn store_unavailable(err: wslvault_core::error::VaultError) -> axum::response::Response {
+    tracing::error!(error = %err, "policy store error");
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(serde_json::json!({ "message": "policy store unavailable" })),
+    )
+        .into_response()
+}
+
 /// GET /v1/policies
 async fn list_policies(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
     let tid = match caller_tenant(&headers).await {
         Ok(t) => t,
         Err(r) => return r,
     };
-    let docs = state.store.get_all_for_tenant(&tid).await;
+    let docs = match state.store.get_all_for_tenant(&tid).await {
+        Ok(d) => d,
+        Err(e) => return store_unavailable(e),
+    };
     let dtos: Vec<_> = docs.into_iter().map(doc_to_dto).collect();
     (StatusCode::OK, Json(dtos)).into_response()
 }
@@ -271,7 +285,9 @@ async fn create_policy(
                 .into_response()
         }
     };
-    state.store.put_policy(&tid, doc.clone()).await;
+    if let Err(e) = state.store.put_policy(&tid, doc.clone()).await {
+        return store_unavailable(e);
+    }
     {
         let mut guard = state.compiled.write().await;
         guard.upsert(tid.clone(), doc.name.clone(), doc.rules.clone());
@@ -290,8 +306,9 @@ async fn get_policy(
         Err(r) => return r,
     };
     match state.store.get_policy(&tid, &name).await {
-        Some(doc) => (StatusCode::OK, Json(doc_to_dto(doc))).into_response(),
-        None => (
+        Ok(Some(doc)) => (StatusCode::OK, Json(doc_to_dto(doc))).into_response(),
+        Err(e) => store_unavailable(e),
+        Ok(None) => (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({ "message": "policy not found" })),
         )
@@ -321,7 +338,9 @@ async fn upsert_policy(
                 .into_response()
         }
     };
-    state.store.put_policy(&tid, doc.clone()).await;
+    if let Err(e) = state.store.put_policy(&tid, doc.clone()).await {
+        return store_unavailable(e);
+    }
     {
         let mut guard = state.compiled.write().await;
         guard.upsert(tid.clone(), doc.name.clone(), doc.rules.clone());
@@ -340,7 +359,8 @@ async fn delete_policy(
         Err(r) => return r,
     };
     match state.store.delete_policy(&tid, &name).await {
-        Some(_) => {
+        Err(e) => store_unavailable(e),
+        Ok(true) => {
             // Drop it from the live snapshot too. Without this the deleted
             // policy keeps granting access until the next background
             // recompilation tick.
@@ -348,7 +368,7 @@ async fn delete_policy(
             guard.remove(&tid, &name);
             StatusCode::NO_CONTENT.into_response()
         }
-        None => (
+        Ok(false) => (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({ "message": "policy not found" })),
         )
@@ -539,11 +559,12 @@ mod tests {
         state
             .store
             .put_policy(TENANT, dto_to_doc(dto).unwrap())
-            .await;
+            .await
+            .unwrap();
     }
 
     async fn paths_of(state: &AppState, name: &str) -> Option<Vec<String>> {
-        let doc = state.store.get_policy(TENANT, name).await?;
+        let doc = state.store.get_policy(TENANT, name).await.unwrap()?;
         let dto = doc_to_dto(doc);
         Some(dto.rules.into_iter().flat_map(|r| r.paths).collect())
     }
@@ -668,8 +689,11 @@ mod tests {
         );
     }
 
+    /// A superuser claim is honoured only from the system key. Under the
+    /// shared secret every service holds, it is a forgery; that a genuine
+    /// superuser needs no policy is pinned by `is_platform_admin`'s tests.
     #[tokio::test]
-    async fn a_superuser_manages_policies_without_the_policy_name() {
+    async fn a_shared_secret_superuser_claim_is_refused() {
         let s = state();
         let su = token(&[], true);
         assert_eq!(
@@ -681,7 +705,7 @@ mod tests {
                 Some(everything("ops"))
             )
             .await,
-            StatusCode::CREATED
+            StatusCode::UNAUTHORIZED
         );
     }
 

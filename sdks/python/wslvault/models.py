@@ -97,14 +97,16 @@ class AuditQueryFilters(_Base):
 class AuditEvent(_Base):
     """A single immutable audit event record."""
 
-    id: str
-    tenant_id: str
-    principal_id: str
+    event_id: str
+    principal: str
     action: str
     resource: str
     outcome: str
     outcome_detail: Optional[str] = None
-    client_ip: Optional[str] = None
+    ip_address: Optional[str] = None
+    metadata: Optional[Any] = None
+    # Whether the record's signature checked out when it was read back.
+    verified: Optional[bool] = None
     timestamp: str
 
 
@@ -169,10 +171,6 @@ class TransitSignResponse(_Base):
 
 class TransitVerifyResponse(_Base):
     valid: bool
-
-
-class TransitHashResponse(_Base):
-    hash: str
 
 
 class TransitHmacResponse(_Base):

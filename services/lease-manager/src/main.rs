@@ -124,7 +124,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     // Build the gRPC service.
-    let lease_service = LeaseServiceImpl::new(Arc::clone(&lease_store));
+    let lease_service = LeaseServiceImpl::new(Arc::clone(&lease_store), identity_client.clone());
     let grpc_addr = "0.0.0.0:50055".parse()?;
 
     // HTTP: unauthenticated /health plus authenticated /v1/leases*.
@@ -137,11 +137,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     info!("HTTP server listening on {}", health_addr);
 
     // Run both servers concurrently; if either fails the process exits.
+    wslvault_core::grpc_auth::warn_if_unconfigured("lease-manager");
     tokio::try_join!(
         // gRPC server
         async {
             GrpcServer::builder()
-                .add_service(LeaseServiceServer::new(lease_service))
+                .add_service(LeaseServiceServer::with_interceptor(
+                    lease_service,
+                    wslvault_core::grpc_auth::check,
+                ))
                 .serve(grpc_addr)
                 .await
                 .map_err(|e| -> Box<dyn std::error::Error> { Box::new(e) })

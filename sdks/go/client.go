@@ -84,7 +84,7 @@ type Config struct {
 	Timeout time.Duration
 
 	// MaxRetries is the maximum number of retry attempts for transient errors.
-	// Defaults to 3 when zero.
+	// Zero disables retries; negative values are treated as zero.
 	MaxRetries int
 
 	// HTTPClient is the underlying [http.Client] used to execute requests.
@@ -147,8 +147,8 @@ func NewClient(cfg Config) (*Client, error) {
 	}
 
 	maxRetries := cfg.MaxRetries
-	if maxRetries == 0 {
-		maxRetries = 3
+	if maxRetries < 0 {
+		maxRetries = 0
 	}
 
 	httpClient := cfg.HTTPClient

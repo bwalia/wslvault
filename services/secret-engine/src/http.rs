@@ -152,10 +152,19 @@ async fn validate_secret_environment(
         Ok(t) => t,
         Err(e) => {
             warn!(error = %e, %tenant_id, "tenant lookup failed during environment check");
-            // Fail open only when the tenant row is missing from a fresh/migrating
-            // DB; otherwise fail closed on database errors.
+            // A missing row can only mean a deleted tenant: `shared.secrets`
+            // has a foreign key to `system.tenants`, so a tenant with no row
+            // could not write anyway. This used to fail open, which let a
+            // soft-deleted tenant keep writing.
             if matches!(e, wslvault_core::VaultError::TenantNotFound { .. }) {
-                return Ok(());
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    Json(ApiError {
+                        code: "tenant_inactive",
+                        message: "this tenant has been deleted".into(),
+                    }),
+                )
+                    .into_response());
             }
             return Err((
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -542,7 +551,9 @@ pub async fn get_secret(
     let aad = format!("{}:{}", tenant_id, normalized_path).into_bytes();
 
     let mut crypto_client = match Ok::<_, tonic::transport::Error>(
-        crypto_proto::crypto_service_client::CryptoServiceClient::new(state.crypto_channel.clone()),
+        crypto_proto::crypto_service_client::CryptoServiceClient::new(
+            wslvault_core::grpc_auth::authed(state.crypto_channel.clone()),
+        ),
     ) {
         Ok(c) => c,
         Err(e) => {
@@ -766,7 +777,9 @@ pub async fn put_secret(
     let aad = format!("{}:{}", tenant_id, normalized_path).into_bytes();
 
     let mut crypto_client = match Ok::<_, tonic::transport::Error>(
-        crypto_proto::crypto_service_client::CryptoServiceClient::new(state.crypto_channel.clone()),
+        crypto_proto::crypto_service_client::CryptoServiceClient::new(
+            wslvault_core::grpc_auth::authed(state.crypto_channel.clone()),
+        ),
     ) {
         Ok(c) => c,
         Err(e) => {
@@ -1639,7 +1652,9 @@ pub async fn initiate_rotation(
 
     let aad = format!("{}:{}", tenant_id, normalized_path).into_bytes();
     let mut crypto_client = match Ok::<_, tonic::transport::Error>(
-        crypto_proto::crypto_service_client::CryptoServiceClient::new(state.crypto_channel.clone()),
+        crypto_proto::crypto_service_client::CryptoServiceClient::new(
+            wslvault_core::grpc_auth::authed(state.crypto_channel.clone()),
+        ),
     ) {
         Ok(c) => c,
         Err(e) => {
@@ -1798,7 +1813,12 @@ pub async fn confirm_rotation(
     // another one.
     let (old_version, new_version, grace_ends_at) = match state
         .store
-        .confirm_rotation(&tenant_id, &body.rotation_id, &principal_id)
+        .confirm_rotation(
+            &tenant_id,
+            &normalized_path,
+            &body.rotation_id,
+            &principal_id,
+        )
         .await
     {
         Ok(r) => r,
