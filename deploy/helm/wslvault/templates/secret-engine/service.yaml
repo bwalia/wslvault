@@ -15,8 +15,4 @@ spec:
       port: {{ .Values.secretEngine.httpPort }}
       targetPort: http
       protocol: TCP
-    - name: grpc
-      port: {{ .Values.secretEngine.grpcPort }}
-      targetPort: grpc
-      protocol: TCP
 {{- end }}

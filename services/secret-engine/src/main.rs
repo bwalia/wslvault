@@ -1,8 +1,9 @@
 //! secret-engine: KV secret storage service for the WSLVault platform.
 //!
-//! Provides two protocol surfaces:
-//! - gRPC on port 50052 (tonic, generated from wslvault.secret.v1 proto)
-//! - HTTP REST on port 8081 (axum, Vault-compatible paths)
+//! Serves HTTP REST on port 8081 (axum): the native `/v1/secret/*` API and the
+//! Vault-compatible `/v1/kv/*` mount. There is no gRPC surface: the one that
+//! existed took the tenant from the request body and the policies from
+//! unverified metadata, and nothing called it.
 //!
 //! Configuration is loaded via `VaultConfig::load()` which merges:
 //! 1. Compiled defaults
@@ -25,7 +26,6 @@
 //! if the lease-manager is unavailable, operations succeed in degraded mode.
 
 mod audit_client;
-mod grpc;
 mod health;
 mod http;
 mod kv2;
@@ -36,14 +36,16 @@ mod pg_store;
 mod policy_client;
 mod server;
 
+/// Generated client for the crypto-service.
+pub mod crypto_proto {
+    tonic::include_proto!("wslvault.crypto.v1");
+}
+
 use std::net::SocketAddr;
 
 use tracing::info;
 use tracing_subscriber::{fmt, prelude::*, EnvFilter};
 use wslvault_core::config::VaultConfig;
-
-/// Default gRPC listen address when none is provided in the configuration.
-const DEFAULT_GRPC_ADDR: &str = "0.0.0.0:50052";
 
 /// Default HTTP REST listen address when none is provided in the configuration.
 const DEFAULT_HTTP_ADDR: &str = "0.0.0.0:8081";
@@ -88,18 +90,7 @@ async fn main() -> anyhow::Result<()> {
         "secret-engine starting"
     );
 
-    // ── 3. Resolve listen addresses ─────────────────────────────────────────
-    // The gRPC address is derived from the shared `listen_addr` in VaultConfig,
-    // replacing the port with 50052 to avoid colliding with the HTTP port.
-    let grpc_addr: SocketAddr = std::env::var("GRPC_ADDR")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or_else(|| {
-            DEFAULT_GRPC_ADDR
-                .parse()
-                .expect("DEFAULT_GRPC_ADDR is a valid socket address")
-        });
-
+    // ── 3. Resolve the listen address ───────────────────────────────────────
     // The HTTP REST address uses port 8081 by default.
     let http_addr: SocketAddr = std::env::var("HTTP_ADDR")
         .ok()
@@ -139,7 +130,6 @@ async fn main() -> anyhow::Result<()> {
         .unwrap_or_else(|_| DEFAULT_LEASE_ENDPOINT.to_string());
 
     info!(
-        grpc_addr = %grpc_addr,
         http_addr = %http_addr,
         crypto_endpoint = %crypto_endpoint,
         audit_endpoint = %audit_endpoint,
@@ -156,7 +146,6 @@ async fn main() -> anyhow::Result<()> {
 
     // ── 9. Start servers ─────────────────────────────────────
     server::run(
-        grpc_addr,
         http_addr,
         crypto_endpoint,
         audit_endpoint,

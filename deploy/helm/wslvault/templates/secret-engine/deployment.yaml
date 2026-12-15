@@ -54,9 +54,6 @@ spec:
             - name: http
               containerPort: {{ .Values.secretEngine.httpPort }}
               protocol: TCP
-            - name: grpc
-              containerPort: {{ .Values.secretEngine.grpcPort }}
-              protocol: TCP
           env:
             # Shared token on internal gRPC calls. Optional: while the key is
             # absent the gRPC ports stay unauthenticated (the services log it).
@@ -68,8 +65,6 @@ spec:
                   optional: true
             - name: HTTP_PORT
               value: {{ .Values.secretEngine.httpPort | quote }}
-            - name: GRPC_PORT
-              value: {{ .Values.secretEngine.grpcPort | quote }}
             - name: DB_PASSWORD
               valueFrom:
                 secretKeyRef:

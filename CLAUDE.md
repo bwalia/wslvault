@@ -35,7 +35,7 @@ Facts and line numbers are as of 2026-12-15. Check a line before acting on it.
 | Service | HTTP | gRPC | Notes |
 |---|---|---|---|
 | crypto-service | 8080 | 50051 | key hierarchy, seal (`/v1/sys/init`, `unseal`, `seal`, `seal-status`); ports hard-coded |
-| secret-engine | 8081 | 50052 | `/v1/secret/*` native, `/v1/kv/*` Vault KV2 compatible, `/v1/auth/token/*`, `/v1/sys/health` |
+| secret-engine | 8081 | – | `/v1/secret/*` native, `/v1/kv/*` Vault KV2 compatible, `/v1/auth/token/*`, `/v1/sys/health` |
 | identity-service | 8082 | 50054 | API keys, JWTs, tenants, invitations, MFA, quotas, auth methods (SCIM code exists but is not served); binary defaults to 8080, compose/Helm set 8082 |
 | policy-engine | 8083 | 50053 | policy CRUD and `Authorize` |
 | lease-manager | 8084 | 50055 | leases, rotation sweep, version cleanup |
@@ -316,7 +316,7 @@ Ports 8088, 3011 and 6379 are often held by the user's **other** projects' conta
 
 ## Known issues (verified 2026-12-15, after PRs #97–#113), most severe first
 
-- **Internal gRPC is open until `VAULT_INTERNAL_TOKEN` is set.** With it unset, crypto `Encrypt`/`Decrypt`, audit `EmitEvent`, secret-engine gRPC (principal and policies come from metadata) and lease `Get`/`Renew`/`Revoke` trust whoever can reach the port. NetworkPolicy exists only in Helm.
+- **Internal gRPC is open until `VAULT_INTERNAL_TOKEN` is set.** With it unset, crypto `Encrypt`/`Decrypt`, audit `EmitEvent` and lease `Get`/`Renew`/`Revoke` trust whoever can reach the port. NetworkPolicy exists only in Helm.
 - **lease gRPC `Get`/`Renew`/`Revoke` take no tenant id.** Any authenticated internal caller can act on any lease. Fixing it needs a proto change.
 - **API key `path_prefixes` and `rate_limit_per_minute`** are stored but never enforced. There is no rate limiting outside the compose gateway, except the MFA lockout.
 - **HS256 is still accepted** (never for superuser or the platform-admin policy) under a secret every service holds. Retiring it is a deployment change: drop `VAULT_JWT_SECRET` from every service except identity once per-tenant signing keys are on.

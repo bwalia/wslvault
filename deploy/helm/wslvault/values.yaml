@@ -362,7 +362,6 @@ secretEngine:
     repository: bwalia/wslvault-secret-engine
     tag: ""
   httpPort: 8081
-  grpcPort: 50052
   resources:
     requests:
       cpu: "150m"

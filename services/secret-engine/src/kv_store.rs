@@ -354,7 +354,16 @@ impl KvStore {
                 .map(str::to_string)
                 .collect();
         }
-        entry.custom_metadata = custom_metadata.clone();
+        // Same rule as the Postgres store: no metadata keeps what is stored,
+        // label keys alone are merged in, anything else replaces it.
+        if custom_metadata
+            .keys()
+            .any(|k| k != "environment" && k != "tags")
+        {
+            entry.custom_metadata = custom_metadata.clone();
+        } else {
+            entry.custom_metadata.extend(custom_metadata.clone());
+        }
 
         // Apply max_versions override if provided on this write.
         if let Some(mv) = max_versions {
@@ -734,6 +743,69 @@ mod tests {
         let ver = store.get("t1", "app/db", None).await.unwrap();
         assert_eq!(ver.custom_metadata.get("environment").unwrap(), "TEST");
         assert_eq!(ver.custom_metadata.get("tags").unwrap(), "database,api-key");
+    }
+
+    /// A write that names no labels keeps them, and one that names only the
+    /// environment keeps the tags and the custom metadata.
+    #[tokio::test]
+    async fn a_write_keeps_what_it_does_not_name() {
+        let store = make_store().await;
+        let labelled: HashMap<String, String> = [
+            ("environment", "TEST"),
+            ("tags", "database"),
+            ("owner", "billing"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        store
+            .put(
+                "t1",
+                "app/db",
+                "c1".into(),
+                "d".into(),
+                None,
+                labelled,
+                None,
+            )
+            .await
+            .unwrap();
+
+        store
+            .put(
+                "t1",
+                "app/db",
+                "c2".into(),
+                "d".into(),
+                None,
+                HashMap::new(),
+                None,
+            )
+            .await
+            .unwrap();
+        let entry = store.get_metadata("t1", "app/db").await.unwrap();
+        assert_eq!(entry.environment, "TEST");
+        assert_eq!(entry.tags, vec!["database".to_string()]);
+        assert_eq!(entry.custom_metadata.get("owner").unwrap(), "billing");
+
+        let env_only = HashMap::from([("environment".to_string(), "ACC".to_string())]);
+        store
+            .put(
+                "t1",
+                "app/db",
+                "c3".into(),
+                "d".into(),
+                None,
+                env_only,
+                None,
+            )
+            .await
+            .unwrap();
+        let entry = store.get_metadata("t1", "app/db").await.unwrap();
+        assert_eq!(entry.environment, "ACC");
+        assert_eq!(entry.tags, vec!["database".to_string()]);
+        assert_eq!(entry.custom_metadata.get("owner").unwrap(), "billing");
+        assert_eq!(entry.custom_metadata.get("environment").unwrap(), "ACC");
     }
 
     #[tokio::test]
