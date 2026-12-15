@@ -1,7 +1,7 @@
 {{/*
 JWKS-verifier network lanes.
 
-region-health and transit-engine verify per-tenant Ed25519 tokens on their HTTP
+region-health, transit-engine and pki-engine verify per-tenant Ed25519 tokens on their HTTP
 APIs (VAULT_JWKS_URL, added with the v1.0.14 work), which means they must reach
 identity-service's JWKS endpoint. The default-deny policy blocks that, so
 without these lanes every /v1/sys/regions, /v1/sys/cluster and /v1/transit call
@@ -27,7 +27,7 @@ spec:
     matchExpressions:
       - key: app.kubernetes.io/name
         operator: In
-        values: [region-health, transit-engine]
+        values: [region-health, transit-engine, pki-engine]
       - key: app.kubernetes.io/instance
         operator: In
         values: [{{ .Release.Name }}]
@@ -68,6 +68,9 @@ spec:
         - podSelector:
             matchLabels:
               {{- include "wslvault.componentSelectorLabels" (dict "component" "transit-engine" "context" $ctx) | nindent 14 }}
+        - podSelector:
+            matchLabels:
+              {{- include "wslvault.componentSelectorLabels" (dict "component" "pki-engine" "context" $ctx) | nindent 14 }}
       ports:
         - port: {{ .Values.identityService.httpPort }}
           protocol: TCP

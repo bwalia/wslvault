@@ -177,23 +177,16 @@ async fn unseal(State(state): State<Arc<SysState>>, Json(req): Json<UnsealReques
     if was_sealed && !status.sealed {
         info!("vault unsealed; warm-loading keys");
         if let Err(e) = state.kek_store.load_from_db().await {
-            error!(error = %e, "failed to warm-load keys after unseal");
-            // Not fatal: lazy hydration fetches keys on demand. Say so rather
-            // than reporting a clean unseal and degrading silently.
-            return (
-                StatusCode::OK,
-                Json(serde_json::json!({
-                    "sealed": status.sealed,
-                    "initialized": status.initialized,
-                    "threshold": status.threshold,
-                    "shares": status.shares,
-                    "progress": status.progress,
-                    "warning": format!(
-                        "unsealed, but key warm-load failed ({e}); keys will be loaded on demand"
-                    ),
-                })),
-            )
-                .into_response();
+            // Fail closed. A cache miss in `get_or_create_tenant_kek` mints a
+            // fresh KEK rather than loading the stored one, so serving without
+            // the warm load would encrypt new data under keys that do not match
+            // the database. This used to answer 200 with a warning.
+            error!(error = %e, "failed to warm-load keys after unseal — re-sealing");
+            state.seal.seal().await;
+            return err(
+                StatusCode::SERVICE_UNAVAILABLE,
+                format!("key warm-load failed ({e}); vault re-sealed, retry the unseal"),
+            );
         }
     }
 
