@@ -83,6 +83,7 @@ impl AuditStoreBackend for PgAuditBackend {
     /// chain position is known, so it commits to `seq` and `prev_hash` as well
     /// as the record's own fields.
     async fn insert_record(&self, record: AuditRecord) -> Result<(), String> {
+        let record = record.normalized();
         let signing_key = self.signer.key_for(&record.tenant_id);
         let record_for_signing = record.clone();
         let event = record_to_stored(record);
@@ -147,13 +148,14 @@ impl AuditStoreBackend for PgAuditBackend {
         .await
         {
             Ok((events, total)) => {
-                let key = self.signer.key_for(tenant_id);
                 let mut tampered = 0usize;
                 let records: Vec<AuditRecord> = events
                     .into_iter()
                     .map(|e| {
                         let mut r = stored_to_record(e);
                         let sig = r.signature.clone();
+                        // Keyed by the stored tenant id, which is what signed it.
+                        let key = self.signer.key_for(&r.tenant_id);
                         let ok = crate::integrity::verify_signature(&r, &key, &sig);
                         if !ok {
                             tampered += 1;
@@ -181,5 +183,56 @@ impl AuditStoreBackend for PgAuditBackend {
                 Err(err.to_string())
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::AuditStoreBackend;
+
+    /// A record written through Postgres must verify when read back. Every
+    /// one used to come back `verified: false`.
+    #[tokio::test]
+    async fn a_record_verifies_after_a_postgres_round_trip() {
+        let Ok(url) = std::env::var("DATABASE_URL") else {
+            return;
+        };
+        let config = wslvault_core::config::DatabaseConfig {
+            url,
+            ..Default::default()
+        };
+        let Ok(pool) = DbPool::connect(&config).await else {
+            return;
+        };
+        let store = PgAuditBackend::new(pool, crate::integrity::AuditSigner::from_key(&[9u8; 32]));
+        let tenant = uuid::Uuid::now_v7();
+        let record = AuditRecord {
+            id: uuid::Uuid::now_v7(),
+            // Uppercase, an inet, and a nanosecond timestamp: the three
+            // fields Postgres hands back changed.
+            tenant_id: tenant.to_string().to_uppercase(),
+            principal_id: "user-1".into(),
+            action: "secret.read".into(),
+            resource: "secret/app".into(),
+            outcome: "success".into(),
+            outcome_detail: String::new(),
+            details: serde_json::json!({ "b": 1, "a": [1.5, "x"] }),
+            client_ip: "10.0.0.1".into(),
+            signature: String::new(),
+            timestamp: chrono::Utc::now(),
+            seq: 0,
+            prev_hash: String::new(),
+            verified: None,
+        };
+        store.insert_record(record).await.unwrap();
+
+        let (records, _) = store
+            .query_events(&tenant.to_string(), None, None, None, None, 10, 0)
+            .await
+            .unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].verified, Some(true), "{:?}", records[0]);
+        assert_eq!(records[0].client_ip, "10.0.0.1");
     }
 }
