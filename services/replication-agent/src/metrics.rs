@@ -1,7 +1,7 @@
 //! Prometheus metrics for the replication-agent.
 
 use axum::response::IntoResponse;
-use prometheus::{Encoder, GaugeVec, IntCounterVec, Opts, Registry, TextEncoder};
+use prometheus::{Encoder, Gauge, GaugeVec, IntCounterVec, Opts, Registry, TextEncoder};
 
 lazy_static::lazy_static! {
     static ref REGISTRY: Registry = Registry::new();
@@ -30,6 +30,34 @@ lazy_static::lazy_static! {
         Opts::new("vault_replication_conflicts_total", "Total replication conflicts"),
         &["region", "resolution"]
     ).unwrap();
+
+    /// Events from a peer that failed to apply and wait in
+    /// system.replication_parked. Non-zero for long means one never will.
+    pub static ref PARKED_EVENTS: GaugeVec = GaugeVec::new(
+        Opts::new(
+            "vault_replication_parked_events",
+            "Events from a peer waiting to be retried after failing to apply"
+        ),
+        &["peer_region"]
+    ).expect("valid metric definition");
+
+    /// 1 while replication from a peer is halted (system.region_sequences
+    /// halted_reason), until an operator resets it.
+    pub static ref PEER_HALTED: GaugeVec = GaugeVec::new(
+        Opts::new(
+            "vault_replication_peer_halted",
+            "1 while replication from a peer is halted awaiting an operator"
+        ),
+        &["peer_region"]
+    ).expect("valid metric definition");
+
+    /// How long the oldest committed outbox event has been held back from
+    /// peers by an older transaction still running in this Postgres cluster.
+    /// Peers see such a hold as "caught up", so this is where it shows.
+    pub static ref OUTBOX_HELD_SECONDS: Gauge = Gauge::with_opts(Opts::new(
+        "vault_replication_outbox_held_seconds",
+        "Age of the oldest outbox event held back by an open transaction"
+    )).expect("valid metric definition");
 }
 
 /// Registers all replication-agent metrics with the process registry.
@@ -38,7 +66,7 @@ lazy_static::lazy_static! {
 /// twice) are logged rather than panicking the service, so a metrics setup
 /// mistake never brings down the data path.
 pub fn register_metrics() {
-    let collectors: [(&str, Box<dyn prometheus::core::Collector>); 4] = [
+    let collectors: [(&str, Box<dyn prometheus::core::Collector>); 7] = [
         (
             "vault_replication_lag_ms",
             Box::new(REPLICATION_LAG_MS.clone()),
@@ -54,6 +82,18 @@ pub fn register_metrics() {
         (
             "vault_replication_polls_total",
             Box::new(POLLS_TOTAL.clone()),
+        ),
+        (
+            "vault_replication_parked_events",
+            Box::new(PARKED_EVENTS.clone()),
+        ),
+        (
+            "vault_replication_peer_halted",
+            Box::new(PEER_HALTED.clone()),
+        ),
+        (
+            "vault_replication_outbox_held_seconds",
+            Box::new(OUTBOX_HELD_SECONDS.clone()),
         ),
     ];
     for (name, collector) in collectors {
@@ -107,6 +147,9 @@ mod tests {
         CONFLICTS_TOTAL
             .with_label_values(&["region-b", "manual_review"])
             .inc();
+        PARKED_EVENTS.with_label_values(&["region-b"]).set(1.0);
+        PEER_HALTED.with_label_values(&["region-b"]).set(0.0);
+        OUTBOX_HELD_SECONDS.set(3.0);
 
         let mut buf = Vec::new();
         TextEncoder::new()
@@ -119,6 +162,9 @@ mod tests {
             "vault_replication_events_applied_total",
             "vault_replication_polls_total",
             "vault_replication_conflicts_total",
+            "vault_replication_parked_events",
+            "vault_replication_peer_halted",
+            "vault_replication_outbox_held_seconds",
         ] {
             assert!(out.contains(name), "{name} missing from /metrics output");
         }

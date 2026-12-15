@@ -121,6 +121,22 @@ pub async fn get_events_handler(
     };
     let rows = rows.map_err(|e| internal("read the replication outbox", e))?;
 
+    // A short page looks like "caught up" to the peer even when committed
+    // events are being held back behind an older open transaction. Report how
+    // long the oldest of them has waited.
+    let positioned = q.after_txid.is_some() || q.cursor.as_deref() == Some("v2");
+    if positioned && (rows.len() as i64) < limit {
+        let held: Option<f64> = sqlx::query_scalar(
+            "SELECT EXTRACT(EPOCH FROM now() - min(created_at))::float8
+             FROM system.replication_events
+             WHERE txid >= pg_snapshot_xmin(pg_current_snapshot())",
+        )
+        .fetch_one(db)
+        .await
+        .map_err(|e| internal("measure the held-back outbox", e))?;
+        crate::metrics::OUTBOX_HELD_SECONDS.set(held.unwrap_or(0.0).max(0.0));
+    }
+
     // A position this database has never assigned comes from another history:
     // it was restored into a new cluster, and its transaction ids restarted
     // below what the peer holds. Every page would be empty, so say so.

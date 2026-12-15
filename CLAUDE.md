@@ -325,7 +325,9 @@ Ports 8088, 3011 and 6379 are often held by the user's **other** projects' conta
 - **`GatewayAuth` does nothing while `VAULT_GATEWAY_SECRET` is unset**, and it is unset in Helm.
 - **Audit**: truncating the tail of the chain is undetectable.
 - **Replication**:
-  - A peer reads the outbox by position `(txid, seq)` (044), and only events older than every running write transaction: a long write transaction holds replication back. An event that fails to apply stops that peer's replication until it applies; to skip it, set the peer's `cursor_txid`/`cursor_seq` in `system.region_sequences` to the event's position, which the error log prints.
+  - A peer reads the outbox by position `(txid, seq)` (044), and is served only events older than every running transaction in the Postgres cluster. A long transaction therefore holds replication back; `vault_replication_outbox_held_seconds` shows for how long.
+  - Positions follow transaction start, not commit, so an event can arrive before one it depends on. An event that fails to apply is parked in `system.replication_parked`, retried every 30 s, and counted in `vault_replication_parked_events`. To give up on one, delete its row.
+  - If a peer refuses our position (its database was restored), replication from it halts: `halted_reason` is set in `system.region_sequences` and `vault_replication_peer_halted` is 1. To resume, set `cursor_txid`/`cursor_seq` (both NULL, with `sequence` 0, replays everything) and clear `halted_reason`.
   - A policy delete is last-write-wins against `updated_at`, with no tombstone. A concurrent update in the peer region can resurrect it.
   - MFA `last_used_step` is per region, so a TOTP code can be replayed once in the other region within its window.
 - **`cargo audit`** still fails:
