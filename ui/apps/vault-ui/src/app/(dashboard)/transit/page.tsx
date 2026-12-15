@@ -364,12 +364,9 @@ export default function TransitPage() {
               className="w-full px-3 py-2 rounded-lg border border-line-strong bg-surface text-ink text-sm focus:outline-none focus:ring-2 focus:ring-primary-500/40 focus:border-primary-500"
               {...register('type')}
             >
+              {/* The only types transit-engine accepts (KeyAlgorithm::parse). */}
               <option value="aes256-gcm96">AES-256-GCM96 (default)</option>
-              <option value="chacha20-poly1305">ChaCha20-Poly1305</option>
               <option value="ed25519">Ed25519 (signing)</option>
-              <option value="ecdsa-p256">ECDSA P-256</option>
-              <option value="rsa-2048">RSA-2048</option>
-              <option value="rsa-4096">RSA-4096</option>
             </select>
           </div>
         </form>
