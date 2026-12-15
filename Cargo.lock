@@ -3058,6 +3058,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "axum",
+ "base64 0.22.1",
  "chrono",
  "config",
  "prost",
@@ -6521,6 +6522,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "base64 0.22.1",
  "prost",
  "reqwest",
  "serde",

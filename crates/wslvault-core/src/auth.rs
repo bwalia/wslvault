@@ -154,8 +154,11 @@ pub fn extract_token(headers: &HeaderMap) -> Option<String> {
 /// A miss re-fetches at most once every [`JWKS_MIN_REFETCH`], so an
 /// unrecognised `kid` — which is what a forged token looks like — cannot be
 /// used to hammer the identity-service.
+/// A JWKS entry as cached: the public key and its `wslv_owner`.
+type PublishedKey = (Vec<u8>, Option<String>);
+
 struct JwksCache {
-    keys: tokio::sync::RwLock<std::collections::HashMap<String, Vec<u8>>>,
+    keys: tokio::sync::RwLock<std::collections::HashMap<String, PublishedKey>>,
     last_fetch: tokio::sync::Mutex<Option<std::time::Instant>>,
 }
 
@@ -181,10 +184,39 @@ struct JwkEntry {
     kid: String,
     /// base64url-unpadded Ed25519 public key.
     x: String,
+    /// Tenant the key signs for, or [`SYSTEM_KEY_OWNER`].
+    #[serde(default, rename = "wslv_owner")]
+    owner: Option<String>,
+}
+
+/// `wslv_owner` value of the key that signs superuser tokens.
+pub const SYSTEM_KEY_OWNER: &str = "system";
+
+/// Whether a key published with `owner` may sign a token for `tenant_id`.
+///
+/// A tenant's key signs only that tenant's ordinary tokens, and the system key
+/// signs only superuser tokens. Without this check any tenant's key could sign
+/// a token naming another tenant, or a superuser token, and it would verify.
+///
+/// `None` means the JWKS came from an identity-service that predates the
+/// field. It is accepted so a rolling upgrade does not reject every token.
+// ponytail: remove the None arm once every region publishes wslv_owner.
+pub fn key_may_sign(owner: Option<&str>, tenant_id: &str, superuser: bool) -> bool {
+    match owner {
+        None => true,
+        Some(SYSTEM_KEY_OWNER) => superuser,
+        Some(t) => {
+            !superuser
+                && matches!(
+                    (uuid::Uuid::parse_str(t), uuid::Uuid::parse_str(tenant_id)),
+                    (Ok(a), Ok(b)) if a == b
+                )
+        }
+    }
 }
 
 impl JwksCache {
-    async fn public_key_for(&self, kid: &str) -> Result<Vec<u8>, AuthFailure> {
+    async fn public_key_for(&self, kid: &str) -> Result<PublishedKey, AuthFailure> {
         if let Some(k) = self.keys.read().await.get(kid) {
             return Ok(k.clone());
         }
@@ -234,7 +266,7 @@ impl JwksCache {
         for entry in doc.keys {
             match base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(&entry.x) {
                 Ok(raw) if raw.len() == 32 => {
-                    keys.insert(entry.kid, raw);
+                    keys.insert(entry.kid, (raw, entry.owner));
                 }
                 _ => {
                     tracing::warn!(kid = %entry.kid, "skipping malformed JWKS entry");
@@ -273,13 +305,20 @@ async fn verify_token_async(token: &str) -> Result<TokenClaims, AuthFailure> {
             let kid = header
                 .kid
                 .ok_or_else(|| AuthFailure("EdDSA token carries no kid".to_string()))?;
-            let public_key = jwks_cache().public_key_for(&kid).await?;
+            let (public_key, owner) = jwks_cache().public_key_for(&kid).await?;
 
             let mut validation = Validation::new(Algorithm::EdDSA);
             validation.validate_aud = false;
-            decode::<TokenClaims>(token, &DecodingKey::from_ed_der(&public_key), &validation)
-                .map(|d| d.claims)
-                .map_err(|e| AuthFailure(format!("invalid token: {e}")))
+            let claims =
+                decode::<TokenClaims>(token, &DecodingKey::from_ed_der(&public_key), &validation)
+                    .map(|d| d.claims)
+                    .map_err(|e| AuthFailure(format!("invalid token: {e}")))?;
+            if !key_may_sign(owner.as_deref(), &claims.tenant_id, claims.superuser) {
+                return Err(AuthFailure(format!(
+                    "key {kid:?} is not allowed to sign this token"
+                )));
+            }
+            Ok(claims)
         }
         Algorithm::HS256 => verify_token(token),
         other => Err(AuthFailure(format!(
@@ -834,5 +873,26 @@ mod tests {
             .build()
             .expect("runtime")
             .block_on(f)
+    }
+
+    #[test]
+    fn a_tenant_key_signs_only_its_own_ordinary_tokens() {
+        let t = "0190c0de-0000-7000-8000-000000000001";
+        let other = "0190c0de-0000-7000-8000-000000000002";
+        assert!(key_may_sign(Some(t), t, false));
+        assert!(key_may_sign(Some(t), &t.to_uppercase(), false));
+        assert!(!key_may_sign(Some(t), other, false), "another tenant's key");
+        assert!(
+            !key_may_sign(Some(t), t, true),
+            "a tenant key minting a superuser"
+        );
+        assert!(!key_may_sign(Some(t), "not-a-uuid", false));
+    }
+
+    #[test]
+    fn the_system_key_signs_only_superuser_tokens() {
+        let t = "0190c0de-0000-7000-8000-000000000001";
+        assert!(key_may_sign(Some(SYSTEM_KEY_OWNER), t, true));
+        assert!(!key_may_sign(Some(SYSTEM_KEY_OWNER), t, false));
     }
 }

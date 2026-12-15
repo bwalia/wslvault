@@ -21,10 +21,10 @@ func (a *AuditClient) List(ctx context.Context, filters *AuditQueryFilters) (*Au
 	params := map[string]string{}
 	if filters != nil {
 		if filters.StartTime != "" {
-			params["start_time"] = filters.StartTime
+			params["from"] = filters.StartTime
 		}
 		if filters.EndTime != "" {
-			params["end_time"] = filters.EndTime
+			params["to"] = filters.EndTime
 		}
 		if filters.ActionFilter != "" {
 			params["action"] = filters.ActionFilter

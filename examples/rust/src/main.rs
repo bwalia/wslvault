@@ -1,22 +1,26 @@
 //! WSLVault Secret Lifecycle Example — Rust
 //!
 //! Shows the full flow:
+//!   0. Exchange an API key for a short-lived JWT via /v1/auth/api-key
 //!   1. Write a secret (base64-encoded payload)
 //!   2. Read the secret back and decode it
 //!   3. List secrets
 //!   4. Read a specific version
 //!   5. Soft-delete a version
-//!   6. (Optional) Exchange an API key for a JWT via /v1/auth/api-key
+//!
+//! The tenant, principal and policies all come from the signed token; services
+//! ignore X-Tenant-Id / X-Policies headers.
 //!
 //! Usage:
 //!   VAULT_ADDR=http://localhost:8081 \
-//!   VAULT_TENANT_ID=019d813d-74bc-7660-89a7-f02fd9f2736d \
+//!   VAULT_IDENTITY_ADDR=http://localhost:18082 \
+//!   VAULT_API_KEY=wslv_... \
 //!   cargo run
 //!
 //! Dependencies (see Cargo.toml): reqwest, tokio, serde, serde_json, base64
 
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
-use reqwest::header::{HeaderMap, HeaderValue, CONTENT_TYPE};
+use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_TYPE};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -47,29 +51,30 @@ struct DeleteRequest {
     versions: Vec<u32>,
 }
 
-// Optional: exchange an API key for a short-lived JWT.
-//
-// #[derive(Serialize)]
-// struct AuthRequest<'a> {
-//     api_key: &'a str,
-//     tenant_id: &'a str,
-// }
-//
-// #[derive(Deserialize)]
-// struct AuthResponse { token: String }
-//
-// async fn exchange_api_key(
-//     client: &reqwest::Client,
-//     identity_addr: &str,
-//     api_key: &str,
-//     tenant_id: &str,
-// ) -> anyhow::Result<String> {
-//     let resp: AuthResponse = client
-//         .post(format!("{}/v1/auth/api-key", identity_addr))
-//         .json(&AuthRequest { api_key, tenant_id })
-//         .send().await?.error_for_status()?.json().await?;
-//     Ok(resp.token) // Use as: Bearer <token> in Authorization header
-// }
+#[derive(Serialize)]
+struct AuthRequest<'a> {
+    api_key: &'a str,
+}
+
+#[derive(Deserialize)]
+struct AuthResponse {
+    // Absent when the key has MFA enabled: the reply is a challenge instead.
+    token: Option<String>,
+}
+
+/// Exchange a raw API key for a short-lived JWT.
+async fn exchange_api_key(identity_addr: &str, api_key: &str) -> anyhow::Result<String> {
+    let resp: AuthResponse = reqwest::Client::new()
+        .post(format!("{}/v1/auth/api-key", identity_addr))
+        .json(&AuthRequest { api_key })
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    resp.token
+        .ok_or_else(|| anyhow::anyhow!("API key login returned no token (MFA required?)"))
+}
 
 /// Thin wrapper that injects the standard WSLVault headers on every request.
 struct VaultClient {
@@ -79,15 +84,11 @@ struct VaultClient {
 }
 
 impl VaultClient {
-    fn new(vault_addr: &str, tenant_id: &str, principal_id: &str, policies: &str) -> anyhow::Result<Self> {
+    fn new(vault_addr: &str, token: &str) -> anyhow::Result<Self> {
         let mut headers = HeaderMap::new();
         headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-        headers.insert("x-tenant-id", HeaderValue::from_str(tenant_id)?);
-        headers.insert("x-principal-id", HeaderValue::from_str(principal_id)?);
-        headers.insert("x-policies", HeaderValue::from_str(policies)?);
+        headers.insert(AUTHORIZATION, HeaderValue::from_str(&format!("Bearer {token}"))?);
 
-        // In production the gateway injects X-Principal-Id / X-Policies from the JWT.
-        // When calling the secret-engine directly (dev / service mesh), pass them manually.
         let inner = reqwest::Client::builder()
             .default_headers(headers.clone())
             .build()?;
@@ -108,14 +109,15 @@ impl VaultClient {
 async fn main() -> anyhow::Result<()> {
     let vault_addr = std::env::var("VAULT_ADDR")
         .unwrap_or_else(|_| "http://localhost:8081".to_string());
-    let tenant_id = std::env::var("VAULT_TENANT_ID")
-        .unwrap_or_else(|_| "019d813d-74bc-7660-89a7-f02fd9f2736d".to_string());
-    let principal_id = std::env::var("VAULT_PRINCIPAL_ID")
-        .unwrap_or_else(|_| "rust-example".to_string());
-    let policies = std::env::var("VAULT_POLICIES")
-        .unwrap_or_else(|_| "admin".to_string());
+    let identity_addr = std::env::var("VAULT_IDENTITY_ADDR")
+        .unwrap_or_else(|_| "http://localhost:18082".to_string());
+    let api_key = std::env::var("VAULT_API_KEY")
+        .map_err(|_| anyhow::anyhow!("set VAULT_API_KEY to a wslv_... API key"))?;
 
-    let client = VaultClient::new(&vault_addr, &tenant_id, &principal_id, &policies)?;
+    // ── 0. Log in ──────────────────────────────────────────────────────────────
+    println!("==> 0. Exchanging API key for JWT...");
+    let token = exchange_api_key(&identity_addr, &api_key).await?;
+    let client = VaultClient::new(&vault_addr, &token)?;
 
     // ── 1. Write a secret ──────────────────────────────────────────────────────
     println!("==> 1. Writing secret to '{}'...", SECRET_PATH);

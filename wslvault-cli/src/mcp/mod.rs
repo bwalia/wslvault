@@ -4,6 +4,7 @@
 //! - Direct MCP tool invocation (via the MCP protocol)
 //! - Convenience wrappers that call WSLVault REST APIs directly
 
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use serde::{Deserialize, Serialize};
 use tracing::debug;
 
@@ -146,7 +147,9 @@ impl McpClient {
         }
         debug!(url, "reading secret");
         let resp = self.request(reqwest::Method::GET, &url).send().await?;
-        handle_response(resp).await
+        let mut body = handle_response(resp).await?;
+        decode_secret_data(&mut body)?;
+        Ok(body)
     }
 
     /// Write a secret via the REST API.
@@ -157,7 +160,8 @@ impl McpClient {
         cas: Option<u32>,
     ) -> anyhow::Result<serde_json::Value> {
         let url = format!("{}/v1/secret/data/{}", self.endpoint, path);
-        let mut body = serde_json::json!({ "data": data });
+        // The server takes `data` as base64 of the stored bytes, not as an object.
+        let mut body = serde_json::json!({ "data": BASE64.encode(serde_json::to_vec(&data)?) });
         if let Some(cas_ver) = cas {
             body["cas"] = serde_json::json!(cas_ver);
         }
@@ -286,6 +290,18 @@ impl McpClient {
     }
 }
 
+/// Secret `data` arrives as base64(JSON object): decode it in place so output
+/// and `--field` see the object. A value that is not JSON is shown as text.
+fn decode_secret_data(resp: &mut serde_json::Value) -> anyhow::Result<()> {
+    if let Some(encoded) = resp.get("data").and_then(|d| d.as_str()) {
+        let plain = BASE64.decode(encoded)?;
+        resp["data"] = serde_json::from_slice(&plain).unwrap_or_else(|_| {
+            serde_json::Value::String(String::from_utf8_lossy(&plain).into_owned())
+        });
+    }
+    Ok(())
+}
+
 /// Handle an HTTP response, mapping non-success statuses to errors.
 async fn handle_response<T: serde::de::DeserializeOwned>(
     resp: reqwest::Response,
@@ -297,4 +313,21 @@ async fn handle_response<T: serde::de::DeserializeOwned>(
     }
     let body = resp.json::<T>().await?;
     Ok(body)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn secret_data_is_decoded_from_base64_json() {
+        let encoded = BASE64.encode(br#"{"password":"hunter2"}"#);
+        let mut resp = serde_json::json!({ "data": encoded, "version": 3 });
+        decode_secret_data(&mut resp).unwrap();
+        assert_eq!(resp["data"]["password"], "hunter2");
+        assert_eq!(resp["version"], 3);
+
+        let mut bad = serde_json::json!({ "data": "not base64!" });
+        assert!(decode_secret_data(&mut bad).is_err());
+    }
 }

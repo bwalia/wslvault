@@ -1986,17 +1986,21 @@ pub async fn handle_mfa_verify(
         }
     };
 
-    if !accepted {
-        warn!(
-            key_id = %pending.api_key_id,
-            tenant_id = %pending.tenant_id,
-            "authenticator code rejected"
-        );
-        return (
-            StatusCode::FORBIDDEN,
-            Json(serde_json::json!({ "message": "invalid or already-used code" })),
-        )
-            .into_response();
+    match accepted {
+        SecondFactor::Accepted => {}
+        SecondFactor::Rejected => {
+            warn!(
+                key_id = %pending.api_key_id,
+                tenant_id = %pending.tenant_id,
+                "authenticator code rejected"
+            );
+            return (
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({ "message": "invalid or already-used code" })),
+            )
+                .into_response();
+        }
+        SecondFactor::LockedOut => return mfa_locked_out(pending.api_key_id),
     }
 
     let (token, expires_at) = match issue_for_tenant(
@@ -2041,17 +2045,105 @@ pub async fn handle_mfa_verify(
         .into_response()
 }
 
-/// Check a TOTP code, falling back to a recovery code.
+/// 429 for a key locked out after too many wrong MFA codes.
+fn mfa_locked_out(api_key_id: Uuid) -> axum::response::Response {
+    warn!(key_id = %api_key_id, "MFA refused: key is locked out after repeated wrong codes");
+    (
+        StatusCode::TOO_MANY_REQUESTS,
+        Json(serde_json::json!({
+            "message": "too many wrong codes for this key; try again in 15 minutes"
+        })),
+    )
+        .into_response()
+}
+
+/// Wrong MFA codes allowed per key before it is locked out.
+const MFA_MAX_FAILURES: i32 = 5;
+/// How long a lockout lasts. Each further wrong code renews it.
+const MFA_LOCKOUT_SECS: i32 = 15 * 60;
+
+/// Outcome of checking a second factor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SecondFactor {
+    Accepted,
+    Rejected,
+    /// Too many wrong codes; refused without looking at this one.
+    LockedOut,
+}
+
+/// Check a TOTP code, falling back to a recovery code, under the per-key
+/// lockout. The caller must commit `conn` on every outcome, rejection included,
+/// or the failure is not counted.
 ///
 /// TOTP first: a recovery code is the expensive path and burns a code, so it
 /// should only be reached when the normal factor genuinely was not supplied.
+async fn prove_second_factor(
+    conn: &mut sqlx::PgConnection,
+    api_key_id: Uuid,
+    secret: &str,
+    code: &str,
+) -> Result<SecondFactor, String> {
+    use wslvault_storage::mfa_store;
+
+    if mfa_store::is_locked_out(conn, api_key_id)
+        .await
+        .map_err(|e| e.to_string())?
+    {
+        return Ok(SecondFactor::LockedOut);
+    }
+
+    let now = chrono::Utc::now().timestamp();
+    let ok = if let Some(step) = crate::mfa::verify_code(secret, code, now) {
+        // Replay defence lives in the UPDATE, not here: two requests presenting
+        // the same code would otherwise both pass this check before either
+        // wrote. See `try_consume_step`.
+        let ok = mfa_store::try_consume_step(conn, api_key_id, step)
+            .await
+            .map_err(|e| e.to_string())?;
+        if !ok {
+            info!(key_id = %api_key_id, "TOTP code was valid but already used for its step");
+        }
+        ok
+    } else {
+        // Every hash this code could legitimately be stored under — see
+        // `mfa::recovery_code_hash_candidates` for why there is more than one.
+        let candidates = crate::mfa::recovery_code_hash_candidates(code);
+        let ok = mfa_store::consume_recovery_code(conn, api_key_id, &candidates)
+            .await
+            .map_err(|e| e.to_string())?;
+        if !ok {
+            // The code is never logged, and neither is a hash of it: a hash of
+            // a 16-character secret from a known alphabet is the secret.
+            info!(
+                key_id = %api_key_id,
+                "not a valid TOTP code, and no recovery code for THIS key matched it — a code \
+                 issued for a different key is the usual cause"
+            );
+        }
+        ok
+    };
+
+    if ok {
+        mfa_store::clear_failed_codes(conn, api_key_id)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(SecondFactor::Accepted)
+    } else {
+        mfa_store::record_failed_code(conn, api_key_id, MFA_MAX_FAILURES, MFA_LOCKOUT_SECS)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(SecondFactor::Rejected)
+    }
+}
+
+/// Unwrap the key's TOTP secret and check `code` against it.
 async fn verify_second_factor(
     pool: &wslvault_storage::pool::DbPool,
     crypto: &crate::crypto_client::CryptoClient,
     enrolment: &wslvault_storage::mfa_store::TotpEnrolment,
     pending: &crate::mfa::PendingChallenge,
     code: &str,
-) -> Result<bool, String> {
+) -> Result<SecondFactor, String> {
     let secret_bytes = crypto
         .unwrap(
             enrolment.tenant_id.to_string(),
@@ -2063,57 +2155,11 @@ async fn verify_second_factor(
         .map_err(|_| "stored TOTP secret is not valid UTF-8".to_string())?;
 
     // Its own scope: this runs from a match arm where the caller's scope is
-    // already borrowed, and both writes below belong to the same tenant anyway.
+    // already borrowed, and every write here belongs to the same tenant anyway.
     let mut scope = mfa_scope(pool, &pending.tenant_id).await?;
-
-    let now = chrono::Utc::now().timestamp();
-    if let Some(step) = crate::mfa::verify_code(&secret, code, now) {
-        // Replay defence lives in the UPDATE, not here: two requests presenting
-        // the same code would otherwise both pass this check before either
-        // wrote. See `try_consume_step`.
-        let ok =
-            wslvault_storage::mfa_store::try_consume_step(scope.conn(), pending.api_key_id, step)
-                .await
-                .map_err(|e| e.to_string())?;
-        scope.commit().await.map_err(|e| e.to_string())?;
-        if !ok {
-            info!(
-                key_id = %pending.api_key_id,
-                "TOTP code was valid but already used for its step"
-            );
-        }
-        return Ok(ok);
-    }
-
-    // Every hash this code could legitimately be stored under — see
-    // `mfa::recovery_code_hash_candidates` for why there is more than one.
-    let candidates = crate::mfa::recovery_code_hash_candidates(code);
-    let ok = wslvault_storage::mfa_store::consume_recovery_code(
-        scope.conn(),
-        pending.api_key_id,
-        &candidates,
-    )
-    .await
-    .map_err(|e| e.to_string())?;
+    let verdict = prove_second_factor(scope.conn(), pending.api_key_id, &secret, code).await?;
     scope.commit().await.map_err(|e| e.to_string())?;
-
-    if !ok {
-        // Say which factor missed. "authenticator code rejected" alone cannot
-        // distinguish a mistyped TOTP from a recovery code issued for a
-        // *different* key — the likeliest cause by far for anyone who belongs
-        // to more than one tenant, and one that costs a single-use challenge
-        // per guess to diagnose from the outside.
-        //
-        // The code is never logged, and neither is a hash of it: a hash of a
-        // 16-character secret from a known alphabet is the secret.
-        info!(
-            key_id = %pending.api_key_id,
-            tenant_id = %pending.tenant_id,
-            "not a valid TOTP code, and no recovery code for THIS key matched it — a code \
-             issued for a different key is the usual cause"
-        );
-    }
-    Ok(ok)
+    Ok(verdict)
 }
 
 /// AAD binding a wrapped TOTP secret to the key it protects.
@@ -2617,55 +2663,40 @@ pub async fn handle_mfa_recovery_codes(
 
     // Prove the second factor. TOTP first, then a recovery code, exactly as at
     // sign-in — and consuming whichever was used, so neither can be replayed.
-    let now = chrono::Utc::now().timestamp();
-    let proved = if let Some(step) = crate::mfa::verify_code(&secret, &req.code, now) {
-        match wslvault_storage::mfa_store::try_consume_step(scope.conn(), validated.key_id, step)
-            .await
-        {
-            Ok(ok) => ok,
+    let verdict =
+        match prove_second_factor(scope.conn(), validated.key_id, &secret, &req.code).await {
+            Ok(v) => v,
             Err(e) => {
-                error!(error = %e, "could not record the TOTP step");
+                error!(error = %e, "could not verify the code");
                 return (
                     StatusCode::SERVICE_UNAVAILABLE,
                     Json(serde_json::json!({ "message": "could not verify the code" })),
                 )
                     .into_response();
             }
-        }
-    } else {
-        let candidates = crate::mfa::recovery_code_hash_candidates(&req.code);
-        match wslvault_storage::mfa_store::consume_recovery_code(
-            scope.conn(),
-            validated.key_id,
-            &candidates,
-        )
-        .await
-        {
-            Ok(ok) => ok,
-            Err(e) => {
-                error!(error = %e, "could not consume a recovery code");
-                return (
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    Json(serde_json::json!({ "message": "could not verify the code" })),
-                )
-                    .into_response();
-            }
-        }
-    };
+        };
 
-    if !proved {
-        warn!(
-            key_id = %validated.key_id,
-            "refused to reissue recovery codes: second factor not proved"
-        );
-        return (
-            StatusCode::FORBIDDEN,
-            Json(serde_json::json!({
-                "message": "that code was not accepted — supply a current code from your \
-                            authenticator app, or one of your remaining recovery codes"
-            })),
-        )
-            .into_response();
+    match verdict {
+        SecondFactor::Accepted => {}
+        SecondFactor::LockedOut => return mfa_locked_out(validated.key_id),
+        SecondFactor::Rejected => {
+            // Commit so the failure counts toward the lockout.
+            if let Err(e) = scope.commit().await {
+                error!(error = %e, "could not record the failed MFA code");
+            }
+            warn!(
+                key_id = %validated.key_id,
+                "refused to reissue recovery codes: second factor not proved"
+            );
+            return (
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({
+                    "message": "that code was not accepted — supply a current code from your \
+                                authenticator app, or one of your remaining recovery codes"
+                })),
+            )
+                .into_response();
+        }
     }
 
     let codes = match crate::mfa::generate_recovery_codes(8) {

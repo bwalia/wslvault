@@ -109,6 +109,9 @@ services:
     environment:
       VAULT_INTERNAL_TOKEN: "dev-internal-token-change-in-production"
       DATABASE_URL: "postgres://wslvault:devpassword@postgres:5432/wslvault"
+      # Wraps transit key material in PostgreSQL; the PG backend refuses to start
+      # without it. Same dev-only value as crypto-service, as in Helm.
+      VAULT_ROOT_KEY: "d3NsdmF1bHQtZGV2LXJvb3QtMzItYnl0ZXMta2V5ISE="  # base64("wslvault-dev-root-32-bytes-key!!" = 32 bytes)
       VAULT_LISTEN_ADDR: "0.0.0.0:8086"
       RUST_LOG: "info,transit_engine=debug"
     ports:
@@ -155,7 +158,8 @@ services:
     environment:
       VAULT_INTERNAL_TOKEN: "dev-internal-token-change-in-production"
       DATABASE_URL: "postgres://wslvault:devpassword@postgres:5432/wslvault"
-      VAULT_AUDIT_SIGNING_KEY: "dev-audit-signing-key-32bytes!"
+      # Read as AUDIT_SIGNING_KEY; must be >= 32 bytes or the service exits.
+      AUDIT_SIGNING_KEY: "dev-only-audit-signing-key-not-for-production"
       VAULT_LISTEN_ADDR: "0.0.0.0:8085"
       RUST_LOG: "info,audit_service=debug"
     ports:

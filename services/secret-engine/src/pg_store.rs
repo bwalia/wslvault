@@ -208,20 +208,17 @@ impl SecretStoreBackend for PgSecretBackend {
             });
         }
 
-        let environment = custom_metadata
+        // `None` keeps the stored value: KV v2 and gRPC writes carry no labels.
+        let environment: Option<SecretEnvironment> = custom_metadata
             .get("environment")
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(SecretEnvironment::Int);
-        let tags: Vec<String> = custom_metadata
-            .get("tags")
-            .map(|s| {
-                s.split(',')
-                    .map(str::trim)
-                    .filter(|t| !t.is_empty())
-                    .map(str::to_string)
-                    .collect()
-            })
-            .unwrap_or_default();
+            .and_then(|s| s.parse().ok());
+        let tags: Option<Vec<String>> = custom_metadata.get("tags").map(|s| {
+            s.split(',')
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .map(str::to_string)
+                .collect()
+        });
 
         let (secret_id, version) = secret_store::upsert_secret_version(
             scope.conn(),
@@ -236,7 +233,7 @@ impl SecretStoreBackend for PgSecretBackend {
             cas.is_some(),
             &custom_metadata,
             environment,
-            &tags,
+            tags.as_deref(),
         )
         .await?;
 
@@ -428,13 +425,15 @@ impl SecretStoreBackend for PgSecretBackend {
     async fn confirm_rotation(
         &self,
         tenant_id: &str,
+        path: &str,
         rotation_id: &str,
         confirmed_by: &str,
     ) -> Result<(u32, u32, chrono::DateTime<chrono::Utc>), VaultError> {
         let tid = Self::parse_tenant_id(tenant_id)?;
         let mut scope = self.pool.begin_tenant(&tid).await?;
         let out =
-            secret_store::confirm_rotation(scope.conn(), &tid, rotation_id, confirmed_by).await?;
+            secret_store::confirm_rotation(scope.conn(), &tid, path, rotation_id, confirmed_by)
+                .await?;
         scope.commit().await?;
         Ok(out)
     }

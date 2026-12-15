@@ -58,6 +58,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             };
 
             let pool = wslvault_storage::pool::DbPool::connect(&config).await?;
+            // Without this, a revoked token can still read the audit log until it expires.
+            wslvault_storage::revocation_store::install_auth_revocation_checker(pool.clone());
             info!("PostgreSQL connection pool established; using PgAuditBackend");
             Arc::new(pg_store::PgAuditBackend::new(pool, signer.clone()))
         } else {
