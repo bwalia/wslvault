@@ -294,8 +294,8 @@ pub async fn upsert_secret_version(
     max_versions: u32,
     cas_required: bool,
     custom_metadata: &HashMap<String, String>,
-    environment: SecretEnvironment,
-    tags: &[String],
+    environment: Option<SecretEnvironment>,
+    tags: Option<&[String]>,
 ) -> Result<(wslvault_core::SecretId, u32), VaultError> {
     let meta_json = serde_json::to_value(custom_metadata).unwrap_or_else(|_| serde_json::json!({}));
     let row =
@@ -328,19 +328,23 @@ pub async fn upsert_secret_version(
 
     // Persist first-class labels and keep the secrets-row custom_metadata in
     // sync (vault_upsert_secret only writes it on INSERT, not on conflict).
+    // Each is kept when the caller did not supply it: KV v2 and gRPC writes
+    // carry no metadata, and overwriting unconditionally wiped the tags and
+    // custom metadata and reset the environment to INT on every such write.
+    let meta_update = (!custom_metadata.is_empty()).then_some(&meta_json);
     sqlx::query(
         "UPDATE shared.secrets
-         SET environment = $3,
-             tags = $4,
-             custom_metadata = $5,
+         SET environment = COALESCE($3, environment),
+             tags = COALESCE($4, tags),
+             custom_metadata = COALESCE($5, custom_metadata),
              updated_at = now()
          WHERE tenant_id = $1 AND path = $2",
     )
     .bind(tenant_id.as_uuid())
     .bind(path)
-    .bind(environment.as_str())
+    .bind(environment.map(|e| e.as_str()))
     .bind(tags)
-    .bind(&meta_json)
+    .bind(meta_update)
     .execute(&mut *conn)
     .await
     .map_err(|e| VaultError::Database {
@@ -448,6 +452,7 @@ pub async fn initiate_rotation(
 pub async fn confirm_rotation(
     conn: &mut PgConnection,
     tenant_id: &TenantId,
+    path: &str,
     rotation_id: &str,
     confirmed_by: &str,
 ) -> Result<(u32, u32, chrono::DateTime<chrono::Utc>), VaultError> {
@@ -460,14 +465,21 @@ pub async fn confirm_rotation(
     // Deliberately reports "not found" rather than "forbidden" for a rotation
     // belonging to someone else: the caller learning that a given UUID exists
     // under another tenant is itself a cross-tenant disclosure.
-    let owner: Option<(uuid::Uuid,)> =
-        sqlx::query_as("SELECT tenant_id FROM shared.secret_rotations WHERE id = $1")
-            .bind(rid)
-            .fetch_optional(&mut *conn)
-            .await
-            .map_err(|e| VaultError::Database {
-                reason: e.to_string(),
-            })?;
+    // The path must match too. The caller is authorised against the path in
+    // the URL, so a rotation on any other secret, even in the same tenant, is
+    // one they were never authorised to confirm.
+    let owner: Option<(uuid::Uuid,)> = sqlx::query_as(
+        "SELECT r.tenant_id FROM shared.secret_rotations r
+           JOIN shared.secrets s ON s.id = r.secret_id
+          WHERE r.id = $1 AND s.path = $2",
+    )
+    .bind(rid)
+    .bind(path)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(|e| VaultError::Database {
+        reason: e.to_string(),
+    })?;
 
     match owner {
         Some((owner_tenant,)) if owner_tenant == *tenant_id.as_uuid() => {}

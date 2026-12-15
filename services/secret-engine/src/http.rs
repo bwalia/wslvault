@@ -1798,7 +1798,12 @@ pub async fn confirm_rotation(
     // another one.
     let (old_version, new_version, grace_ends_at) = match state
         .store
-        .confirm_rotation(&tenant_id, &body.rotation_id, &principal_id)
+        .confirm_rotation(
+            &tenant_id,
+            &normalized_path,
+            &body.rotation_id,
+            &principal_id,
+        )
         .await
     {
         Ok(r) => r,
