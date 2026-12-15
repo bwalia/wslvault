@@ -121,6 +121,7 @@ pub trait SecretStoreBackend: Send + Sync + std::fmt::Debug {
     async fn confirm_rotation(
         &self,
         tenant_id: &str,
+        path: &str,
         rotation_id: &str,
         confirmed_by: &str,
     ) -> Result<(u32, u32, chrono::DateTime<chrono::Utc>), VaultError>;
@@ -639,6 +640,7 @@ impl SecretStoreBackend for KvStore {
     async fn confirm_rotation(
         &self,
         _tenant_id: &str,
+        _path: &str,
         _rotation_id: &str,
         _confirmed_by: &str,
     ) -> Result<(u32, u32, chrono::DateTime<chrono::Utc>), VaultError> {
