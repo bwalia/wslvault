@@ -335,7 +335,14 @@ pub async fn upsert_secret_version(
     // A NEW secret with no environment takes the tenant's default. The column
     // default is 'INT', so a KV v2 or gRPC write into a PROD-only tenant used
     // to create a secret in an environment that tenant may not hold.
+    //
+    // Custom metadata: none keeps what is stored, the label keys alone are
+    // merged into it (a write that sets only the environment must not wipe the
+    // rest), and anything else replaces it.
     let meta_update = (!custom_metadata.is_empty()).then_some(&meta_json);
+    let replaces_meta = custom_metadata
+        .keys()
+        .any(|k| k != "environment" && k != "tags");
     sqlx::query(
         "UPDATE shared.secrets
          SET environment = COALESCE(
@@ -345,7 +352,11 @@ pub async fn upsert_secret_version(
                  END,
                  environment),
              tags = COALESCE($4, tags),
-             custom_metadata = COALESCE($5, custom_metadata),
+             custom_metadata = CASE
+                 WHEN $5::jsonb IS NULL THEN custom_metadata
+                 WHEN $7 THEN $5::jsonb
+                 ELSE COALESCE(custom_metadata, '{}'::jsonb) || $5::jsonb
+             END,
              updated_at = now()
          WHERE tenant_id = $1 AND path = $2",
     )
@@ -355,6 +366,7 @@ pub async fn upsert_secret_version(
     .bind(tags)
     .bind(meta_update)
     .bind(new_version as i32)
+    .bind(replaces_meta)
     .execute(&mut *conn)
     .await
     .map_err(|e| VaultError::Database {

@@ -88,38 +88,44 @@ fn normalize_tags(tags: Vec<String>) -> Vec<String> {
     out
 }
 
-/// Resolve the environment for a secret write.
+/// The metadata a native write stores, carrying only the labels the caller
+/// named, plus the environment it named, if any.
 ///
-/// Order: explicit body/metadata value → tenant default (when DB available) → INT.
-async fn resolve_put_environment(
-    state: &AppState,
-    tenant_id: &str,
-    explicit: Option<&str>,
-) -> Result<wslvault_core::SecretEnvironment, Response> {
-    if let Some(raw) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
-        return raw
-            .parse::<wslvault_core::SecretEnvironment>()
-            .map_err(|msg| {
-                (
-                    StatusCode::BAD_REQUEST,
-                    Json(ApiError {
-                        code: "invalid_environment",
-                        message: msg,
-                    }),
-                )
-                    .into_response()
-            });
+/// Labels left out are kept by the store, and a new secret with no environment
+/// gets the tenant's default. This used to resolve the tenant default and empty
+/// tags on every write, so updating a secret's value from the CLI or an SDK
+/// reset its environment and wiped its tags.
+fn write_labels(
+    metadata: &std::collections::HashMap<String, String>,
+    environment: Option<&str>,
+    tags: Option<Vec<String>>,
+) -> Result<
+    (
+        std::collections::HashMap<String, String>,
+        Option<wslvault_core::SecretEnvironment>,
+    ),
+    String,
+> {
+    let mut meta = metadata.clone();
+    let environment = environment
+        .or_else(|| metadata.get("environment").map(String::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::parse::<wslvault_core::SecretEnvironment>)
+        .transpose()?;
+    match environment {
+        Some(env) => meta.insert("environment".into(), env.as_str().to_string()),
+        None => meta.remove("environment"),
+    };
+    let tags = tags.or_else(|| {
+        metadata
+            .get("tags")
+            .map(|s| s.split(',').map(str::to_string).collect())
+    });
+    if let Some(tags) = tags {
+        meta.insert("tags".into(), normalize_tags(tags).join(","));
     }
-
-    if let Some(pool) = state.tenant_pool.as_ref() {
-        if let Ok(tid) = tenant_id.parse::<wslvault_core::TenantId>() {
-            if let Ok(tenant) = wslvault_storage::tenant_store::get_tenant(pool, &tid).await {
-                return Ok(tenant.default_environment);
-            }
-        }
-    }
-
-    Ok(wslvault_core::SecretEnvironment::Int)
+    Ok((meta, environment))
 }
 
 /// Reject secret environments the tenant is not allowed to store.
@@ -774,6 +780,29 @@ pub async fn put_secret(
             .into_response();
     }
 
+    let (metadata, environment) = match write_labels(
+        &body.metadata,
+        body.environment.as_deref(),
+        body.tags.clone(),
+    ) {
+        Ok(v) => v,
+        Err(message) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(ApiError {
+                    code: "invalid_environment",
+                    message,
+                }),
+            )
+                .into_response()
+        }
+    };
+    if let Some(env) = environment {
+        if let Err(resp) = validate_secret_environment(&state, &tenant_id, env).await {
+            return resp;
+        }
+    }
+
     let aad = format!("{}:{}", tenant_id, normalized_path).into_bytes();
 
     let mut crypto_client = match Ok::<_, tonic::transport::Error>(
@@ -851,37 +880,7 @@ pub async fn put_secret(
             encrypt_resp.ciphertext_b64,
             encrypt_resp.dek_id,
             body.cas,
-            {
-                let mut meta = body.metadata.clone();
-                // Resolve environment: body.environment > metadata key >
-                // tenant default (when DB available) > INT.
-                let explicit = body
-                    .environment
-                    .as_deref()
-                    .or_else(|| meta.get("environment").map(String::as_str));
-                let env = match resolve_put_environment(&state, &tenant_id, explicit).await {
-                    Ok(e) => e,
-                    Err(resp) => return resp,
-                };
-                if let Err(resp) = validate_secret_environment(&state, &tenant_id, env).await {
-                    return resp;
-                }
-                let tags = body.tags.clone().unwrap_or_else(|| {
-                    meta.get("tags")
-                        .map(|s| {
-                            s.split(',')
-                                .map(str::trim)
-                                .filter(|t| !t.is_empty())
-                                .map(str::to_string)
-                                .collect()
-                        })
-                        .unwrap_or_default()
-                });
-                let tags = normalize_tags(tags);
-                meta.insert("environment".into(), env.as_str().to_string());
-                meta.insert("tags".into(), tags.join(","));
-                meta
-            },
+            metadata,
             None,
         )
         .await
@@ -2378,5 +2377,56 @@ mod auth_tests {
             revoke_self_status("GET").await,
             StatusCode::METHOD_NOT_ALLOWED
         );
+    }
+}
+
+#[cfg(test)]
+mod label_tests {
+    use super::write_labels;
+    use std::collections::HashMap;
+    use wslvault_core::SecretEnvironment;
+
+    /// A value-only update names no labels, so the store keeps the ones the
+    /// secret already has.
+    #[test]
+    fn a_value_only_write_names_no_labels() {
+        let (meta, env) = write_labels(&HashMap::new(), None, None).unwrap();
+        assert!(meta.is_empty());
+        assert_eq!(env, None);
+    }
+
+    #[test]
+    fn named_labels_are_normalised() {
+        let (meta, env) =
+            write_labels(&HashMap::new(), Some("prod"), Some(vec![" DB ".into()])).unwrap();
+        assert_eq!(env, Some(SecretEnvironment::Prod));
+        assert_eq!(meta.get("environment").unwrap(), "PROD");
+        assert_eq!(meta.get("tags").unwrap(), "db");
+    }
+
+    #[test]
+    fn labels_in_metadata_count_as_named() {
+        let given = HashMap::from([
+            ("environment".to_string(), "test".to_string()),
+            ("tags".to_string(), "A,b".to_string()),
+            ("owner".to_string(), "billing".to_string()),
+        ]);
+        let (meta, env) = write_labels(&given, None, None).unwrap();
+        assert_eq!(env, Some(SecretEnvironment::Test));
+        assert_eq!(meta.get("tags").unwrap(), "a,b");
+        assert_eq!(meta.get("owner").unwrap(), "billing");
+    }
+
+    #[test]
+    fn a_blank_environment_is_not_a_label() {
+        let given = HashMap::from([("environment".to_string(), " ".to_string())]);
+        let (meta, env) = write_labels(&given, None, None).unwrap();
+        assert_eq!(env, None);
+        assert!(!meta.contains_key("environment"));
+    }
+
+    #[test]
+    fn an_unknown_environment_is_refused() {
+        assert!(write_labels(&HashMap::new(), Some("staging"), None).is_err());
     }
 }
