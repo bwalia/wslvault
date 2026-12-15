@@ -1237,19 +1237,10 @@ impl AdminAuth {
         // operation the moment issuance moved to per-tenant keys: the token was
         // valid, the policy was right, and it could not be decoded. Found by
         // logging into the UI and watching API-key management fail.
-        let claims = match &self.signing_keys {
-            Some(keys) => match keys.verify(bearer).await {
-                Ok(c) => c,
-                Err(_) => self
-                    .token_manager
-                    .validate_token(bearer)
-                    .map_err(|_| AdminRejection::Unauthenticated)?,
-            },
-            None => self
-                .token_manager
-                .validate_token(bearer)
-                .map_err(|_| AdminRejection::Unauthenticated)?,
-        };
+        let claims =
+            crate::signing_keys::verify(&self.token_manager, self.signing_keys.as_ref(), bearer)
+                .await
+                .map_err(|_| AdminRejection::Unauthenticated)?;
 
         // A superuser is an administrator by definition: the claim already
         // grants cross-tenant access, so requiring a separate policy on top
@@ -1689,12 +1680,7 @@ async fn mfa_enrolment_active(
         .unwrap_or(false))
 }
 
-/// Mint a token signed with the tenant's own key, falling back to the shared
-/// HS256 secret only where per-tenant keys are not configured.
-///
-/// The fallback exists so an upgrade does not require the crypto-service to be
-/// reachable before anyone can log in. It warns, because a shared symmetric
-/// secret means any service that can verify a token can also forge one.
+/// Mint an API-key session token. See [`crate::signing_keys::issue`].
 pub(crate) async fn issue_for_tenant(
     state: &ApiKeyState,
     subject: &str,
@@ -1702,46 +1688,16 @@ pub(crate) async fn issue_for_tenant(
     policies: Vec<String>,
     superuser: bool,
 ) -> Result<(String, chrono::DateTime<chrono::Utc>), String> {
-    let Some(signing_keys) = state.signing_keys.as_ref() else {
-        if superuser {
-            // A superuser token authorises across every tenant. Minting one
-            // under a secret every service already holds would mean any of them
-            // could forge cross-tenant authority.
-            return Err(
-                "per-tenant signing keys are required to issue a superuser token".to_string(),
-            );
-        }
-        warn!(
-            "issuing a legacy HS256 token: per-tenant signing keys are not configured, \
-             so any service holding VAULT_JWT_SECRET can forge this token"
-        );
-        return state
-            .token_manager
-            .issue_token(subject, tenant_id, policies, API_KEY_JWT_TTL_SECONDS)
-            .map_err(|e| e.to_string());
-    };
-
-    // Superuser tokens are signed by the system key rather than any tenant's,
-    // so no tenant key can mint cross-tenant authority.
-    let key_tenant = if superuser {
-        None
-    } else {
-        Some(Uuid::parse_str(tenant_id).map_err(|e| format!("tenant_id is not a UUID: {e}"))?)
-    };
-
-    let signer = signing_keys.signer_for(key_tenant.as_ref()).await?;
-    state
-        .token_manager
-        .issue_token_with_key(
-            subject,
-            tenant_id,
-            policies,
-            API_KEY_JWT_TTL_SECONDS,
-            &signer.encoding,
-            crate::signing_keys::SigningKeys::header(&signer.kid),
-            superuser,
-        )
-        .map_err(|e| e.to_string())
+    crate::signing_keys::issue(
+        &state.token_manager,
+        state.signing_keys.as_ref(),
+        subject,
+        tenant_id,
+        policies,
+        API_KEY_JWT_TTL_SECONDS,
+        superuser,
+    )
+    .await
 }
 
 /// `POST /v1/auth/api-key` — exchange a raw API key for a short-lived JWT.
@@ -3281,13 +3237,11 @@ mod tests {
     #[tokio::test]
     async fn a_non_superuser_cannot_mint_a_superuser_key() {
         let app = make_app();
+        // The gate's own policy, so the request reaches the superuser check.
+        // It used to carry DEFAULT_ADMIN_POLICY, which this gate does not
+        // require, and passed on the gate's 403 without ever testing it.
         let (token, _) = make_token_manager()
-            .issue_token(
-                "admin-1",
-                "tenant-x",
-                vec![DEFAULT_ADMIN_POLICY.to_string()],
-                3600,
-            )
+            .issue_token("admin-1", "tenant-x", vec!["admin".to_string()], 3600)
             .unwrap();
 
         let body = serde_json::to_string(&serde_json::json!({
@@ -3684,9 +3638,10 @@ mod tests {
         ));
     }
 
-    /// The namespaced policy does confer it.
+    /// The namespaced policy confers it only from a per-tenant key. Under the
+    /// shared secret, which every service holds, it is a forgery.
     #[tokio::test]
-    async fn the_platform_admin_policy_is_accepted() {
+    async fn a_shared_secret_platform_admin_token_is_refused() {
         let tm = TokenManager::new(b"test-secret-that-is-at-least-32-bytes!!");
         let auth = AdminAuth::new(tm.clone(), None, DEFAULT_ADMIN_POLICY);
 
@@ -3705,6 +3660,9 @@ mod tests {
             format!("Bearer {token}").parse().unwrap(),
         );
 
-        assert!(auth.authenticate(&headers).await.is_ok());
+        assert!(matches!(
+            auth.authenticate(&headers).await,
+            Err(AdminRejection::Unauthenticated)
+        ));
     }
 }

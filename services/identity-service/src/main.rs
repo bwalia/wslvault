@@ -557,7 +557,9 @@ async fn main() -> Result<(), anyhow::Error> {
         .with_signing_keys(signing_keys.clone());
     wslvault_core::grpc_auth::warn_if_unconfigured("identity-service");
     let grpc_service = IdentityServiceServer::with_interceptor(
-        identity_svc.with_admin_auth(admin_auth.clone()),
+        identity_svc
+            .with_admin_auth(admin_auth.clone())
+            .with_signing_keys(signing_keys.clone()),
         wslvault_core::grpc_auth::check,
     );
 
@@ -625,6 +627,7 @@ async fn main() -> Result<(), anyhow::Error> {
                     let state = auth_methods::ldap::LdapState {
                         manager,
                         token_manager: token_manager_for_auth_methods.clone(),
+                        signing_keys: signing_keys.clone(),
                     };
                     info!("LDAP authentication enabled");
                     Some(auth_methods::ldap::router(state))
@@ -698,6 +701,7 @@ async fn main() -> Result<(), anyhow::Error> {
                         let state = auth_methods::oauth_device::DeviceFlowState {
                             manager,
                             token_manager: token_manager_for_auth_methods.clone(),
+                            signing_keys: signing_keys.clone(),
                         };
                         info!("OAuth2 device-flow authentication enabled");
                         Some(auth_methods::oauth_device::router(state))

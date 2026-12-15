@@ -492,6 +492,7 @@ pub fn sanitise_username(username: &str) -> Result<String, LdapError> {
 pub struct LdapState {
     pub manager: Arc<LdapManager>,
     pub token_manager: TokenManager,
+    pub signing_keys: Option<crate::signing_keys::SigningKeys>,
 }
 
 /// Request body for `POST /v1/auth/ldap/login`.
@@ -527,12 +528,17 @@ pub async fn handle_ldap_login(
     {
         Ok(result) => {
             let subject = result.dn.clone();
-            match state.token_manager.issue_token(
+            match crate::signing_keys::issue(
+                &state.token_manager,
+                state.signing_keys.as_ref(),
                 &subject,
                 &result.tenant_id,
                 result.policies.clone(),
                 LDAP_JWT_TTL_SECONDS,
-            ) {
+                false,
+            )
+            .await
+            {
                 Ok((token, expires_at)) => {
                     let lease_id = crate::lease_client::try_create_token_lease(
                         &result.tenant_id,

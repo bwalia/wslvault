@@ -322,6 +322,95 @@ impl SigningKeys {
 /// model instead of carving an exception through it.
 const SYSTEM_WRAP_TENANT: &str = "00000000-0000-0000-0000-000000000000";
 
+/// Sign a session token. Every login method mints through here.
+///
+/// With per-tenant keys configured, the token is signed with the tenant's own
+/// Ed25519 key, or the system key for a superuser. A key that cannot be loaded
+/// is an error, never a quiet downgrade.
+///
+/// Without them it falls back to HS256 under the shared secret. Every service
+/// that verifies such a token holds that secret and so could forge one, which
+/// is why verifiers refuse a superuser claim or the platform-administrator
+/// policy on it. This refuses to mint them too, rather than hand out a token
+/// nothing will accept.
+pub async fn issue(
+    token_manager: &crate::token::TokenManager,
+    keys: Option<&SigningKeys>,
+    subject: &str,
+    tenant_id: &str,
+    policies: Vec<String>,
+    ttl_seconds: i64,
+    superuser: bool,
+) -> Result<(String, chrono::DateTime<chrono::Utc>), String> {
+    let Some(keys) = keys else {
+        if superuser {
+            return Err(
+                "per-tenant signing keys are required to issue a superuser token".to_string(),
+            );
+        }
+        let admin = wslvault_core::auth::admin_policy_name();
+        if policies.contains(&admin) {
+            return Err(format!(
+                "per-tenant signing keys are required to issue a token carrying the \
+                 '{admin}' policy"
+            ));
+        }
+        warn!(
+            "issuing a legacy HS256 token: per-tenant signing keys are not configured, \
+             so any service holding VAULT_JWT_SECRET can forge it"
+        );
+        return token_manager
+            .issue_token(subject, tenant_id, policies, ttl_seconds)
+            .map_err(|e| e.to_string());
+    };
+
+    // Superuser tokens are signed by the system key rather than any tenant's,
+    // so no tenant key can mint cross-tenant authority.
+    let key_tenant = if superuser {
+        None
+    } else {
+        Some(Uuid::parse_str(tenant_id).map_err(|e| format!("tenant_id is not a UUID: {e}"))?)
+    };
+    let signer = keys.signer_for(key_tenant.as_ref()).await?;
+    token_manager
+        .issue_token_with_key(
+            subject,
+            tenant_id,
+            policies,
+            ttl_seconds,
+            &signer.encoding,
+            SigningKeys::header(&signer.kid),
+            superuser,
+        )
+        .map_err(|e| e.to_string())
+}
+
+/// Verify a token this service issued, under whichever scheme signed it.
+///
+/// Dispatches on the header's algorithm. Trying EdDSA and falling back to
+/// HS256 on any failure would report an unreachable key store as "invalid
+/// token" and is harder to reason about.
+pub async fn verify(
+    token_manager: &crate::token::TokenManager,
+    keys: Option<&SigningKeys>,
+    token: &str,
+) -> Result<crate::token::TokenClaims, wslvault_core::VaultError> {
+    use wslvault_core::VaultError;
+    let header = decode_header(token).map_err(|e| VaultError::Unauthenticated {
+        reason: format!("malformed token header: {e}"),
+    })?;
+    match (header.alg, keys) {
+        (Algorithm::EdDSA, Some(keys)) => keys
+            .verify(token)
+            .await
+            .map_err(|reason| VaultError::Unauthenticated { reason }),
+        (Algorithm::EdDSA, None) => Err(VaultError::Unauthenticated {
+            reason: "per-tenant signing keys are not configured".into(),
+        }),
+        _ => token_manager.validate_token(token),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
