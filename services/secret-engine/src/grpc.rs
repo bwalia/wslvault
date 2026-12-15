@@ -220,10 +220,12 @@ impl SecretService for SecretServiceImpl {
             }
         };
 
+        // Crypto-service expects "<dek_id>:<ciphertext_b64>", as the HTTP read
+        // path sends it. Sending the bare ciphertext made every gRPC read fail.
         let decrypt_resp = match crypto
             .decrypt(crypto_proto::DecryptRequest {
                 tenant_id: req.tenant_id.clone(),
-                ciphertext_b64: ver_entry.ciphertext.clone(),
+                ciphertext_b64: format!("{}:{}", ver_entry.dek_id, ver_entry.ciphertext),
                 aad,
             })
             .await
