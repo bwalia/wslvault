@@ -76,6 +76,11 @@ spec:
                   optional: false
             - name: VAULT_JWKS_URL
               value: "http://{{ include "wslvault.componentFullname" (dict "component" "identity-service" "context" $) }}:8082/v1/identity/.well-known/jwks.json"
+            # Every request is authorized here before it touches a CA.
+            - name: POLICY_ENGINE_ENDPOINT
+              value: {{ printf "http://%s:%s"
+                          (include "wslvault.componentFullname" (dict "component" "policy-engine" "context" $))
+                          (.Values.policyEngine.grpcPort | toString) }}
             # Without a database the engine keeps CAs in memory: lost on restart
             # and different on each replica.
             - name: DB_PASSWORD

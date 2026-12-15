@@ -30,6 +30,7 @@ mod health;
 mod http;
 mod key_protect;
 mod pg_store;
+mod policy_client;
 mod store;
 mod types;
 
@@ -54,6 +55,7 @@ use crate::http::{
 };
 use crate::key_protect::RootKek;
 use crate::pg_store::PgPkiStore;
+use crate::policy_client::PolicyClient;
 use crate::store::{InMemoryPkiStore, PkiStore};
 
 #[tokio::main]
@@ -105,7 +107,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
 
-    let state = AppState { store, kek };
+    let policy_endpoint = std::env::var("POLICY_ENGINE_ENDPOINT")
+        .unwrap_or_else(|_| "http://policy-engine:50053".to_string());
+    info!(%policy_endpoint, "using policy-engine endpoint");
+
+    let state = AppState {
+        store,
+        kek,
+        policy: PolicyClient::new(policy_endpoint),
+    };
 
     // PKI routes are gated behind the shared gateway-auth middleware.
     let pki_routes = Router::new()

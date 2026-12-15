@@ -9,7 +9,8 @@ Traffic topology (allowed ingress paths):
                        secret-engine + policy-engine + lease-manager (JWKS),
                        lease-manager (RevokeTokenByHash)
   secret-engine     <- gateway, mcp-server
-  policy-engine     <- secret-engine, transit-engine, gateway, identity-service
+  policy-engine     <- secret-engine, transit-engine, gateway, identity-service,
+                       pki-engine
   crypto-service    <- secret-engine, transit-engine, lease-manager,
                        identity-service (token-signing key wrap)
   lease-manager     <- identity-service (CreateLease), secret-engine,
@@ -282,7 +283,7 @@ spec:
 {{/*
 ────────────────────────────────────────────────────────────────────────────
 policy-engine: accept gRPC from secret-engine, transit-engine, gateway,
-               identity-service
+               identity-service, pki-engine
 ────────────────────────────────────────────────────────────────────────────
 */}}
 {{- if .Values.policyEngine.enabled }}
@@ -315,6 +316,9 @@ spec:
         - podSelector:
             matchLabels:
               {{- include "wslvault.componentSelectorLabels" (dict "component" "identity-service" "context" $) | nindent 14 }}
+        - podSelector:
+            matchLabels:
+              {{- include "wslvault.componentSelectorLabels" (dict "component" "pki-engine" "context" $) | nindent 14 }}
       ports:
         - port: {{ .Values.policyEngine.grpcPort }}
           protocol: TCP
@@ -750,6 +754,16 @@ spec:
       ports:
         - port: 5432
           protocol: TCP
+    {{- if eq $svc.comp "pki-engine" }}
+    # Every PKI request is authorized by policy-engine's Authorize RPC.
+    - to:
+        - podSelector:
+            matchLabels:
+              {{- include "wslvault.componentSelectorLabels" (dict "component" "policy-engine" "context" $) | nindent 14 }}
+      ports:
+        - port: {{ $.Values.policyEngine.grpcPort }}
+          protocol: TCP
+    {{- end }}
 {{- end }}
 {{- end }}
 
