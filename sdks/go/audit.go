@@ -51,12 +51,3 @@ func (a *AuditClient) List(ctx context.Context, filters *AuditQueryFilters) (*Au
 	}
 	return &out, nil
 }
-
-// Get retrieves a single audit event by its UUID.
-func (a *AuditClient) Get(ctx context.Context, eventID string) (*AuditEvent, error) {
-	var out AuditEvent
-	if err := a.c.do(ctx, "GET", fmt.Sprintf("/v1/audit/events/%s", eventID), requestOptions{expectBody: true}, &out); err != nil {
-		return nil, err
-	}
-	return &out, nil
-}

@@ -162,3 +162,26 @@ async def test_audit_query_sends_from_and_to(
     params = route.calls.last.request.url.params
     assert params["from"] == "2025-01-01T00:00:00Z"
     assert params["to"] == "2025-01-02T00:00:00Z"
+
+
+async def test_audit_query_parses_server_events(
+    client: WslVaultClient, mock_api: respx.MockRouter
+) -> None:
+    # The shape audit-service's AuditEventView serialises.
+    event = {
+        "event_id": "evt-001",
+        "principal": "user-1",
+        "action": "secret.read",
+        "resource": "prod/db",
+        "outcome": "success",
+        "timestamp": "2024-06-01T12:00:00Z",
+        "ip_address": "10.0.0.1",
+        "metadata": {"version": 3},
+        "verified": True,
+    }
+    mock_api.get("/v1/audit/events").respond(200, json={"events": [event], "total": 1})
+
+    resp = await client.audit.query()
+    assert resp.events[0].event_id == "evt-001"
+    assert resp.events[0].principal == "user-1"
+    assert resp.events[0].verified is True

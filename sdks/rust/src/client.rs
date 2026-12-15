@@ -100,14 +100,16 @@ pub struct AuditQueryFilters {
 /// A single audit event record.
 #[derive(Debug, Deserialize)]
 pub struct AuditEvent {
-    pub id: String,
-    pub tenant_id: String,
-    pub principal_id: String,
+    pub event_id: String,
+    pub principal: String,
     pub action: String,
     pub resource: String,
     pub outcome: String,
     pub outcome_detail: Option<String>,
-    pub client_ip: Option<String>,
+    pub ip_address: Option<String>,
+    pub metadata: Option<serde_json::Value>,
+    /// Whether the record's signature checked out when it was read back.
+    pub verified: Option<bool>,
     pub timestamp: String,
 }
 
@@ -895,5 +897,31 @@ impl VaultClientBuilder {
             config: self.config,
             http,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The shape audit-service's `AuditEventView` serialises.
+    #[test]
+    fn audit_events_parse_the_server_shape() {
+        let body = serde_json::json!({
+            "events": [{
+                "event_id": "evt-001",
+                "principal": "user-1",
+                "action": "secret.read",
+                "resource": "prod/db",
+                "outcome": "success",
+                "timestamp": "2024-06-01T12:00:00Z",
+                "metadata": {"version": 3},
+                "verified": true
+            }],
+            "total": 1
+        });
+        let resp: AuditQueryResponse = serde_json::from_value(body).unwrap();
+        assert_eq!(resp.events[0].event_id, "evt-001");
+        assert_eq!(resp.events[0].verified, Some(true));
     }
 }

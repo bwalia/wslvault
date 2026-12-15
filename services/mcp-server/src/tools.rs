@@ -481,7 +481,10 @@ async fn handle_read_secret(
         .as_str()
         .ok_or("missing 'tenant_id' argument")?;
 
-    let url = format!("{}/v1/secret/data/{}", state.secret_engine_url, path);
+    let mut url = format!("{}/v1/secret/data/{}", state.secret_engine_url, path);
+    if let Some(version) = args["version"].as_u64() {
+        url.push_str(&format!("?version={version}"));
+    }
 
     let client = reqwest::Client::new();
     let resp = apply_caller_headers(client.get(&url), tenant_id, ctx)
