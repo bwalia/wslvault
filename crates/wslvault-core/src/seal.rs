@@ -113,6 +113,9 @@ struct SealInner {
     root_key: Option<Zeroizing<[u8; 32]>>,
     /// Shares supplied so far in the current unseal attempt.
     pending: Vec<Vec<u8>>,
+    /// The root key came from `VAULT_ROOT_KEY`. Survives `seal()`: sealing
+    /// drops the key from memory, not the KEKs already wrapped under it.
+    env_keyed: bool,
 }
 
 impl Default for Seal {
@@ -137,6 +140,7 @@ impl Seal {
                 material: None,
                 root_key: None,
                 pending: Vec::new(),
+                env_keyed: false,
             })),
         }
     }
@@ -162,6 +166,7 @@ impl Seal {
         let mut inner = self.inner.write().await;
         inner.root_key = Some(root_key);
         inner.pending.clear();
+        inner.env_keyed = true;
     }
 
     /// Generate a root key, split a fresh unseal key, and return the shares.
@@ -203,8 +208,8 @@ impl Seal {
             // A vault unsealed from VAULT_ROOT_KEY has a root key but no seal
             // material. Initialising it would mint a second root key, and after
             // the next restart every KEK wrapped under the first would fail to
-            // unwrap.
-            if inner.root_key.is_some() {
+            // unwrap. Sealing it first changes nothing: the KEKs are still there.
+            if inner.env_keyed {
                 return Err(VaultError::ValidationError {
                     field: "seal".into(),
                     reason: "vault already holds a root key (VAULT_ROOT_KEY); initialising \
@@ -574,6 +579,15 @@ mod tests {
     async fn init_is_refused_when_unsealed_from_an_env_root_key() {
         let seal = Seal::new();
         seal.unseal_with_root_key(Zeroizing::new([7u8; 32])).await;
+        assert!(seal.init(1, 1).await.is_err());
+        assert!(!seal.status().await.initialized);
+    }
+
+    #[tokio::test]
+    async fn sealing_an_env_keyed_vault_does_not_allow_init() {
+        let seal = Seal::new();
+        seal.unseal_with_root_key(Zeroizing::new([7u8; 32])).await;
+        seal.seal().await;
         assert!(seal.init(1, 1).await.is_err());
         assert!(!seal.status().await.initialized);
     }

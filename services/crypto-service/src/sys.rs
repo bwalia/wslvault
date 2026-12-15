@@ -122,6 +122,35 @@ async fn init(State(state): State<Arc<SysState>>, body: Option<Json<InitRequest>
         );
     };
 
+    // The in-memory seal only knows about this process. A vault that ran on
+    // VAULT_ROOT_KEY and restarted without it looks uninitialized here, while
+    // every KEK in the database is still wrapped under that key.
+    let existing = match pool
+        .begin_cross_tenant("sys/init: a wrapped key in any tenant blocks a second root key")
+        .await
+    {
+        Ok(mut scope) => wslvault_storage::seal_store::any_wrapped_key(scope.conn()).await,
+        Err(e) => Err(e),
+    };
+    match existing {
+        Ok(false) => {}
+        Ok(true) => {
+            return err(
+                StatusCode::CONFLICT,
+                "keys already exist under a root key this vault does not hold \
+                 (VAULT_ROOT_KEY?); initialising would mint a second root key and \
+                 orphan every one of them",
+            )
+        }
+        Err(e) => {
+            error!(error = %e, "could not check for existing keys before init");
+            return err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("could not check for existing keys, vault is NOT initialized: {e}"),
+            );
+        }
+    }
+
     let (result, material) = match state
         .seal
         .init(req.secret_shares, req.secret_threshold)

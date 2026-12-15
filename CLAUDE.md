@@ -200,6 +200,7 @@ Everything else uses the raw pool.
 - replication applier
 - rotation sweep (×2)
 - version cleanup
+- `sys/init`'s check for any existing wrapped key
 
 Also:
 - The `pki.*` schema has no RLS and no `wslvault_app` grants.
@@ -217,7 +218,7 @@ crypto-service (`services/crypto-service/src/kek_store.rs`):
 
 Where the root key comes from:
 - **Seal path**: `crates/wslvault-core/src/seal.rs`, Shamir via `blahaj`, persisted in `system.seal_config`.
-- **Legacy path**: `VAULT_ROOT_KEY` env (base64, 32 bytes) boots unsealed. **Helm uses this one.** `sys/init` refuses to run on a vault unsealed this way.
+- **Legacy path**: `VAULT_ROOT_KEY` env (base64, 32 bytes) boots unsealed. **Helm uses this one.** `sys/init` refuses to run on a vault ever unsealed this way (even after `seal`), and whenever any key exists in `system.key_descriptors`.
 - Sealing drops the root key and every cached KEK and DEK. A sealed crypto-service answers gRPC with UNAVAILABLE.
 - `aws-kms` is behind a Cargo feature.
 
