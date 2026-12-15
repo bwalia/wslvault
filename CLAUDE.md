@@ -23,7 +23,7 @@ Facts and line numbers are as of 2026-12-15. Check a line before acting on it.
   - `pool.rs`: `DbPool`.
 - `crates/wslvault-cluster`, `crates/wslvault-connectors`: replication and region support; sync connectors.
 - `proto/wslvault/<svc>/*.proto`: gRPC contracts.
-- `storage/postgres/init/NNN_*.sql`: migrations 001–044. **Mirror** in `deploy/helm/wslvault/files/migrations/`, and keep both identical. The only intended difference is `019_rls_enforce.sql.disabled`.
+- `storage/postgres/init/NNN_*.sql`: migrations 001–045. **Mirror** in `deploy/helm/wslvault/files/migrations/`, and keep both identical. The only intended difference is `019_rls_enforce.sql.disabled`.
 - `ui/apps/vault-ui`: Next 15, Tailwind v4, SWR.
 - `gateway/`: OpenResty (compose only).
 - `deploy/helm/wslvault`: the real deploy.
@@ -331,6 +331,7 @@ Ports 8088, 3011 and 6379 are often held by the user's **other** projects' conta
   - One agent at a time works a peer's stream, under an advisory lock.
   - Rolling back: a peer rolled back to before 044 replays from the frozen offset, through this agent's ordered applier. An agent rolled back to before 044 replicates nothing (once positions are in use, `sequence` holds `-(offset + 1)`, which the old agent is served nothing from) until it is rolled forward, which resumes from its position. Its old applier would otherwise replay every event since the upgrade and undo newer API key edits. Meanwhile the rolled-back agent logs "returned status 400 Bad Request" for an upgraded peer, which logs "this peer's agent predates 044 … roll it forward".
   - A policy delete is last-write-wins against `updated_at`, with no tombstone. A concurrent update in the peer region can resurrect it.
+  - API keys (045): the key's own fields are last-write-wins on `updated_at`, which only a local edit of those fields moves. Revocation, `mfa_required`, `is_superuser` and the enrolment only move one way: a peer never undoes them, and the first confirmed authenticator wins. So removing an authenticator by hand in one region does not remove it in the others.
   - MFA `last_used_step` is per region, so a TOTP code can be replayed once in the other region within its window.
 - **`cargo audit`** still fails:
   - fixes need major upgrades: zip 2→9, kube-client 0.98→4.2/5.2, crypto-bigint 0.5→0.7, libsqlite3-sys;

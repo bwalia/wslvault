@@ -1,0 +1,155 @@
+-- 045_api_key_replication_order.sql
+--
+-- Order API key replication, and re-announce what peers may have missed.
+--
+-- WHY
+--   An api_key_upsert carries the key's whole row, and a peer applied it over
+--   whatever it held, newer or not. Two things went wrong:
+--     * Concurrent edits in two regions crossed, and each region kept the
+--       other's.
+--     * A region holding a copy from before 042 (no MFA state) re-announced
+--       that copy on any ordinary edit, a rename or a policy change. The
+--       region that minted the key then deleted the key's authenticator and
+--       stopped demanding it (042 replicated "no enrolment" as a removal).
+--
+-- HOW
+--   updated_at records when the key's own fields (name, hash, prefix, path
+--   prefixes, policies, expiry, rate limit) were last edited in this region.
+--   It is NULL for a key never edited here. A peer applies those fields only
+--   from an edit newer than its own.
+--
+--   Revocation and MFA state only move one way through replication, and the
+--   applier (services/replication-agent/src/applier.rs) enforces it:
+--   revocation, mfa_required and is_superuser are never undone by a peer, an
+--   enrolment is never removed by one, and a confirmed authenticator is never
+--   replaced by one confirmed later elsewhere. Nothing in the product removes
+--   an authenticator, so "no enrolment" from a peer only ever means the peer
+--   has not heard of it.
+--
+--   The payload gains updated_at, and each recovery code's created_at, which
+--   orders regenerated sets.
+--
+--   Finally every key this region edited, or that carries MFA state, is
+--   announced once more, so a peer that missed an event (the cursor fixed in
+--   044 could skip them) or holds a copy from before 042 catches up. The
+--   events get distinct created_at values, so even a peer still reading with
+--   the old offset cursor does not skip them as a tie.
+
+ALTER TABLE shared.api_keys
+    ADD COLUMN IF NOT EXISTS updated_at timestamptz;
+
+ALTER TABLE shared.api_keys
+    ALTER COLUMN updated_at SET DEFAULT now();
+
+CREATE OR REPLACE FUNCTION system.trg_api_key_touch()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+SET search_path = pg_catalog
+AS $$
+BEGIN
+    -- The applier sets updated_at to the edit it is applying.
+    IF current_setting('app.replication_agent', true) = 'true' THEN
+        RETURN NEW;
+    END IF;
+
+    IF ROW(NEW.name, NEW.key_hash, NEW.key_prefix, NEW.path_prefixes,
+           NEW.policies, NEW.expires_at, NEW.rate_limit_per_minute)
+       IS DISTINCT FROM
+       ROW(OLD.name, OLD.key_hash, OLD.key_prefix, OLD.path_prefixes,
+           OLD.policies, OLD.expires_at, OLD.rate_limit_per_minute)
+    THEN
+        NEW.updated_at := now();
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS trg_api_keys_touch ON shared.api_keys;
+CREATE TRIGGER trg_api_keys_touch
+    BEFORE UPDATE ON shared.api_keys
+    FOR EACH ROW EXECUTE FUNCTION system.trg_api_key_touch();
+
+-- 042's payload, plus updated_at and each recovery code's created_at.
+-- CREATE OR REPLACE keeps 043's REVOKE; it is repeated below regardless.
+CREATE OR REPLACE FUNCTION system.api_key_replication_payload(key_id uuid)
+RETURNS jsonb
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = pg_catalog
+AS $$
+    SELECT jsonb_build_object(
+        'id',            k.id,
+        'tenant_id',     k.tenant_id,
+        'name',          k.name,
+        -- bytea is not valid JSON; encode the hash for transport.
+        'key_hash_b64',  encode(k.key_hash, 'base64'),
+        'key_prefix',    k.key_prefix,
+        'path_prefixes', k.path_prefixes,
+        'policies',      k.policies,
+        'created_by',    k.created_by,
+        'created_at',    k.created_at,
+        'updated_at',    k.updated_at,
+        'expires_at',    k.expires_at,
+        'revoked_at',    k.revoked_at,
+        'rate_limit_per_minute', k.rate_limit_per_minute,
+        'mfa_required',  k.mfa_required,
+        'is_superuser',  k.is_superuser,
+        'mfa', (
+            SELECT jsonb_build_object(
+                'wrapped_secret', t.wrapped_secret,
+                'confirmed_at',   t.confirmed_at,
+                'recovery_codes', COALESCE((
+                    SELECT jsonb_agg(jsonb_build_object(
+                        'code_hash',  c.code_hash,
+                        'used_at',    c.used_at,
+                        'created_at', c.created_at
+                    ) ORDER BY c.code_hash)
+                    FROM shared.mfa_recovery_codes c
+                    WHERE c.api_key_id = k.id
+                ), '[]'::jsonb)
+            )
+            FROM shared.mfa_totp t
+            WHERE t.api_key_id = k.id
+        )
+    )
+    FROM shared.api_keys k
+    WHERE k.id = key_id;
+$$;
+
+REVOKE EXECUTE ON FUNCTION system.api_key_replication_payload(uuid) FROM PUBLIC;
+DO $$
+BEGIN
+    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'wslvault_app') THEN
+        REVOKE EXECUTE ON FUNCTION system.api_key_replication_payload(uuid)
+            FROM wslvault_app;
+    END IF;
+END $$;
+
+-- Data last: ALTER TABLE refuses to run once this transaction has queued the
+-- deferred replication triggers an UPDATE of api_keys fires.
+
+-- The last edit this region announced for each key. Applied events are never
+-- written to the outbox, so this is a local edit, never a replicated one.
+UPDATE shared.api_keys k
+SET updated_at = e.last_edit
+FROM (
+    SELECT (payload ->> 'id')::uuid AS id, max(created_at) AS last_edit
+    FROM system.replication_events
+    WHERE event_type = 'api_key_upsert'
+    GROUP BY 1
+) e
+WHERE k.id = e.id
+  AND k.updated_at IS NULL;
+
+INSERT INTO system.replication_events
+    (event_type, source_region, payload, vector_clock, created_at)
+SELECT 'api_key_upsert',
+       system.current_region_id(),
+       system.api_key_replication_payload(k.id),
+       '{}'::jsonb,
+       now() + row_number() OVER (ORDER BY k.id) * interval '1 microsecond'
+FROM shared.api_keys k
+WHERE k.updated_at IS NOT NULL
+   OR k.mfa_required
+   OR EXISTS (SELECT 1 FROM shared.mfa_totp t WHERE t.api_key_id = k.id);
