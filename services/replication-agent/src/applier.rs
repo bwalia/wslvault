@@ -641,181 +641,6 @@ async fn apply_api_key_mfa(
     Ok(())
 }
 
-#[cfg(test)]
-mod api_key_mfa_tests {
-    use super::*;
-
-    /// A key's MFA state reaches the peer in one event, a spent recovery code
-    /// stays spent there, and applying it emits nothing back.
-    #[tokio::test]
-    async fn a_keys_mfa_state_replicates_with_it() {
-        let Ok(url) = std::env::var("DATABASE_URL") else {
-            return;
-        };
-        let config = wslvault_core::config::DatabaseConfig {
-            url,
-            ..Default::default()
-        };
-        let Ok(pool) = DbPool::connect(&config).await else {
-            return;
-        };
-        let db = pool.inner();
-        let tenant = uuid::Uuid::now_v7();
-        let key = uuid::Uuid::now_v7();
-        sqlx::query(
-            "INSERT INTO system.tenants (id, slug, display_name, tier, root_key_id)
-             VALUES ($1, $2, 'mfa replication test', 'shared', 'test')",
-        )
-        .bind(tenant)
-        .bind(format!("mfa-repl-{tenant}"))
-        .execute(db)
-        .await
-        .unwrap();
-        sqlx::query(
-            "INSERT INTO shared.api_keys (id, tenant_id, name, key_hash, key_prefix, created_by)
-             VALUES ($1, $2, 'root', $3, 'wslv_test', 'test')",
-        )
-        .bind(key)
-        .bind(tenant)
-        .bind(key.as_bytes().to_vec())
-        .execute(db)
-        .await
-        .unwrap();
-
-        // Enrol and confirm, as identity-service does: one transaction.
-        let mut tx = db.begin().await.unwrap();
-        for sql in [
-            "INSERT INTO shared.mfa_totp (api_key_id, tenant_id, wrapped_secret, confirmed_at)
-             VALUES ($1, $2, 'dek:wrapped', now())",
-            "UPDATE shared.api_keys SET mfa_required = true, is_superuser = true
-             WHERE id = $1 AND tenant_id = $2",
-            "INSERT INTO shared.mfa_recovery_codes (api_key_id, tenant_id, code_hash)
-             VALUES ($1, $2, repeat('a', 64)), ($1, $2, repeat('b', 64))",
-        ] {
-            sqlx::query(sql)
-                .bind(key)
-                .bind(tenant)
-                .execute(&mut *tx)
-                .await
-                .unwrap();
-        }
-        tx.commit().await.unwrap();
-
-        let payloads: Vec<serde_json::Value> = sqlx::query_scalar(
-            "SELECT payload FROM system.replication_events
-             WHERE event_type = 'api_key_upsert' AND payload->>'id' = $1
-             ORDER BY created_at, id",
-        )
-        .bind(key.to_string())
-        .fetch_all(db)
-        .await
-        .unwrap();
-        assert_eq!(
-            payloads.len(),
-            2,
-            "one event for the key, one for its enrolment"
-        );
-        let mut payload = payloads[1].clone();
-        assert_eq!(payload["mfa_required"], serde_json::json!(true));
-        assert_eq!(payload["mfa"]["wrapped_secret"], "dek:wrapped");
-
-        // Apply it as a peer would see it: a key this region has never held.
-        let peer_key = uuid::Uuid::now_v7();
-        payload["id"] = peer_key.to_string().into();
-        payload["key_hash_b64"] = {
-            use base64::Engine as _;
-            base64::engine::general_purpose::STANDARD.encode(peer_key.as_bytes())
-        }
-        .into();
-        payload["name"] = "peer".into();
-        let event = |payload: serde_json::Value| ReplicationEvent {
-            id: uuid::Uuid::now_v7(),
-            event_type: "api_key_upsert".into(),
-            source_region: "peer".into(),
-            payload,
-            vector_clock: serde_json::json!({}),
-            created_at: chrono::Utc::now(),
-        };
-        apply_event(&pool, &event(payload.clone()), "lww", "local")
-            .await
-            .unwrap();
-
-        let (required, superuser): (bool, bool) =
-            sqlx::query_as("SELECT mfa_required, is_superuser FROM shared.api_keys WHERE id = $1")
-                .bind(peer_key)
-                .fetch_one(db)
-                .await
-                .unwrap();
-        assert!(
-            required && superuser,
-            "the peer must demand the second factor"
-        );
-        let confirmed: bool = sqlx::query_scalar(
-            "SELECT confirmed_at IS NOT NULL FROM shared.mfa_totp
-             WHERE api_key_id = $1 AND wrapped_secret = 'dek:wrapped'",
-        )
-        .bind(peer_key)
-        .fetch_one(db)
-        .await
-        .unwrap();
-        assert!(confirmed, "and hold the authenticator to check it with");
-
-        // A code spent here survives a replay of the event that predates it.
-        sqlx::query(
-            "UPDATE shared.mfa_recovery_codes SET used_at = now()
-             WHERE api_key_id = $1 AND code_hash = repeat('a', 64)",
-        )
-        .bind(peer_key)
-        .execute(db)
-        .await
-        .unwrap();
-        let echoes_before: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM system.replication_events WHERE payload->>'id' = $1",
-        )
-        .bind(peer_key.to_string())
-        .fetch_one(db)
-        .await
-        .unwrap();
-        apply_event(&pool, &event(payload.clone()), "lww", "local")
-            .await
-            .unwrap();
-        let spent: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM shared.mfa_recovery_codes
-             WHERE api_key_id = $1 AND used_at IS NOT NULL",
-        )
-        .bind(peer_key)
-        .fetch_one(db)
-        .await
-        .unwrap();
-        assert_eq!(spent, 1, "a spent recovery code must stay spent");
-        let echoes_after: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM system.replication_events WHERE payload->>'id' = $1",
-        )
-        .bind(peer_key.to_string())
-        .fetch_one(db)
-        .await
-        .unwrap();
-        assert_eq!(echoes_before, echoes_after, "applying must not echo");
-
-        // An enrolment removed at the source is removed here.
-        payload["mfa"] = serde_json::Value::Null;
-        payload["mfa_required"] = false.into();
-        payload["is_superuser"] = false.into();
-        apply_event(&pool, &event(payload), "lww", "local")
-            .await
-            .unwrap();
-        let left: i64 = sqlx::query_scalar(
-            "SELECT (SELECT count(*) FROM shared.mfa_totp WHERE api_key_id = $1)
-                  + (SELECT count(*) FROM shared.mfa_recovery_codes WHERE api_key_id = $1)",
-        )
-        .bind(peer_key)
-        .fetch_one(db)
-        .await
-        .unwrap();
-        assert_eq!(left, 0);
-    }
-}
-
 async fn apply_tenant_update(
     pool: &mut PgConnection,
     event: &ReplicationEvent,
@@ -994,4 +819,179 @@ async fn apply_region_promote(
     );
 
     Ok(())
+}
+
+#[cfg(test)]
+mod api_key_mfa_tests {
+    use super::*;
+
+    /// A key's MFA state reaches the peer in one event, a spent recovery code
+    /// stays spent there, and applying it emits nothing back.
+    #[tokio::test]
+    async fn a_keys_mfa_state_replicates_with_it() {
+        let Ok(url) = std::env::var("DATABASE_URL") else {
+            return;
+        };
+        let config = wslvault_core::config::DatabaseConfig {
+            url,
+            ..Default::default()
+        };
+        let Ok(pool) = DbPool::connect(&config).await else {
+            return;
+        };
+        let db = pool.inner();
+        let tenant = uuid::Uuid::now_v7();
+        let key = uuid::Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO system.tenants (id, slug, display_name, tier, root_key_id)
+             VALUES ($1, $2, 'mfa replication test', 'shared', 'test')",
+        )
+        .bind(tenant)
+        .bind(format!("mfa-repl-{tenant}"))
+        .execute(db)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO shared.api_keys (id, tenant_id, name, key_hash, key_prefix, created_by)
+             VALUES ($1, $2, 'root', $3, 'wslv_test', 'test')",
+        )
+        .bind(key)
+        .bind(tenant)
+        .bind(key.as_bytes().to_vec())
+        .execute(db)
+        .await
+        .unwrap();
+
+        // Enrol and confirm, as identity-service does: one transaction.
+        let mut tx = db.begin().await.unwrap();
+        for sql in [
+            "INSERT INTO shared.mfa_totp (api_key_id, tenant_id, wrapped_secret, confirmed_at)
+             VALUES ($1, $2, 'dek:wrapped', now())",
+            "UPDATE shared.api_keys SET mfa_required = true, is_superuser = true
+             WHERE id = $1 AND tenant_id = $2",
+            "INSERT INTO shared.mfa_recovery_codes (api_key_id, tenant_id, code_hash)
+             VALUES ($1, $2, repeat('a', 64)), ($1, $2, repeat('b', 64))",
+        ] {
+            sqlx::query(sql)
+                .bind(key)
+                .bind(tenant)
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+        }
+        tx.commit().await.unwrap();
+
+        let payloads: Vec<serde_json::Value> = sqlx::query_scalar(
+            "SELECT payload FROM system.replication_events
+             WHERE event_type = 'api_key_upsert' AND payload->>'id' = $1
+             ORDER BY created_at, id",
+        )
+        .bind(key.to_string())
+        .fetch_all(db)
+        .await
+        .unwrap();
+        assert_eq!(
+            payloads.len(),
+            2,
+            "one event for the key, one for its enrolment"
+        );
+        let mut payload = payloads[1].clone();
+        assert_eq!(payload["mfa_required"], serde_json::json!(true));
+        assert_eq!(payload["mfa"]["wrapped_secret"], "dek:wrapped");
+
+        // Apply it as a peer would see it: a key this region has never held.
+        let peer_key = uuid::Uuid::now_v7();
+        payload["id"] = peer_key.to_string().into();
+        payload["key_hash_b64"] = {
+            use base64::Engine as _;
+            base64::engine::general_purpose::STANDARD.encode(peer_key.as_bytes())
+        }
+        .into();
+        payload["name"] = "peer".into();
+        let event = |payload: serde_json::Value| ReplicationEvent {
+            id: uuid::Uuid::now_v7(),
+            event_type: "api_key_upsert".into(),
+            source_region: "peer".into(),
+            payload,
+            vector_clock: serde_json::json!({}),
+            created_at: chrono::Utc::now(),
+        };
+        apply_event(&pool, &event(payload.clone()), "lww", "local")
+            .await
+            .unwrap();
+
+        let (required, superuser): (bool, bool) =
+            sqlx::query_as("SELECT mfa_required, is_superuser FROM shared.api_keys WHERE id = $1")
+                .bind(peer_key)
+                .fetch_one(db)
+                .await
+                .unwrap();
+        assert!(
+            required && superuser,
+            "the peer must demand the second factor"
+        );
+        let confirmed: bool = sqlx::query_scalar(
+            "SELECT confirmed_at IS NOT NULL FROM shared.mfa_totp
+             WHERE api_key_id = $1 AND wrapped_secret = 'dek:wrapped'",
+        )
+        .bind(peer_key)
+        .fetch_one(db)
+        .await
+        .unwrap();
+        assert!(confirmed, "and hold the authenticator to check it with");
+
+        // A code spent here survives a replay of the event that predates it.
+        sqlx::query(
+            "UPDATE shared.mfa_recovery_codes SET used_at = now()
+             WHERE api_key_id = $1 AND code_hash = repeat('a', 64)",
+        )
+        .bind(peer_key)
+        .execute(db)
+        .await
+        .unwrap();
+        let echoes_before: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM system.replication_events WHERE payload->>'id' = $1",
+        )
+        .bind(peer_key.to_string())
+        .fetch_one(db)
+        .await
+        .unwrap();
+        apply_event(&pool, &event(payload.clone()), "lww", "local")
+            .await
+            .unwrap();
+        let spent: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM shared.mfa_recovery_codes
+             WHERE api_key_id = $1 AND used_at IS NOT NULL",
+        )
+        .bind(peer_key)
+        .fetch_one(db)
+        .await
+        .unwrap();
+        assert_eq!(spent, 1, "a spent recovery code must stay spent");
+        let echoes_after: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM system.replication_events WHERE payload->>'id' = $1",
+        )
+        .bind(peer_key.to_string())
+        .fetch_one(db)
+        .await
+        .unwrap();
+        assert_eq!(echoes_before, echoes_after, "applying must not echo");
+
+        // An enrolment removed at the source is removed here.
+        payload["mfa"] = serde_json::Value::Null;
+        payload["mfa_required"] = false.into();
+        payload["is_superuser"] = false.into();
+        apply_event(&pool, &event(payload), "lww", "local")
+            .await
+            .unwrap();
+        let left: i64 = sqlx::query_scalar(
+            "SELECT (SELECT count(*) FROM shared.mfa_totp WHERE api_key_id = $1)
+                  + (SELECT count(*) FROM shared.mfa_recovery_codes WHERE api_key_id = $1)",
+        )
+        .bind(peer_key)
+        .fetch_one(db)
+        .await
+        .unwrap();
+        assert_eq!(left, 0);
+    }
 }
