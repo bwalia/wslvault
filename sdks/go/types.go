@@ -85,17 +85,21 @@ type AuditQueryFilters struct {
 	Offset int
 }
 
-// AuditEvent is a single immutable audit log record.
+// AuditEvent is a single immutable audit log record, as audit-service
+// returns it from GET /v1/audit/events.
 type AuditEvent struct {
-	ID            string `json:"id"`
-	TenantID      string `json:"tenant_id"`
-	PrincipalID   string `json:"principal_id"`
-	Action        string `json:"action"`
-	Resource      string `json:"resource"`
-	Outcome       string `json:"outcome"`
-	OutcomeDetail string `json:"outcome_detail,omitempty"`
-	ClientIP      string `json:"client_ip,omitempty"`
-	Timestamp     string `json:"timestamp"`
+	EventID       string      `json:"event_id"`
+	Principal     string      `json:"principal"`
+	Action        string      `json:"action"`
+	Resource      string      `json:"resource"`
+	Outcome       string      `json:"outcome"`
+	OutcomeDetail string      `json:"outcome_detail,omitempty"`
+	IPAddress     string      `json:"ip_address,omitempty"`
+	Metadata      interface{} `json:"metadata,omitempty"`
+	// Verified reports whether the record's signature checked out when it was
+	// read back. Nil when the server did not check.
+	Verified  *bool  `json:"verified,omitempty"`
+	Timestamp string `json:"timestamp"`
 }
 
 // AuditQueryResponse is the paginated response from an audit event query.

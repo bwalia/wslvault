@@ -815,23 +815,33 @@ func TestAuditList_NilFiltersOmitsParams(t *testing.T) {
 	}
 }
 
-func TestAuditGet_ParsesEvent(t *testing.T) {
+// The shape audit-service's AuditEventView serialises.
+func TestAuditList_ParsesServerEvents(t *testing.T) {
 	_, client := newTestServer(t, http.StatusOK, map[string]interface{}{
-		"id":           "evt-001",
-		"tenant_id":    "t1",
-		"principal_id": "user-1",
-		"action":       "secret.read",
-		"resource":     "prod/db",
-		"outcome":      "success",
-		"timestamp":    "2024-06-01T12:00:00Z",
+		"events": []interface{}{map[string]interface{}{
+			"event_id":   "evt-001",
+			"principal":  "user-1",
+			"action":     "secret.read",
+			"resource":   "prod/db",
+			"outcome":    "success",
+			"timestamp":  "2024-06-01T12:00:00Z",
+			"ip_address": "10.0.0.1",
+			"metadata":   map[string]interface{}{"version": 3},
+			"verified":   true,
+		}},
+		"total": 1,
 	})
 
-	evt, err := client.Audit.Get(context.Background(), "evt-001")
+	out, err := client.Audit.List(context.Background(), nil)
 	if err != nil {
-		t.Fatalf("Get: %v", err)
+		t.Fatalf("List: %v", err)
 	}
-	if evt.Action != "secret.read" {
-		t.Errorf("Action = %q, want secret.read", evt.Action)
+	evt := out.Events[0]
+	if evt.EventID != "evt-001" || evt.Principal != "user-1" || evt.IPAddress != "10.0.0.1" {
+		t.Errorf("event = %+v", evt)
+	}
+	if evt.Verified == nil || !*evt.Verified {
+		t.Errorf("Verified = %v, want true", evt.Verified)
 	}
 }
 
