@@ -3,6 +3,8 @@
 //! Fails closed: if policy-engine cannot be reached or the call errors, the
 //! request is refused, never allowed.
 
+use std::time::Duration;
+
 use tracing::warn;
 
 use wslvault_core::VaultError;
@@ -42,10 +44,16 @@ impl PolicyClient {
             }
         };
 
-        let mut client = wslvault_core::grpc_auth::connect(self.endpoint.clone())
+        // Bounded: a NetworkPolicy drop would otherwise hold the request for
+        // the kernel's SYN timeout (minutes) before failing.
+        let channel = tonic::transport::Endpoint::from_shared(self.endpoint.clone())
+            .map_err(|e| unavailable(e.to_string()))?
+            .connect_timeout(Duration::from_secs(3))
+            .timeout(Duration::from_secs(5))
+            .connect()
             .await
-            .map(PolicyServiceClient::new)
             .map_err(|e| unavailable(e.to_string()))?;
+        let mut client = PolicyServiceClient::new(wslvault_core::grpc_auth::authed(channel));
 
         let response = client
             .authorize(policy_proto::AuthorizeRequest {

@@ -112,6 +112,21 @@ async fn authorize(
     Ok(identity.tenant_id)
 }
 
+/// A role name must be one path segment and not a glob, or the resource
+/// `pki/roles/<name>` could match policy rules meant for other roles: `a/b`
+/// slips past a deny on `pki/issue/*`.
+fn check_role_name(name: &str) -> Result<(), (StatusCode, Json<ErrorBody>)> {
+    if name.is_empty() || name.contains(['/', '*']) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(ErrorBody {
+                error: format!("invalid role name {name:?}: must be non-empty, without '/' or '*'"),
+            }),
+        ));
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Request / Response types
 // ---------------------------------------------------------------------------
@@ -477,6 +492,9 @@ pub async fn upsert_role_handler(
     headers: HeaderMap,
     Json(body): Json<UpsertRoleRequest>,
 ) -> impl IntoResponse {
+    if let Err(e) = check_role_name(&name) {
+        return e.into_response();
+    }
     let tenant_id = match authorize(&state, &headers, "write", &format!("pki/roles/{name}")).await {
         Ok(t) => t,
         Err(e) => return e.into_response(),
@@ -535,6 +553,9 @@ pub async fn get_role_handler(
     Path(name): Path<String>,
     headers: HeaderMap,
 ) -> impl IntoResponse {
+    if let Err(e) = check_role_name(&name) {
+        return e.into_response();
+    }
     let tenant_id = match authorize(&state, &headers, "read", &format!("pki/roles/{name}")).await {
         Ok(t) => t,
         Err(e) => return e.into_response(),
@@ -564,6 +585,9 @@ pub async fn delete_role_handler(
     Path(name): Path<String>,
     headers: HeaderMap,
 ) -> impl IntoResponse {
+    if let Err(e) = check_role_name(&name) {
+        return e.into_response();
+    }
     let tenant_id = match authorize(&state, &headers, "delete", &format!("pki/roles/{name}")).await
     {
         Ok(t) => t,
@@ -601,6 +625,9 @@ pub async fn issue_handler(
     headers: HeaderMap,
     Json(body): Json<IssueRequest>,
 ) -> impl IntoResponse {
+    if let Err(e) = check_role_name(&role_name) {
+        return e.into_response();
+    }
     let tenant_id =
         match authorize(&state, &headers, "write", &format!("pki/issue/{role_name}")).await {
             Ok(t) => t,
@@ -726,6 +753,9 @@ pub async fn sign_csr_handler(
     headers: HeaderMap,
     Json(body): Json<SignCsrRequest>,
 ) -> impl IntoResponse {
+    if let Err(e) = check_role_name(&role_name) {
+        return e.into_response();
+    }
     let tenant_id =
         match authorize(&state, &headers, "write", &format!("pki/sign/{role_name}")).await {
             Ok(t) => t,
@@ -967,6 +997,14 @@ fn extract_cn_from_cert_pem(cert_pem: &str) -> String {
 mod tests {
     use super::*;
     use crate::store::InMemoryPkiStore;
+
+    #[test]
+    fn a_role_name_is_one_literal_segment() {
+        assert!(check_role_name("web-prod.v2").is_ok());
+        for bad in ["", "a/b", "prod/", "*", "web*"] {
+            assert!(check_role_name(bad).is_err(), "{bad:?} must be refused");
+        }
+    }
 
     /// A valid token is not enough: with policy-engine unreachable the request
     /// is refused and no CA is created.
