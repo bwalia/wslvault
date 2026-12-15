@@ -59,7 +59,10 @@ impl AuditClient {
 
         // Spawn a background task so audit emission never blocks the response.
         tokio::spawn(async move {
-            match AuditServiceClient::connect(endpoint).await {
+            match wslvault_core::grpc_auth::connect(endpoint)
+                .await
+                .map(AuditServiceClient::new)
+            {
                 Ok(mut client) => {
                     if let Err(e) = client.emit_event(tonic::Request::new(req)).await {
                         warn!(error = %e, "failed to emit audit event to audit-service");

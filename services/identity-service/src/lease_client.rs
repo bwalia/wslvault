@@ -63,7 +63,8 @@ pub async fn try_create_token_lease(
         }
     };
 
-    let mut grpc = LeaseServiceClient::new(client.channel.clone());
+    let mut grpc =
+        LeaseServiceClient::new(wslvault_core::grpc_auth::authed(client.channel.clone()));
     match grpc
         .create_lease(CreateLeaseRequest {
             tenant_id: tenant_id.to_string(),

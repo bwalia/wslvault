@@ -120,8 +120,10 @@ impl SecretServiceImpl {
     #[allow(clippy::result_large_err)]
     async fn crypto_client(
         &self,
-    ) -> Result<CryptoServiceClient<tonic::transport::Channel>, Status> {
-        Ok(CryptoServiceClient::new(self.crypto_channel.clone()))
+    ) -> Result<CryptoServiceClient<wslvault_core::grpc_auth::AuthedChannel>, Status> {
+        Ok(CryptoServiceClient::new(wslvault_core::grpc_auth::authed(
+            self.crypto_channel.clone(),
+        )))
     }
 
     /// Build the additional authenticated data (AAD) bytes used for envelope

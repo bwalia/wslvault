@@ -58,6 +58,14 @@ spec:
               containerPort: {{ .Values.secretEngine.grpcPort }}
               protocol: TCP
           env:
+            # Shared token on internal gRPC calls. Optional: while the key is
+            # absent the gRPC ports stay unauthenticated (the services log it).
+            - name: VAULT_INTERNAL_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "wslvault.internalTokenSecretName" . }}
+                  key: {{ include "wslvault.internalTokenSecretKey" . }}
+                  optional: true
             - name: HTTP_PORT
               value: {{ .Values.secretEngine.httpPort | quote }}
             - name: GRPC_PORT
