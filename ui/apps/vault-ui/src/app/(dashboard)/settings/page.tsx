@@ -126,6 +126,8 @@ export default function SettingsPage() {
         slug: values.tenant_slug,
         display_name: values.tenant_name,
         tier: 'shared',
+        // Required by POST /v1/tenants; same default the Tenants page uses.
+        root_key_id: `${values.tenant_slug}-kek`,
       }, token) as { id: string }
 
       // Create API key for new tenant

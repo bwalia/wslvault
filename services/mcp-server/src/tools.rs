@@ -10,6 +10,7 @@
 //! never blocks the MCP response.
 
 use axum::{extract::State, Json};
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use chrono::Utc;
 use reqwest::RequestBuilder;
 use serde::{Deserialize, Serialize};
@@ -199,7 +200,7 @@ pub fn all_tool_definitions() -> Vec<ToolDefinition> {
                     },
                     "data": {
                         "type": "object",
-                        "description": "Key-value pairs to store as the secret"
+                        "description": "Key-value pairs to store as the secret; sent to the server as base64(JSON)"
                     }
                 },
                 "required": ["path", "tenant_id", "data"]
@@ -498,7 +499,22 @@ async fn handle_read_secret(
         return Err(format!("secret-engine returned {}: {}", status, body));
     }
 
-    Ok(body)
+    decode_secret_body(&body)
+}
+
+/// secret-engine returns `data` as base64(JSON object). Hand the agent the
+/// object, not the encoding; a value that is not JSON is returned as text.
+fn decode_secret_body(body: &str) -> Result<String, String> {
+    let mut resp: Value =
+        serde_json::from_str(body).map_err(|e| format!("invalid secret-engine response: {e}"))?;
+    if let Some(encoded) = resp.get("data").and_then(Value::as_str) {
+        let plain = BASE64
+            .decode(encoded)
+            .map_err(|e| format!("secret data is not valid base64: {e}"))?;
+        resp["data"] = serde_json::from_slice(&plain)
+            .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&plain).into_owned()));
+    }
+    Ok(resp.to_string())
 }
 
 async fn handle_write_secret(
@@ -510,13 +526,17 @@ async fn handle_write_secret(
     let tenant_id = args["tenant_id"]
         .as_str()
         .ok_or("missing 'tenant_id' argument")?;
-    let data = &args["data"];
+    let data = args["data"]
+        .as_object()
+        .ok_or("'data' must be an object of key-value pairs")?;
+    // The server takes `data` as base64 of the stored bytes, not as an object.
+    let encoded = BASE64.encode(serde_json::to_vec(data).map_err(|e| e.to_string())?);
 
     let url = format!("{}/v1/secret/data/{}", state.secret_engine_url, path);
 
     let client = reqwest::Client::new();
     let resp = apply_caller_headers(client.post(&url), tenant_id, ctx)
-        .json(&serde_json::json!({ "data": data }))
+        .json(&serde_json::json!({ "data": encoded }))
         .send()
         .await
         .map_err(|e| format!("request failed: {}", e))?;
@@ -839,6 +859,16 @@ mod tests {
         let ctx = caller_context_from_headers(&h);
         assert_eq!(ctx.token.as_deref(), Some("jwt-abc"));
         assert_eq!(ctx.policies.as_deref(), Some("read_secrets"));
+    }
+
+    #[test]
+    fn read_secret_decodes_base64_json_data() {
+        let encoded = BASE64.encode(br#"{"password":"hunter2"}"#);
+        let body = serde_json::json!({ "data": encoded, "version": 2 }).to_string();
+        let out: Value = serde_json::from_str(&decode_secret_body(&body).unwrap()).unwrap();
+        assert_eq!(out["data"]["password"], "hunter2");
+        assert_eq!(out["version"], 2);
+        assert!(decode_secret_body(r#"{"data":"not base64!"}"#).is_err());
     }
 
     #[test]

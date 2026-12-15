@@ -60,7 +60,6 @@ import type {
   TenantResponse,
   TransitDecryptResponse,
   TransitEncryptResponse,
-  TransitHashResponse,
   TransitHmacResponse,
   TransitKeyResponse,
   TransitKeyRotateResponse,
@@ -88,6 +87,20 @@ const MAX_BACKOFF_MS = 10_000;
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+// The server stores secret `data` as base64 of the bytes, and every client
+// (UI, CLI, skills) puts base64(JSON object) there. UTF-8 safe in Node 18+
+// and browsers alike, which `btoa(JSON.stringify(...))` alone is not.
+function encodeSecretData(data: Record<string, unknown>): string {
+  let bin = "";
+  for (const b of new TextEncoder().encode(JSON.stringify(data))) bin += String.fromCharCode(b);
+  return btoa(bin);
+}
+
+function decodeSecretData(b64: string): Record<string, unknown> {
+  const bytes = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+  return JSON.parse(new TextDecoder().decode(bytes)) as Record<string, unknown>;
 }
 
 // ---------------------------------------------------------------------------
@@ -118,12 +131,17 @@ class BaseSection {
 class SecretsSection extends BaseSection {
   /** Read a secret at *path*. */
   async get(path: string): Promise<SecretData> {
-    return super.get<SecretData>(`/v1/secret/data/${path}`);
+    const raw = await super.get<Omit<SecretData, "data"> & { data: string }>(
+      `/v1/secret/data/${path}`,
+    );
+    return { ...raw, data: decodeSecretData(raw.data) };
   }
 
   /** Write *data* to a secret at *path*. */
   async put(path: string, data: Record<string, unknown>): Promise<WriteResponse> {
-    return this.post<WriteResponse>(`/v1/secret/data/${path}`, { data });
+    return this.post<WriteResponse>(`/v1/secret/data/${path}`, {
+      data: encodeSecretData(data),
+    });
   }
 
   /** Soft-delete specific *versions* of a secret (or pass an empty array for all). */
@@ -169,18 +187,9 @@ class TransitSection extends BaseSection {
     });
   }
 
-  /** Compute a hash of *inputData* using the named key context. */
-  async hash(keyName: string, inputData: string): Promise<TransitHashResponse> {
-    return this.post<TransitHashResponse>(`/v1/transit/hash/${keyName}`, {
-      input: inputData,
-    });
-  }
-
-  /** Compute an HMAC over *inputData* using the named transit key. */
-  async hmac(keyName: string, inputData: string): Promise<TransitHmacResponse> {
-    return this.post<TransitHmacResponse>(`/v1/transit/hmac/${keyName}`, {
-      input: inputData,
-    });
+  /** Compute an HMAC over base64-encoded *data* using the named transit key. */
+  async hmac(keyName: string, data: string): Promise<TransitHmacResponse> {
+    return this.post<TransitHmacResponse>(`/v1/transit/hmac/${keyName}`, { data });
   }
 
   /** Create a new named transit key. */
@@ -277,7 +286,8 @@ class PoliciesSection extends BaseSection {
 
   /** List all policies for the configured tenant. */
   async list(): Promise<PolicyListResponse> {
-    return super.get<PolicyListResponse>("/v1/policies");
+    // The server returns a bare JSON array, not a {"policies": [...]} envelope.
+    return { policies: await super.get<PolicyResponse[]>("/v1/policies") };
   }
 }
 
@@ -287,8 +297,8 @@ class AuditSection extends BaseSection {
   async query(filters?: AuditQueryFilters): Promise<AuditQueryResponse> {
     const params: Record<string, string> = {};
     if (filters) {
-      if (filters.start_time !== undefined) params["start_time"] = filters.start_time;
-      if (filters.end_time !== undefined) params["end_time"] = filters.end_time;
+      if (filters.start_time !== undefined) params["from"] = filters.start_time;
+      if (filters.end_time !== undefined) params["to"] = filters.end_time;
       if (filters.action_filter !== undefined) params["action"] = filters.action_filter;
       if (filters.principal_filter !== undefined)
         params["principal"] = filters.principal_filter;
@@ -350,7 +360,7 @@ interface RequestOptions {
  *
  * All service operations are available as namespaced sections on this class:
  * - {@link secrets} — KV secret read/write/delete/list
- * - {@link transit} — encrypt/decrypt/sign/verify/hash/hmac/key management
+ * - {@link transit} — encrypt/decrypt/sign/verify/hmac/key management
  * - {@link tenants} — tenant CRUD
  * - {@link apiKeys} — API key lifecycle
  * - {@link policies} — policy CRUD

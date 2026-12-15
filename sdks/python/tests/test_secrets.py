@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import base64
+import json
+
 import httpx
 import pytest
 import respx
@@ -14,25 +17,27 @@ async def test_get_secret(client: WslVaultClient, mock_api: respx.MockRouter) ->
     mock_api.get("/v1/secret/data/prod/db/password").respond(
         200,
         json={
-            "data": {"password": "s3cret"},
+            "data": base64.b64encode(json.dumps({"colour": "blue"}).encode()).decode(),
             "version": 1,
             "created_at": "2025-01-01T00:00:00Z",
         },
     )
 
     secret = await client.secrets.get("prod/db/password")
-    assert secret.data["password"] == "s3cret"
+    assert secret.data["colour"] == "blue"
     assert secret.version == 1
 
 
 async def test_put_secret(client: WslVaultClient, mock_api: respx.MockRouter) -> None:
-    mock_api.post("/v1/secret/data/prod/db/password").respond(
+    route = mock_api.post("/v1/secret/data/prod/db/password").respond(
         200,
         json={"version": 2, "secret_id": "abc-123"},
     )
 
-    resp = await client.secrets.put("prod/db/password", {"password": "new-pass"})
+    resp = await client.secrets.put("prod/db/password", {"colour": "green"})
     assert resp.version == 2
+    sent = json.loads(route.calls.last.request.content)["data"]
+    assert json.loads(base64.b64decode(sent)) == {"colour": "green"}
 
 
 async def test_delete_secret(client: WslVaultClient, mock_api: respx.MockRouter) -> None:
