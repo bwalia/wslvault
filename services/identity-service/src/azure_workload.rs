@@ -36,7 +36,7 @@ pub struct AzureWorkloadConfig {
     pub expected_audience: String,
 
     /// Mapping from Azure AD tenant ID → wslvault tenant_id.
-    /// If empty, the caller must supply `tenant_id` explicitly.
+    /// The only source of the tenant: an Azure AD tenant with no entry cannot log in.
     pub azure_tenant_map: HashMap<String, String>,
 
     /// Default policies assigned to Azure workload identities.
@@ -125,7 +125,6 @@ pub enum AzureWorkloadError {
     NoMatchingKey { kid: String },
 
     #[error("cannot resolve wslvault tenant for Azure AD tenant '{azure_tid}'")]
-    #[allow(dead_code)]
     UnmappedTenant { azure_tid: String },
 
     #[error("failed to build HTTP client for Azure: {0}")]
@@ -154,8 +153,6 @@ impl AzureWorkloadManager {
         &self,
         jwt: &str,
         claimed_azure_tenant_id: &str,
-        claimed_subscription_id: &str,
-        claimed_wslvault_tenant_id: &str,
     ) -> Result<AzureValidationResult, AzureWorkloadError> {
         // Decode the header to get the kid.
         let header = decode_header(jwt)
@@ -221,21 +218,15 @@ impl AzureWorkloadManager {
         });
 
         // Check bound subscription if configured.
+        // Only the signed token's subscription counts. The caller's claimed one
+        // used to stand in when the token had none, and a token with no
+        // subscription at all skipped the check.
         if !self.config.bound_subscription_ids.is_empty() {
-            let sub_id = subscription_id
-                .as_deref()
-                .or(if claimed_subscription_id.is_empty() {
-                    None
-                } else {
-                    Some(claimed_subscription_id)
+            let sid = subscription_id.as_deref().unwrap_or_default();
+            if !self.config.bound_subscription_ids.iter().any(|b| b == sid) {
+                return Err(AzureWorkloadError::UnboundSubscription {
+                    subscription_id: sid.to_string(),
                 });
-
-            if let Some(sid) = sub_id {
-                if !self.config.bound_subscription_ids.iter().any(|b| b == sid) {
-                    return Err(AzureWorkloadError::UnboundSubscription {
-                        subscription_id: sid.to_string(),
-                    });
-                }
             }
         }
 
@@ -245,7 +236,11 @@ impl AzureWorkloadManager {
             .azure_tenant_map
             .get(&azure_tenant_id)
             .cloned()
-            .unwrap_or_else(|| claimed_wslvault_tenant_id.to_string());
+            // The mapping is the only source of the tenant; falling back to the
+            // claimed one let any Azure AD tenant pick its wslvault tenant.
+            .ok_or_else(|| AzureWorkloadError::UnmappedTenant {
+                azure_tid: azure_tenant_id.clone(),
+            })?;
 
         let display_name = claims
             .preferred_username

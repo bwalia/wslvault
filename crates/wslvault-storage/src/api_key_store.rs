@@ -128,7 +128,10 @@ pub async fn find_by_hash(
     key_hash: &[u8],
 ) -> Result<Option<ApiKeyRow>, VaultError> {
     sqlx::query_as::<_, ApiKeyRow>(&format!(
-        "SELECT {COLUMNS} FROM shared.api_keys WHERE key_hash = $1"
+        "SELECT {COLUMNS} FROM shared.api_keys k
+          WHERE k.key_hash = $1
+            AND EXISTS (SELECT 1 FROM system.tenants t
+                         WHERE t.id = k.tenant_id AND t.deleted_at IS NULL)"
     ))
     .bind(key_hash)
     .fetch_optional(&mut *conn)

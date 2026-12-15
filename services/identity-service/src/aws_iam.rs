@@ -27,10 +27,8 @@ pub struct AwsIamConfig {
     /// STS endpoint (default: `https://sts.amazonaws.com`).
     pub sts_endpoint: String,
 
-    /// Mapping from AWS account ID → wslvault tenant_id.
-    /// If empty, the caller must supply `tenant_id` explicitly in the
-    /// authentication request and it will not be cross-checked against the
-    /// account.
+    /// Mapping from AWS account ID → wslvault tenant_id. The only source of
+    /// the tenant: an account with no entry cannot log in.
     pub account_tenant_map: HashMap<String, String>,
 
     /// Default policies assigned to AWS IAM principals.
@@ -101,7 +99,6 @@ pub enum AwsIamError {
     UnboundRole { arn: String },
 
     #[error("cannot resolve tenant for AWS account '{account_id}'")]
-    #[allow(dead_code)]
     UnmappedAccount { account_id: String },
 
     #[error("missing required header: {0}")]
@@ -139,19 +136,17 @@ impl AwsIamManager {
     /// * `iam_request_headers_json` — JSON-encoded `HashMap<String, String>` of
     ///   signed headers
     /// * `bound_role_arn` — Optional: if non-empty, the STS ARN must match
-    /// * `claimed_tenant_id` — The tenant_id from the auth request
     pub async fn validate(
         &self,
         iam_request_url: &str,
         iam_request_body: &str,
         iam_request_headers_json: &str,
         bound_role_arn: &str,
-        claimed_tenant_id: &str,
     ) -> Result<AwsIamValidationResult, AwsIamError> {
-        // Validate the URL points to STS to prevent SSRF.
-        if !iam_request_url.starts_with("https://sts.amazonaws.com")
-            && !iam_request_url.starts_with("https://sts.")
-        {
+        // The URL must be the configured STS endpoint. A prefix check
+        // ("https://sts.") accepted hosts like `sts.attacker.example`, which
+        // could answer with any identity it liked.
+        if !is_configured_sts_url(iam_request_url, &self.config.sts_endpoint) {
             return Err(AwsIamError::InvalidUrl(format!(
                 "URL must point to AWS STS: {iam_request_url}"
             )));
@@ -231,13 +226,17 @@ impl AwsIamManager {
             }
         }
 
-        // Resolve tenant_id: prefer account mapping, fall back to claimed.
+        // The account mapping is the only source of the tenant. Falling back
+        // to the caller's claimed tenant let any AWS principal that passed the
+        // role check pick whichever tenant it wanted.
         let tenant_id = self
             .config
             .account_tenant_map
             .get(&identity.account)
             .cloned()
-            .unwrap_or_else(|| claimed_tenant_id.to_string());
+            .ok_or_else(|| AwsIamError::UnmappedAccount {
+                account_id: identity.account.clone(),
+            })?;
 
         // Derive display name from the ARN.
         let display_name = identity
@@ -312,9 +311,42 @@ fn arn_matches(pattern: &str, arn: &str) -> bool {
 // Unit tests
 // ---------------------------------------------------------------------------
 
+/// Whether `url` names the same scheme, host and port as the configured STS
+/// endpoint.
+fn is_configured_sts_url(url: &str, endpoint: &str) -> bool {
+    let (Ok(u), Ok(e)) = (reqwest::Url::parse(url), reqwest::Url::parse(endpoint)) else {
+        return false;
+    };
+    u.scheme() == "https"
+        && u.username().is_empty()
+        && u.password().is_none()
+        && u.host_str() == e.host_str()
+        && u.port_or_known_default() == e.port_or_known_default()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_configured_sts_host_is_accepted() {
+        let sts = "https://sts.amazonaws.com";
+        assert!(is_configured_sts_url("https://sts.amazonaws.com/", sts));
+        assert!(!is_configured_sts_url("https://sts.attacker.example/", sts));
+        assert!(!is_configured_sts_url(
+            "https://sts.amazonaws.com.attacker.example/",
+            sts
+        ));
+        assert!(!is_configured_sts_url(
+            "https://x@sts.attacker.example/",
+            sts
+        ));
+        assert!(!is_configured_sts_url("http://sts.amazonaws.com/", sts));
+        assert!(!is_configured_sts_url(
+            "https://sts.amazonaws.com:8443/",
+            sts
+        ));
+    }
 
     #[test]
     fn parse_sts_response_valid_xml() {

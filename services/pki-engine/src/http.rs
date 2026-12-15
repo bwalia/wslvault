@@ -1,7 +1,7 @@
 //! Axum REST route handlers for the PKI engine.
 //!
-//! All routes are under `/v1/pki/` and are scoped to a tenant via the
-//! `X-Tenant-Id` header.  CA private key material is encrypted at rest via
+//! All routes are under `/v1/pki/` and are scoped to the tenant in the caller's
+//! verified token.  CA private key material is encrypted at rest via
 //! `key_protect::RootKek`; keys are never returned in API responses.
 //!
 //! # Blocking operations
@@ -73,16 +73,21 @@ fn pki_error_response(err: PkiError) -> (StatusCode, Json<ErrorBody>) {
 // Header extraction
 // ---------------------------------------------------------------------------
 
-fn extract_tenant_id(headers: &HeaderMap) -> Result<String, (StatusCode, Json<ErrorBody>)> {
-    headers
-        .get("x-tenant-id")
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.to_string())
-        .ok_or_else(|| {
+/// The caller's tenant, from a verified token via
+/// [`wslvault_core::auth::resolve_identity`].
+///
+/// This used to read the raw `X-Tenant-Id` header with no token check, so
+/// anyone who could reach `/v1/pki` could create a CA or issue certificates
+/// for any tenant by naming it.
+async fn extract_tenant_id(headers: &HeaderMap) -> Result<String, (StatusCode, Json<ErrorBody>)> {
+    wslvault_core::auth::resolve_identity(headers)
+        .await
+        .map(|identity| identity.tenant_id)
+        .map_err(|e| {
             (
-                StatusCode::BAD_REQUEST,
+                StatusCode::UNAUTHORIZED,
                 Json(ErrorBody {
-                    error: "missing X-Tenant-Id header".into(),
+                    error: e.to_string(),
                 }),
             )
         })
@@ -271,7 +276,6 @@ pub struct ApiDoc;
 #[utoipa::path(
     post,
     path = "/v1/pki/ca/generate",
-    params(("x-tenant-id" = String, Header, description = "Tenant identifier")),
     request_body = GenerateCaRequest,
     responses(
         (status = 201, body = GenerateCaResponse),
@@ -285,7 +289,7 @@ pub async fn generate_ca_handler(
     headers: HeaderMap,
     Json(body): Json<GenerateCaRequest>,
 ) -> impl IntoResponse {
-    let tenant_id = match extract_tenant_id(&headers) {
+    let tenant_id = match extract_tenant_id(&headers).await {
         Ok(t) => t,
         Err(e) => return e.into_response(),
     };
@@ -346,7 +350,6 @@ pub async fn generate_ca_handler(
 #[utoipa::path(
     get,
     path = "/v1/pki/ca",
-    params(("x-tenant-id" = String, Header, description = "Tenant identifier")),
     responses(
         (status = 200, body = GetCaResponse),
         (status = 404, description = "No CA configured"),
@@ -357,7 +360,7 @@ pub async fn get_ca_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> impl IntoResponse {
-    let tenant_id = match extract_tenant_id(&headers) {
+    let tenant_id = match extract_tenant_id(&headers).await {
         Ok(t) => t,
         Err(e) => return e.into_response(),
     };
@@ -378,7 +381,6 @@ pub async fn get_ca_handler(
 #[utoipa::path(
     post,
     path = "/v1/pki/ca/import",
-    params(("x-tenant-id" = String, Header, description = "Tenant identifier")),
     request_body = ImportCaRequest,
     responses(
         (status = 200, body = GetCaResponse),
@@ -391,7 +393,7 @@ pub async fn import_ca_handler(
     headers: HeaderMap,
     Json(body): Json<ImportCaRequest>,
 ) -> impl IntoResponse {
-    let tenant_id = match extract_tenant_id(&headers) {
+    let tenant_id = match extract_tenant_id(&headers).await {
         Ok(t) => t,
         Err(e) => return e.into_response(),
     };
@@ -442,7 +444,6 @@ pub async fn import_ca_handler(
     path = "/v1/pki/roles/{name}",
     params(
         ("name" = String, Path, description = "Role name"),
-        ("x-tenant-id" = String, Header, description = "Tenant identifier"),
     ),
     request_body = UpsertRoleRequest,
     responses(
@@ -457,7 +458,7 @@ pub async fn upsert_role_handler(
     headers: HeaderMap,
     Json(body): Json<UpsertRoleRequest>,
 ) -> impl IntoResponse {
-    let tenant_id = match extract_tenant_id(&headers) {
+    let tenant_id = match extract_tenant_id(&headers).await {
         Ok(t) => t,
         Err(e) => return e.into_response(),
     };
@@ -503,7 +504,6 @@ pub async fn upsert_role_handler(
     path = "/v1/pki/roles/{name}",
     params(
         ("name" = String, Path, description = "Role name"),
-        ("x-tenant-id" = String, Header, description = "Tenant identifier"),
     ),
     responses(
         (status = 200, body = RoleResponse),
@@ -516,7 +516,7 @@ pub async fn get_role_handler(
     Path(name): Path<String>,
     headers: HeaderMap,
 ) -> impl IntoResponse {
-    let tenant_id = match extract_tenant_id(&headers) {
+    let tenant_id = match extract_tenant_id(&headers).await {
         Ok(t) => t,
         Err(e) => return e.into_response(),
     };
@@ -533,7 +533,6 @@ pub async fn get_role_handler(
     path = "/v1/pki/roles/{name}",
     params(
         ("name" = String, Path, description = "Role name"),
-        ("x-tenant-id" = String, Header, description = "Tenant identifier"),
     ),
     responses(
         (status = 204, description = "Role deleted"),
@@ -546,7 +545,7 @@ pub async fn delete_role_handler(
     Path(name): Path<String>,
     headers: HeaderMap,
 ) -> impl IntoResponse {
-    let tenant_id = match extract_tenant_id(&headers) {
+    let tenant_id = match extract_tenant_id(&headers).await {
         Ok(t) => t,
         Err(e) => return e.into_response(),
     };
@@ -567,7 +566,6 @@ pub async fn delete_role_handler(
     path = "/v1/pki/issue/{role_name}",
     params(
         ("role_name" = String, Path, description = "Role name"),
-        ("x-tenant-id" = String, Header, description = "Tenant identifier"),
     ),
     request_body = IssueRequest,
     responses(
@@ -583,7 +581,7 @@ pub async fn issue_handler(
     headers: HeaderMap,
     Json(body): Json<IssueRequest>,
 ) -> impl IntoResponse {
-    let tenant_id = match extract_tenant_id(&headers) {
+    let tenant_id = match extract_tenant_id(&headers).await {
         Ok(t) => t,
         Err(e) => return e.into_response(),
     };
@@ -692,7 +690,6 @@ pub async fn issue_handler(
     path = "/v1/pki/sign/{role_name}",
     params(
         ("role_name" = String, Path, description = "Role name"),
-        ("x-tenant-id" = String, Header, description = "Tenant identifier"),
     ),
     request_body = SignCsrRequest,
     responses(
@@ -708,7 +705,7 @@ pub async fn sign_csr_handler(
     headers: HeaderMap,
     Json(body): Json<SignCsrRequest>,
 ) -> impl IntoResponse {
-    let tenant_id = match extract_tenant_id(&headers) {
+    let tenant_id = match extract_tenant_id(&headers).await {
         Ok(t) => t,
         Err(e) => return e.into_response(),
     };
@@ -802,7 +799,6 @@ pub async fn sign_csr_handler(
 #[utoipa::path(
     post,
     path = "/v1/pki/revoke",
-    params(("x-tenant-id" = String, Header, description = "Tenant identifier")),
     request_body = RevokeRequest,
     responses(
         (status = 200, body = RevokeResponse),
@@ -816,7 +812,7 @@ pub async fn revoke_handler(
     headers: HeaderMap,
     Json(body): Json<RevokeRequest>,
 ) -> impl IntoResponse {
-    let tenant_id = match extract_tenant_id(&headers) {
+    let tenant_id = match extract_tenant_id(&headers).await {
         Ok(t) => t,
         Err(e) => return e.into_response(),
     };
@@ -843,7 +839,6 @@ pub async fn revoke_handler(
 #[utoipa::path(
     get,
     path = "/v1/pki/crl",
-    params(("x-tenant-id" = String, Header, description = "Tenant identifier")),
     responses(
         (status = 200, description = "PEM-encoded CRL"),
         (status = 404, description = "CA not configured"),
@@ -851,7 +846,7 @@ pub async fn revoke_handler(
     tag = "pki-revoke"
 )]
 pub async fn crl_handler(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
-    let tenant_id = match extract_tenant_id(&headers) {
+    let tenant_id = match extract_tenant_id(&headers).await {
         Ok(t) => t,
         Err(e) => return e.into_response(),
     };

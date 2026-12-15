@@ -152,10 +152,19 @@ async fn validate_secret_environment(
         Ok(t) => t,
         Err(e) => {
             warn!(error = %e, %tenant_id, "tenant lookup failed during environment check");
-            // Fail open only when the tenant row is missing from a fresh/migrating
-            // DB; otherwise fail closed on database errors.
+            // A missing row can only mean a deleted tenant: `shared.secrets`
+            // has a foreign key to `system.tenants`, so a tenant with no row
+            // could not write anyway. This used to fail open, which let a
+            // soft-deleted tenant keep writing.
             if matches!(e, wslvault_core::VaultError::TenantNotFound { .. }) {
-                return Ok(());
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    Json(ApiError {
+                        code: "tenant_inactive",
+                        message: "this tenant has been deleted".into(),
+                    }),
+                )
+                    .into_response());
             }
             return Err((
                 StatusCode::SERVICE_UNAVAILABLE,
