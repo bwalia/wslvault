@@ -60,7 +60,6 @@ import type {
   TenantResponse,
   TransitDecryptResponse,
   TransitEncryptResponse,
-  TransitHashResponse,
   TransitHmacResponse,
   TransitKeyResponse,
   TransitKeyRotateResponse,
@@ -188,18 +187,9 @@ class TransitSection extends BaseSection {
     });
   }
 
-  /** Compute a hash of *inputData* using the named key context. */
-  async hash(keyName: string, inputData: string): Promise<TransitHashResponse> {
-    return this.post<TransitHashResponse>(`/v1/transit/hash/${keyName}`, {
-      input: inputData,
-    });
-  }
-
-  /** Compute an HMAC over *inputData* using the named transit key. */
-  async hmac(keyName: string, inputData: string): Promise<TransitHmacResponse> {
-    return this.post<TransitHmacResponse>(`/v1/transit/hmac/${keyName}`, {
-      input: inputData,
-    });
+  /** Compute an HMAC over base64-encoded *data* using the named transit key. */
+  async hmac(keyName: string, data: string): Promise<TransitHmacResponse> {
+    return this.post<TransitHmacResponse>(`/v1/transit/hmac/${keyName}`, { data });
   }
 
   /** Create a new named transit key. */
@@ -296,7 +286,8 @@ class PoliciesSection extends BaseSection {
 
   /** List all policies for the configured tenant. */
   async list(): Promise<PolicyListResponse> {
-    return super.get<PolicyListResponse>("/v1/policies");
+    // The server returns a bare JSON array, not a {"policies": [...]} envelope.
+    return { policies: await super.get<PolicyResponse[]>("/v1/policies") };
   }
 }
 
@@ -306,8 +297,8 @@ class AuditSection extends BaseSection {
   async query(filters?: AuditQueryFilters): Promise<AuditQueryResponse> {
     const params: Record<string, string> = {};
     if (filters) {
-      if (filters.start_time !== undefined) params["start_time"] = filters.start_time;
-      if (filters.end_time !== undefined) params["end_time"] = filters.end_time;
+      if (filters.start_time !== undefined) params["from"] = filters.start_time;
+      if (filters.end_time !== undefined) params["to"] = filters.end_time;
       if (filters.action_filter !== undefined) params["action"] = filters.action_filter;
       if (filters.principal_filter !== undefined)
         params["principal"] = filters.principal_filter;
@@ -369,7 +360,7 @@ interface RequestOptions {
  *
  * All service operations are available as namespaced sections on this class:
  * - {@link secrets} — KV secret read/write/delete/list
- * - {@link transit} — encrypt/decrypt/sign/verify/hash/hmac/key management
+ * - {@link transit} — encrypt/decrypt/sign/verify/hmac/key management
  * - {@link tenants} — tenant CRUD
  * - {@link apiKeys} — API key lifecycle
  * - {@link policies} — policy CRUD

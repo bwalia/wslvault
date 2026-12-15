@@ -314,6 +314,19 @@ func TestClient_RetriesExhaustedReturnsLastError(t *testing.T) {
 	}
 }
 
+func TestClient_MaxRetriesZeroDisablesRetries(t *testing.T) {
+	calls := 0
+	_, client := newHandlerServer(t, func(w http.ResponseWriter, _ *http.Request) {
+		calls++
+		w.WriteHeader(http.StatusServiceUnavailable)
+	})
+
+	client.Secrets.Get(context.Background(), "path") //nolint:errcheck
+	if calls != 1 {
+		t.Errorf("MaxRetries: 0 made %d HTTP calls, want 1", calls)
+	}
+}
+
 // ---------------------------------------------------------------------------
 // Context cancellation
 // ---------------------------------------------------------------------------
@@ -499,6 +512,21 @@ func TestTransitDecrypt_ParsesPlaintext(t *testing.T) {
 	}
 	if resp.Plaintext != "dGVzdA==" {
 		t.Errorf("Plaintext = %q, want dGVzdA==", resp.Plaintext)
+	}
+}
+
+func TestTransitHMAC_SendsDataField(t *testing.T) {
+	var body map[string]string
+	_, client := newHandlerServer(t, func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{"hmac": "vault:v1:ab", "key_version": 1})
+	})
+
+	if _, err := client.Transit.HMAC(context.Background(), "k", "aGk="); err != nil {
+		t.Fatalf("HMAC: %v", err)
+	}
+	if body["data"] != "aGk=" {
+		t.Errorf("body = %v, want data=aGk=", body)
 	}
 }
 
@@ -721,11 +749,9 @@ func TestPoliciesCreate_SendsRulesBody(t *testing.T) {
 }
 
 func TestPoliciesList_ReturnsAllPolicies(t *testing.T) {
-	_, client := newTestServer(t, http.StatusOK, map[string]interface{}{
-		"policies": []map[string]interface{}{
-			{"name": "admin", "rules": []interface{}{}},
-			{"name": "read-only", "rules": []interface{}{}},
-		},
+	_, client := newTestServer(t, http.StatusOK, []map[string]interface{}{
+		{"name": "admin", "rules": []interface{}{}},
+		{"name": "read-only", "rules": []interface{}{}},
 	})
 
 	resp, err := client.Policies.List(context.Background())
@@ -750,12 +776,18 @@ func TestAuditList_SendsFilterParams(t *testing.T) {
 	})
 
 	_, err := client.Audit.List(context.Background(), &wslvault.AuditQueryFilters{
+		StartTime:    "2025-01-01T00:00:00Z",
+		EndTime:      "2025-01-02T00:00:00Z",
 		ActionFilter: "secret.read",
 		Limit:        50,
 		Offset:       10,
 	})
 	if err != nil {
 		t.Fatalf("List: %v", err)
+	}
+	// audit-service reads the time bounds as `from` / `to`.
+	if !strings.Contains(capturedQuery, "from=2025-01-01") || !strings.Contains(capturedQuery, "to=2025-01-02") {
+		t.Errorf("query %q missing from/to params", capturedQuery)
 	}
 	if !strings.Contains(capturedQuery, "action=secret.read") {
 		t.Errorf("query %q missing action param", capturedQuery)

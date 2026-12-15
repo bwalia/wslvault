@@ -171,10 +171,6 @@ class TransitVerifyResponse(_Base):
     valid: bool
 
 
-class TransitHashResponse(_Base):
-    hash: str
-
-
 class TransitHmacResponse(_Base):
     hmac: str
 

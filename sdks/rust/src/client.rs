@@ -184,12 +184,6 @@ pub struct TransitVerifyResponse {
     pub valid: bool,
 }
 
-/// Response from a transit hash operation.
-#[derive(Debug, Deserialize)]
-pub struct TransitHashResponse {
-    pub hash: String,
-}
-
 /// Response from a transit HMAC operation.
 #[derive(Debug, Deserialize)]
 pub struct TransitHmacResponse {
@@ -418,7 +412,10 @@ impl VaultClient {
     /// List all policies for the configured tenant.
     pub async fn list_policies(&self) -> Result<PolicyListResponse, VaultClientError> {
         let url = format!("{}/v1/policies", self.config.endpoint);
-        self.get(&url).await
+        // The server returns a bare JSON array, not a {"policies": [...]} envelope.
+        Ok(PolicyListResponse {
+            policies: self.get(&url).await?,
+        })
     }
 
     // -----------------------------------------------------------------------
@@ -432,10 +429,10 @@ impl VaultClient {
     ) -> Result<AuditQueryResponse, VaultClientError> {
         let mut params: Vec<(&str, String)> = Vec::new();
         if let Some(ref s) = filters.start_time {
-            params.push(("start_time", s.clone()));
+            params.push(("from", s.clone()));
         }
         if let Some(ref e) = filters.end_time {
-            params.push(("end_time", e.clone()));
+            params.push(("to", e.clone()));
         }
         if let Some(ref a) = filters.action_filter {
             params.push(("action", a.clone()));
@@ -548,25 +545,14 @@ impl VaultClient {
         self.post(&url, &body).await
     }
 
-    /// Compute a SHA-256 hash of input data (hex-encoded input).
-    pub async fn transit_hash(
-        &self,
-        key_name: &str,
-        input: &str,
-    ) -> Result<TransitHashResponse, VaultClientError> {
-        let url = format!("{}/v1/transit/hash/{}", self.config.endpoint, key_name);
-        let body = serde_json::json!({ "input": input });
-        self.post(&url, &body).await
-    }
-
-    /// Compute an HMAC over input data using the named transit key.
+    /// Compute an HMAC over base64-encoded data using the named transit key.
     pub async fn transit_hmac(
         &self,
         key_name: &str,
-        input: &str,
+        data: &str,
     ) -> Result<TransitHmacResponse, VaultClientError> {
         let url = format!("{}/v1/transit/hmac/{}", self.config.endpoint, key_name);
-        let body = serde_json::json!({ "input": input });
+        let body = serde_json::json!({ "data": data });
         self.post(&url, &body).await
     }
 

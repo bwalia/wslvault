@@ -66,7 +66,6 @@ from .models import (
     TenantResponse,
     TransitDecryptResponse,
     TransitEncryptResponse,
-    TransitHashResponse,
     TransitHmacResponse,
     TransitKeyResponse,
     TransitKeyRotateResponse,
@@ -176,18 +175,9 @@ class _TransitSection(_BaseSection):
         )
         return TransitVerifyResponse.model_validate(resp)
 
-    async def hash(self, key_name: str, input_data: str) -> TransitHashResponse:
-        """Compute a SHA-256 hash of *input_data* using the named key context."""
-        resp = await self._post(
-            f"/v1/transit/hash/{key_name}", json={"input": input_data}
-        )
-        return TransitHashResponse.model_validate(resp)
-
-    async def hmac(self, key_name: str, input_data: str) -> TransitHmacResponse:
-        """Compute an HMAC over *input_data* using the named transit key."""
-        resp = await self._post(
-            f"/v1/transit/hmac/{key_name}", json={"input": input_data}
-        )
+    async def hmac(self, key_name: str, data: str) -> TransitHmacResponse:
+        """Compute an HMAC over base64-encoded *data* using the named transit key."""
+        resp = await self._post(f"/v1/transit/hmac/{key_name}", json={"data": data})
         return TransitHmacResponse.model_validate(resp)
 
     async def create_key(self, key_name: str) -> TransitKeyResponse:
@@ -280,7 +270,8 @@ class _PoliciesSection(_BaseSection):
     async def list(self) -> PolicyListResponse:
         """List all policies for the configured tenant."""
         data = await self._get("/v1/policies")
-        return PolicyListResponse.model_validate(data)
+        # The server returns a bare JSON array, not a {"policies": [...]} envelope.
+        return PolicyListResponse.model_validate({"policies": data})
 
 
 class _AuditSection(_BaseSection):
@@ -291,9 +282,9 @@ class _AuditSection(_BaseSection):
         params: dict[str, str] = {}
         if filters:
             if filters.start_time:
-                params["start_time"] = filters.start_time
+                params["from"] = filters.start_time
             if filters.end_time:
-                params["end_time"] = filters.end_time
+                params["to"] = filters.end_time
             if filters.action_filter:
                 params["action"] = filters.action_filter
             if filters.principal_filter:
