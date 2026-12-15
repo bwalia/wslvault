@@ -199,7 +199,7 @@ spec:
 
 {{/*
 ────────────────────────────────────────────────────────────────────────────
-secret-engine: accept gRPC/HTTP from gateway and mcp-server
+secret-engine: accept HTTP from gateway and mcp-server
 ────────────────────────────────────────────────────────────────────────────
 */}}
 {{- if .Values.secretEngine.enabled }}
@@ -233,8 +233,6 @@ spec:
         {{- end }}
       ports:
         - port: {{ .Values.secretEngine.httpPort }}
-          protocol: TCP
-        - port: {{ .Values.secretEngine.grpcPort }}
           protocol: TCP
   egress:
     # Calls crypto-service for all encryption operations
@@ -686,7 +684,8 @@ spec:
             matchLabels:
               {{- include "wslvault.componentSelectorLabels" (dict "component" "secret-engine" "context" $) | nindent 14 }}
       ports:
-        - port: {{ .Values.secretEngine.grpcPort }}
+        # mcp-server calls secret-engine over HTTP (VAULT_SECRET_ENGINE_ADDR).
+        - port: {{ .Values.secretEngine.httpPort }}
           protocol: TCP
     - to:
         - podSelector:

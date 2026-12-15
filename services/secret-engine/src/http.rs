@@ -29,7 +29,7 @@ use serde::{Deserialize, Serialize};
 use tracing::{error, info, instrument, warn};
 
 use crate::audit_client::AuditClient;
-use crate::grpc::crypto_proto;
+use crate::crypto_proto;
 use crate::kv_store::SecretStoreBackend;
 use crate::lease_client::LeaseClient;
 use crate::path::normalize_and_validate;

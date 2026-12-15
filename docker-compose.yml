@@ -59,7 +59,6 @@ services:
       REGION_ID: "local"
       RUST_LOG: "info,secret_engine=debug"
     ports:
-      - "50052:50052"
       - "8081:8081"
     depends_on:
       crypto-service:

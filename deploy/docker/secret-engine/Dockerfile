@@ -73,6 +73,6 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
 FROM alpine:3.20
 RUN apk add --no-cache ca-certificates
 COPY --from=builder /app/secret-engine /usr/local/bin/secret-engine
-EXPOSE 8081 50052
+EXPOSE 8081
 USER 65534:65534
 ENTRYPOINT ["secret-engine"]
