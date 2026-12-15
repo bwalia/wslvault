@@ -91,6 +91,13 @@ async fn apply_event_inner(
 /// crypto-service unwraps it through its root-key fallback on first use. The
 /// insert is idempotent — a DEK already present (native or previously
 /// replicated) is left untouched, so this never disturbs local key material.
+/// When the write an event announces took effect at its origin: the time in
+/// its payload (`field`), which is the row's own (046), or, from a peer that
+/// predates 046, when the event was written.
+fn written_at(event: &ReplicationEvent, field: &str) -> chrono::DateTime<chrono::Utc> {
+    serde_json::from_value(event.payload[field].clone()).unwrap_or(event.created_at)
+}
+
 async fn apply_dek_upsert(pool: &mut PgConnection, event: &ReplicationEvent) -> anyhow::Result<()> {
     let field = |k: &str| {
         event.payload[k]
@@ -142,7 +149,7 @@ async fn apply_secret_upsert(
         .as_str()
         .ok_or_else(|| anyhow::anyhow!("missing dek_id in secret_upsert payload"))?;
 
-    let remote_updated_at = event.created_at;
+    let remote_updated_at = written_at(event, "updated_at");
     let remote_vc: HashMap<String, i64> =
         serde_json::from_value(event.vector_clock.clone()).unwrap_or_default();
 
@@ -402,7 +409,7 @@ async fn apply_policy_update(
         .ok_or_else(|| anyhow::anyhow!("missing document in policy_update payload"))?
         .clone();
 
-    let remote_updated_at = event.created_at;
+    let remote_updated_at = written_at(event, "updated_at");
 
     // Check whether the local policy exists and when it was last updated.
     let local_updated_at: Option<(chrono::DateTime<chrono::Utc>,)> = sqlx::query_as(
@@ -494,7 +501,7 @@ async fn apply_policy_delete(
     )
     .bind(tenant_id)
     .bind(name)
-    .bind(event.created_at)
+    .bind(written_at(event, "deleted_at"))
     .execute(&mut *pool)
     .await?
     .rows_affected();
@@ -966,7 +973,7 @@ async fn apply_tenant_update(
     let deleted_at: Option<chrono::DateTime<chrono::Utc>> =
         serde_json::from_value(event.payload["deleted_at"].clone()).unwrap_or(None);
 
-    let remote_updated_at = event.created_at;
+    let remote_updated_at = written_at(event, "updated_at");
 
     // LWW check against local `updated_at`.
     let local_updated_at: Option<(chrono::DateTime<chrono::Utc>,)> =
@@ -1142,8 +1149,8 @@ async fn apply_region_promote(
 mod tests {
     use super::*;
 
-    /// A local policy delete emits `policy_delete`; applying a peer's
-    /// `policy_delete` removes the policy and emits nothing back.
+    /// A peer's writes apply in the order they took effect there, a
+    /// re-delivered one adds nothing, and a tenant deletion sticks.
     #[tokio::test]
     async fn a_peers_writes_keep_their_order() {
         let Ok(url) = std::env::var("DATABASE_URL") else {
@@ -1200,6 +1207,12 @@ mod tests {
         apply(second.clone()).await;
         // The second delivered again adds no version.
         apply(second.clone()).await;
+        // Writes are ordered by when they took effect at the origin, which
+        // the payload carries, not by when their event was written.
+        let mut stale = write("stale", now + chrono::Duration::seconds(30));
+        stale.payload["updated_at"] =
+            serde_json::to_value(now - chrono::Duration::seconds(7)).unwrap();
+        apply(stale).await;
         let (version, updated_at, ciphertext): (i32, chrono::DateTime<chrono::Utc>, String) =
             sqlx::query_as(
                 "SELECT s.current_version, s.updated_at, v.ciphertext
@@ -1241,6 +1254,8 @@ mod tests {
         assert_eq!(deleted_at, Some(long_ago));
     }
 
+    /// A local policy delete emits `policy_delete`; applying a peer's
+    /// `policy_delete` removes the policy and emits nothing back.
     #[tokio::test]
     async fn policy_deletes_replicate_without_echoing() {
         let Ok(url) = std::env::var("DATABASE_URL") else {

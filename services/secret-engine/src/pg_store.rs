@@ -106,6 +106,42 @@ impl PgSecretBackend {
         Ok(())
     }
 
+    /// Announce a secret's current value, in the write's own transaction.
+    ///
+    /// Built from the row as written: `updated_at` is when the write took the
+    /// row's lock (046), which peers order writes by.
+    async fn announce_current(
+        &self,
+        conn: &mut sqlx::PgConnection,
+        tenant_id: &TenantId,
+        path: &str,
+    ) -> Result<(), VaultError> {
+        sqlx::query(
+            r#"
+            INSERT INTO system.replication_events (event_type, source_region, payload)
+            SELECT 'secret_upsert', $1, jsonb_build_object(
+                       'tenant_id',  s.tenant_id,
+                       'path',       s.path,
+                       'ciphertext', v.ciphertext,
+                       'dek_id',     v.dek_id,
+                       'updated_at', s.updated_at)
+            FROM shared.secrets s
+            JOIN shared.secret_versions v
+              ON v.secret_id = s.id AND v.version = s.current_version
+            WHERE s.tenant_id = $2 AND s.path = $3
+            "#,
+        )
+        .bind(&self.region_id)
+        .bind(tenant_id.as_uuid())
+        .bind(path)
+        .execute(conn)
+        .await
+        .map_err(|e| VaultError::Database {
+            reason: format!("replication event write failed: {}", e),
+        })?;
+        Ok(())
+    }
+
     /// Parse a raw tenant-id string into the `TenantId` newtype, returning a
     /// structured validation error on failure instead of a generic string error.
     fn parse_tenant_id(tenant_id: &str) -> Result<TenantId, VaultError> {
@@ -235,14 +271,7 @@ impl SecretStoreBackend for PgSecretBackend {
         )
         .await?;
 
-        let payload = serde_json::json!({
-            "tenant_id": tenant_id,
-            "path": path,
-            "ciphertext": ciphertext,
-            "dek_id": dek_id,
-        });
-        self.emit_replication_event(scope.conn(), "secret_upsert", payload)
-            .await?;
+        self.announce_current(scope.conn(), &tid, path).await?;
         scope.commit().await?;
 
         Ok((secret_id.to_string(), version))
@@ -438,6 +467,8 @@ impl SecretStoreBackend for PgSecretBackend {
         let out =
             secret_store::confirm_rotation(scope.conn(), &tid, path, rotation_id, confirmed_by)
                 .await?;
+        // The new version is now the value: peers take it as a write.
+        self.announce_current(scope.conn(), &tid, path).await?;
         scope.commit().await?;
         Ok(out)
     }
@@ -454,6 +485,8 @@ impl SecretStoreBackend for PgSecretBackend {
         let out =
             secret_store::rollback_secret(scope.conn(), &tid, path, target_version, rolled_back_by)
                 .await?;
+        // A rollback writes the old value as a new version: so do peers.
+        self.announce_current(scope.conn(), &tid, path).await?;
         scope.commit().await?;
         Ok(out)
     }
