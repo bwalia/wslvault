@@ -85,6 +85,8 @@ pub struct IdentityServiceImpl {
     aws_iam_manager: Option<Arc<AwsIamManager>>,
     /// Optional Azure Workload Identity manager.
     azure_workload_manager: Option<Arc<AzureWorkloadManager>>,
+    /// Gate for the service-account RPCs. `None` refuses them outright.
+    admin_auth: Option<crate::api_keys::AdminAuth>,
 }
 
 impl IdentityServiceImpl {
@@ -112,6 +114,47 @@ impl IdentityServiceImpl {
             mtls_manager,
             aws_iam_manager,
             azure_workload_manager,
+            admin_auth: None,
+        }
+    }
+
+    /// Require the HTTP admin credentials on the service-account RPCs.
+    pub fn with_admin_auth(mut self, auth: crate::api_keys::AdminAuth) -> Self {
+        self.admin_auth = Some(auth);
+        self
+    }
+
+    /// Service accounts are administration, so they take the same credentials
+    /// as the HTTP admin routes (`authorization: Bearer` or `x-admin-token`
+    /// metadata), and a JWT admin is pinned to its own tenant.
+    ///
+    /// These RPCs used to have no check at all: anyone who could reach the port
+    /// could mint a token for any tenant carrying any policy, the platform
+    /// administrator policy included.
+    async fn authorize_admin<T>(
+        &self,
+        request: &Request<T>,
+        tenant_id: &str,
+    ) -> Result<(), Status> {
+        let auth = self.admin_auth.as_ref().ok_or_else(|| {
+            Status::unavailable("service-account administration is not configured")
+        })?;
+        let identity = auth
+            .authenticate(&request.metadata().clone().into_headers())
+            .await
+            .map_err(|r| match r {
+                crate::api_keys::AdminRejection::Unauthenticated => {
+                    Status::unauthenticated("an administrator credential is required")
+                }
+                crate::api_keys::AdminRejection::Forbidden => {
+                    Status::permission_denied("the administrator policy is required")
+                }
+            })?;
+        match identity.tenant_id {
+            Some(own) if own != tenant_id => Err(Status::permission_denied(
+                "an administrator token may only manage its own tenant",
+            )),
+            _ => Ok(()),
         }
     }
 
@@ -260,7 +303,6 @@ impl IdentityService for IdentityServiceImpl {
                         &aws_auth.iam_request_body,
                         &aws_auth.iam_request_headers,
                         &aws_auth.bound_iam_role_arn,
-                        &req.tenant_id,
                     )
                     .await
                     .map_err(|e| {
@@ -316,12 +358,7 @@ impl IdentityService for IdentityServiceImpl {
                 })?;
 
                 let result = manager
-                    .validate(
-                        &azure_auth.jwt,
-                        &azure_auth.azure_tenant_id,
-                        &azure_auth.subscription_id,
-                        &req.tenant_id,
-                    )
+                    .validate(&azure_auth.jwt, &azure_auth.azure_tenant_id)
                     .await
                     .map_err(|e| {
                         Status::unauthenticated(format!(
@@ -649,6 +686,8 @@ impl IdentityService for IdentityServiceImpl {
         &self,
         request: Request<CreateServiceAccountRequest>,
     ) -> Result<Response<CreateServiceAccountResponse>, Status> {
+        self.authorize_admin(&request, &request.get_ref().tenant_id)
+            .await?;
         let req = request.into_inner();
 
         if req.tenant_id.is_empty() {
@@ -713,6 +752,8 @@ impl IdentityService for IdentityServiceImpl {
         &self,
         request: Request<ListServiceAccountsRequest>,
     ) -> Result<Response<ListServiceAccountsResponse>, Status> {
+        self.authorize_admin(&request, &request.get_ref().tenant_id)
+            .await?;
         let req = request.into_inner();
 
         if req.tenant_id.is_empty() {
@@ -736,5 +777,96 @@ impl IdentityService for IdentityServiceImpl {
             .collect();
 
         Ok(Response::new(ListServiceAccountsResponse { accounts }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api_keys::AdminAuth;
+    use wslvault_core::auth::DEFAULT_ADMIN_POLICY;
+
+    const SECRET: &[u8] = b"test-secret-that-is-at-least-32-bytes!!";
+
+    fn svc() -> IdentityServiceImpl {
+        IdentityServiceImpl::new(
+            TokenManager::new(SECRET),
+            PrincipalStore::new(),
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .with_admin_auth(AdminAuth::new(
+            TokenManager::new(SECRET),
+            None,
+            DEFAULT_ADMIN_POLICY,
+        ))
+    }
+
+    fn create_req(tenant: &str, bearer: Option<&str>) -> Request<CreateServiceAccountRequest> {
+        let mut req = Request::new(CreateServiceAccountRequest {
+            tenant_id: tenant.into(),
+            name: "ci".into(),
+            policies: vec![DEFAULT_ADMIN_POLICY.into()],
+            ttl_seconds: 60,
+        });
+        if let Some(t) = bearer {
+            req.metadata_mut()
+                .insert("authorization", format!("Bearer {t}").parse().unwrap());
+        }
+        req
+    }
+
+    fn admin_token(tenant: &str) -> String {
+        TokenManager::new(SECRET)
+            .issue_token("ops", tenant, vec![DEFAULT_ADMIN_POLICY.into()], 3600)
+            .unwrap()
+            .0
+    }
+
+    #[tokio::test]
+    async fn anonymous_callers_cannot_mint_service_accounts() {
+        let err = svc()
+            .create_service_account(create_req("t1", None))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Unauthenticated);
+    }
+
+    #[tokio::test]
+    async fn an_admin_cannot_mint_into_another_tenant() {
+        let err = svc()
+            .create_service_account(create_req("t2", Some(&admin_token("t1"))))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::PermissionDenied);
+    }
+
+    #[tokio::test]
+    async fn an_admin_can_mint_into_its_own_tenant() {
+        svc()
+            .create_service_account(create_req("t1", Some(&admin_token("t1"))))
+            .await
+            .expect("own-tenant admin is allowed");
+    }
+
+    #[tokio::test]
+    async fn without_a_gate_the_rpcs_are_refused() {
+        let ungated = IdentityServiceImpl::new(
+            TokenManager::new(SECRET),
+            PrincipalStore::new(),
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        let err = ungated
+            .create_service_account(create_req("t1", Some(&admin_token("t1"))))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Unavailable);
     }
 }

@@ -95,6 +95,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .await
                 .map_err(|e| format!("failed to connect to PostgreSQL: {e}"))?;
 
+            // Without this, a revoked token keeps working here until it expires.
+            wslvault_storage::revocation_store::install_auth_revocation_checker(pool.clone());
             Arc::new(PgPkiStore::new(pool))
         }
         _ => {

@@ -200,6 +200,18 @@ impl Seal {
                         .into(),
                 });
             }
+            // A vault unsealed from VAULT_ROOT_KEY has a root key but no seal
+            // material. Initialising it would mint a second root key, and after
+            // the next restart every KEK wrapped under the first would fail to
+            // unwrap.
+            if inner.root_key.is_some() {
+                return Err(VaultError::ValidationError {
+                    field: "seal".into(),
+                    reason: "vault already holds a root key (VAULT_ROOT_KEY); initialising \
+                             would orphan every key encrypted under it"
+                        .into(),
+                });
+            }
         }
 
         let root_key = random_32()?;
@@ -556,6 +568,14 @@ mod tests {
         restarted.unseal(&init.shares[2]).await.unwrap();
         restarted.unseal(&init.shares[3]).await.unwrap();
         assert_eq!(*restarted.root_key().await.unwrap(), *expected);
+    }
+
+    #[tokio::test]
+    async fn init_is_refused_when_unsealed_from_an_env_root_key() {
+        let seal = Seal::new();
+        seal.unseal_with_root_key(Zeroizing::new([7u8; 32])).await;
+        assert!(seal.init(1, 1).await.is_err());
+        assert!(!seal.status().await.initialized);
     }
 
     #[tokio::test]
