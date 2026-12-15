@@ -179,6 +179,66 @@ pub async fn try_consume_step(
     Ok(result.rows_affected() > 0)
 }
 
+/// Whether the key is locked out after too many wrong codes.
+pub async fn is_locked_out(conn: &mut PgConnection, api_key_id: Uuid) -> Result<bool, VaultError> {
+    let locked: Option<bool> = sqlx::query_scalar(
+        "SELECT COALESCE(locked_until > now(), false)
+         FROM shared.mfa_totp WHERE api_key_id = $1",
+    )
+    .bind(api_key_id)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(|e| VaultError::Database {
+        reason: format!("could not read the MFA lockout: {e}"),
+    })?;
+    Ok(locked.unwrap_or(false))
+}
+
+/// Count a wrong code. Reaching `max_failures` locks the key for `lock_secs`,
+/// and every further failure renews the lock until a correct code clears it.
+pub async fn record_failed_code(
+    conn: &mut PgConnection,
+    api_key_id: Uuid,
+    max_failures: i32,
+    lock_secs: i32,
+) -> Result<(), VaultError> {
+    sqlx::query(
+        "UPDATE shared.mfa_totp
+            SET failed_attempts = failed_attempts + 1,
+                locked_until = CASE WHEN failed_attempts + 1 >= $2
+                                    THEN now() + $3::int * interval '1 second'
+                                    ELSE locked_until END
+          WHERE api_key_id = $1",
+    )
+    .bind(api_key_id)
+    .bind(max_failures)
+    .bind(lock_secs)
+    .execute(&mut *conn)
+    .await
+    .map_err(|e| VaultError::Database {
+        reason: format!("could not record the failed MFA code: {e}"),
+    })?;
+    Ok(())
+}
+
+/// Reset the failure count after a correct code.
+pub async fn clear_failed_codes(
+    conn: &mut PgConnection,
+    api_key_id: Uuid,
+) -> Result<(), VaultError> {
+    sqlx::query(
+        "UPDATE shared.mfa_totp SET failed_attempts = 0, locked_until = NULL
+          WHERE api_key_id = $1 AND (failed_attempts > 0 OR locked_until IS NOT NULL)",
+    )
+    .bind(api_key_id)
+    .execute(&mut *conn)
+    .await
+    .map_err(|e| VaultError::Database {
+        reason: format!("could not reset the MFA failure count: {e}"),
+    })?;
+    Ok(())
+}
+
 /// Remove an enrolment and its recovery codes.
 pub async fn delete(conn: &mut PgConnection, api_key_id: Uuid) -> Result<(), VaultError> {
     sqlx::query("DELETE FROM shared.mfa_totp WHERE api_key_id = $1")
