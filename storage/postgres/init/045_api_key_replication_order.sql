@@ -1,6 +1,6 @@
 -- 045_api_key_replication_order.sql
 --
--- Order API key replication, and re-announce what peers may have missed.
+-- Order API key replication, and stop it stripping MFA.
 --
 -- WHY
 --   An api_key_upsert carries the key's whole row, and a peer applied it over
@@ -15,8 +15,9 @@
 -- HOW
 --   updated_at records when the key's own fields (name, hash, prefix, path
 --   prefixes, policies, expiry, rate limit) were last edited in this region.
---   It is NULL for a key never edited here. A peer applies those fields only
---   from an edit newer than its own.
+--   It is NULL for a key never edited here, which includes every key that
+--   exists before this migration. A peer applies those fields only from an
+--   edit newer than its own; a NULL from a peer is a copy, not an edit.
 --
 --   Revocation and MFA state only move one way through replication, and the
 --   applier (services/replication-agent/src/applier.rs) enforces it:
@@ -27,13 +28,19 @@
 --   has not heard of it.
 --
 --   The payload gains updated_at, and each recovery code's created_at, which
---   orders regenerated sets.
+--   orders regenerated sets. It leaves out `mfa` when the key has no
+--   enrolment, and mfa_required / is_superuser when false: a peer still
+--   running 042's applier reads "absent" as "keep what you have", where it
+--   read null and false as "remove". So once this runs in a region, nothing
+--   that region announces can strip MFA anywhere, whatever the peer runs.
 --
---   Finally every key this region edited, or that carries MFA state, is
---   announced once more, so a peer that missed an event (the cursor fixed in
---   044 could skip them) or holds a copy from before 042 catches up. The
---   events get distinct created_at values, so even a peer still reading with
---   the old offset cursor does not skip them as a tie.
+--   Re-announcing existing keys to bring peers up to date is left to a later
+--   migration, to run once every region applies these rules: a peer still on
+--   042's applier would overwrite an enrolment, or undo a rotation it has
+--   that this region missed, with whatever a re-announce carried.
+--
+--   Statements here only change the schema and functions, and no row is
+--   rewritten, so the ACCESS EXCLUSIVE lock on api_keys is brief.
 
 ALTER TABLE shared.api_keys
     ADD COLUMN IF NOT EXISTS updated_at timestamptz;
@@ -52,13 +59,15 @@ BEGIN
         RETURN NEW;
     END IF;
 
+    -- Never earlier than the edit it replaces, so a skewed clock or a
+    -- transaction that began before a replicated edit landed still wins.
     IF ROW(NEW.name, NEW.key_hash, NEW.key_prefix, NEW.path_prefixes,
            NEW.policies, NEW.expires_at, NEW.rate_limit_per_minute)
        IS DISTINCT FROM
        ROW(OLD.name, OLD.key_hash, OLD.key_prefix, OLD.path_prefixes,
            OLD.policies, OLD.expires_at, OLD.rate_limit_per_minute)
     THEN
-        NEW.updated_at := now();
+        NEW.updated_at := GREATEST(now(), OLD.updated_at + interval '1 microsecond');
     END IF;
     RETURN NEW;
 END;
@@ -69,7 +78,8 @@ CREATE TRIGGER trg_api_keys_touch
     BEFORE UPDATE ON shared.api_keys
     FOR EACH ROW EXECUTE FUNCTION system.trg_api_key_touch();
 
--- 042's payload, plus updated_at and each recovery code's created_at.
+-- 042's payload, plus updated_at and each recovery code's created_at, without
+-- the fields 042's applier would read as removals (see HOW).
 -- CREATE OR REPLACE keeps 043's REVOKE; it is repeated below regardless.
 CREATE OR REPLACE FUNCTION system.api_key_replication_payload(key_id uuid)
 RETURNS jsonb
@@ -78,6 +88,12 @@ STABLE
 SECURITY DEFINER
 SET search_path = pg_catalog
 AS $$
+    SELECT p - ARRAY_REMOVE(ARRAY[
+        CASE WHEN p -> 'mfa' = 'null'::jsonb THEN 'mfa' END,
+        CASE WHEN p -> 'mfa_required' = 'false'::jsonb THEN 'mfa_required' END,
+        CASE WHEN p -> 'is_superuser' = 'false'::jsonb THEN 'is_superuser' END
+    ], NULL)
+    FROM (
     SELECT jsonb_build_object(
         'id',            k.id,
         'tenant_id',     k.tenant_id,
@@ -113,8 +129,10 @@ AS $$
             WHERE t.api_key_id = k.id
         )
     )
+    AS p
     FROM shared.api_keys k
-    WHERE k.id = key_id;
+    WHERE k.id = key_id
+    ) payload;
 $$;
 
 REVOKE EXECUTE ON FUNCTION system.api_key_replication_payload(uuid) FROM PUBLIC;
@@ -125,31 +143,3 @@ BEGIN
             FROM wslvault_app;
     END IF;
 END $$;
-
--- Data last: ALTER TABLE refuses to run once this transaction has queued the
--- deferred replication triggers an UPDATE of api_keys fires.
-
--- The last edit this region announced for each key. Applied events are never
--- written to the outbox, so this is a local edit, never a replicated one.
-UPDATE shared.api_keys k
-SET updated_at = e.last_edit
-FROM (
-    SELECT (payload ->> 'id')::uuid AS id, max(created_at) AS last_edit
-    FROM system.replication_events
-    WHERE event_type = 'api_key_upsert'
-    GROUP BY 1
-) e
-WHERE k.id = e.id
-  AND k.updated_at IS NULL;
-
-INSERT INTO system.replication_events
-    (event_type, source_region, payload, vector_clock, created_at)
-SELECT 'api_key_upsert',
-       system.current_region_id(),
-       system.api_key_replication_payload(k.id),
-       '{}'::jsonb,
-       now() + row_number() OVER (ORDER BY k.id) * interval '1 microsecond'
-FROM shared.api_keys k
-WHERE k.updated_at IS NOT NULL
-   OR k.mfa_required
-   OR EXISTS (SELECT 1 FROM shared.mfa_totp t WHERE t.api_key_id = k.id);

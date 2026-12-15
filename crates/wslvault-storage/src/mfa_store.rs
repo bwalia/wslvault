@@ -252,6 +252,10 @@ pub async fn clear_failed_codes(
 }
 
 /// Remove an enrolment and its recovery codes.
+///
+/// In this region only. Replication never removes an enrolment (a peer
+/// without one has only not heard of it), so a peer's next event for this key
+/// restores it here unless it is removed in every region.
 pub async fn delete(conn: &mut PgConnection, api_key_id: Uuid) -> Result<(), VaultError> {
     sqlx::query("DELETE FROM shared.mfa_totp WHERE api_key_id = $1")
         .bind(api_key_id)
