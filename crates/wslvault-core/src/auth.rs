@@ -365,6 +365,14 @@ fn verify_token(token: &str) -> Result<TokenClaims, AuthFailure> {
             "a superuser token must be signed by the system key, not the shared secret".to_string(),
         ));
     }
+    // The platform-administrator policy is as powerful: it administers every
+    // tenant. identity-service signs it only with a per-tenant key.
+    let admin = admin_policy_name();
+    if claims.policies.contains(&admin) {
+        return Err(AuthFailure(format!(
+            "a token carrying '{admin}' must be signed by a per-tenant key, not the shared secret"
+        )));
+    }
     Ok(claims)
 }
 
@@ -838,6 +846,48 @@ mod tests {
         std::env::remove_var(JWT_SECRET_ENV);
 
         assert!(result.is_err(), "a forged superuser token must not verify");
+    }
+
+    /// The platform-administrator policy administers every tenant, so under
+    /// the shared secret it is a forgery too. Any other policy still verifies.
+    #[tokio::test]
+    async fn a_shared_secret_platform_admin_token_is_refused() {
+        use jsonwebtoken::{encode, EncodingKey, Header};
+
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        std::env::set_var(JWT_SECRET_ENV, "test-secret-at-least-32-bytes-long!!");
+        std::env::remove_var(TRUST_GATEWAY_HEADERS_ENV);
+        std::env::remove_var(ADMIN_POLICY_ENV);
+
+        let token = |policy: &str| {
+            encode(
+                &Header::new(Algorithm::HS256),
+                &serde_json::json!({
+                    "sub": "forger",
+                    "tenant_id": "acme",
+                    "policies": ["read", policy],
+                    "exp": chrono::Utc::now().timestamp() + 3600,
+                }),
+                &EncodingKey::from_secret(b"test-secret-at-least-32-bytes-long!!"),
+            )
+            .expect("test token should encode")
+        };
+        let resolve = |t: String| async move {
+            resolve_identity(&headers(&[("authorization", &format!("Bearer {t}"))])).await
+        };
+
+        let admin = resolve(token(DEFAULT_ADMIN_POLICY)).await;
+        let tenant_admin = resolve(token("admin")).await;
+        std::env::remove_var(JWT_SECRET_ENV);
+
+        assert!(
+            admin.is_err(),
+            "a forged platform-admin token must not verify"
+        );
+        assert!(
+            tenant_admin.is_ok(),
+            "a tenant's own policy names still verify"
+        );
     }
 
     // ── Superuser ────────────────────────────────────────────────────────────

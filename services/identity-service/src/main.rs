@@ -219,9 +219,6 @@ async fn main() -> Result<(), anyhow::Error> {
     // so the same signing secret is available to the API key HTTP exchange endpoint.
     let token_manager_for_api_keys = token_manager.clone();
     let principal_store = PrincipalStore::new();
-    // Clone before `principal_store` is moved into `IdentityServiceImpl` so
-    // the SCIM handlers can share the same store for principal provisioning.
-    let principal_store_for_scim = principal_store.clone();
 
     // Build the optional mTLS manager when mTLS authentication is enabled.
     let mtls_manager: Option<Arc<MtlsManager>> = if config.mtls_enabled {
@@ -557,7 +554,9 @@ async fn main() -> Result<(), anyhow::Error> {
         .with_signing_keys(signing_keys.clone());
     wslvault_core::grpc_auth::warn_if_unconfigured("identity-service");
     let grpc_service = IdentityServiceServer::with_interceptor(
-        identity_svc.with_admin_auth(admin_auth.clone()),
+        identity_svc
+            .with_admin_auth(admin_auth.clone())
+            .with_signing_keys(signing_keys.clone()),
         wslvault_core::grpc_auth::check,
     );
 
@@ -568,26 +567,6 @@ async fn main() -> Result<(), anyhow::Error> {
         mfa_pool: signing_key_pool.clone(),
         crypto: crypto_for_identity,
         challenges: mfa::ChallengeStore::new(),
-    };
-
-    // Construct the SCIM shared state.  When DATABASE_URL is set, use
-    // PostgreSQL for durable SCIM persistence; otherwise fall back to the
-    // in-memory store (suitable for tests and single-instance dev).
-    let scim_state = match std::env::var("DATABASE_URL") {
-        Ok(database_url) if !database_url.is_empty() => {
-            info!("SCIM: connecting to PostgreSQL for persistent storage");
-            let scim_pool = sqlx::postgres::PgPoolOptions::new()
-                .max_connections(5)
-                .connect(&database_url)
-                .await
-                .map_err(|e| anyhow::anyhow!("failed to connect to PostgreSQL for SCIM: {e}"))?;
-            let pg_store = scim::scim_store::PgScimStore::new(scim_pool);
-            scim::ScimState::with_store(std::sync::Arc::new(pg_store), principal_store_for_scim)
-        }
-        _ => {
-            warn!("SCIM: DATABASE_URL not set; using in-memory store (data lost on restart)");
-            scim::ScimState::new(principal_store_for_scim)
-        }
     };
 
     // Build the quota management state.  Requires DATABASE_URL for the
@@ -625,6 +604,7 @@ async fn main() -> Result<(), anyhow::Error> {
                     let state = auth_methods::ldap::LdapState {
                         manager,
                         token_manager: token_manager_for_auth_methods.clone(),
+                        signing_keys: signing_keys.clone(),
                     };
                     info!("LDAP authentication enabled");
                     Some(auth_methods::ldap::router(state))
@@ -698,6 +678,7 @@ async fn main() -> Result<(), anyhow::Error> {
                         let state = auth_methods::oauth_device::DeviceFlowState {
                             manager,
                             token_manager: token_manager_for_auth_methods.clone(),
+                            signing_keys: signing_keys.clone(),
                         };
                         info!("OAuth2 device-flow authentication enabled");
                         Some(auth_methods::oauth_device::router(state))
@@ -725,12 +706,10 @@ async fn main() -> Result<(), anyhow::Error> {
     };
 
     // Build the HTTP router: health probes + tenant CRUD + API key endpoints
-    // + SCIM 2.0 provisioning + quota management endpoints.
+    // + quota management endpoints.
     //
     // Swagger UI is served at /swagger-ui (OpenAPI JSON at
     // /api-docs/openapi.json) for interactive API exploration.
-    // SCIM endpoints are excluded from the OpenAPI doc — they follow RFC 7644
-    // and are documented separately.
     use utoipa::OpenApi as _;
     use utoipa_swagger_ui::SwaggerUi;
 
@@ -739,19 +718,20 @@ async fn main() -> Result<(), anyhow::Error> {
     // probes and the Swagger docs are intentionally left open.
     // Fold optional auth-method routers into the protected route set.
     // Each is `Option<Router>` — absent when the feature is not configured.
-    let mut protected_routes: Router = tenant_handlers::router(tenant_store, admin_auth.clone())
-        .merge(api_keys::router(api_key_state, admin_auth.clone()))
-        // Quotas and SCIM are platform administration. They relied on the
-        // gateway secret alone, which is unset in Helm, so both were open to
-        // anyone who could reach the service.
-        .merge(
-            quota_handlers::router(quota_state)
-                .merge(scim::router().with_state(scim_state))
-                .layer(axum::middleware::from_fn_with_state(
-                    admin_auth.clone(),
-                    api_keys::require_admin,
-                )),
-        );
+    let mut protected_routes: Router =
+        tenant_handlers::router(tenant_store, admin_auth.clone())
+            .merge(api_keys::router(api_key_state, admin_auth.clone()))
+            // Quotas are platform administration. They relied on the gateway
+            // secret alone, which is unset in Helm, so they were open to anyone
+            // who could reach the service.
+            //
+            // SCIM is not served. It stored users and groups, but nothing that
+            // issues tokens read them, so an IdP's group assignments granted
+            // nothing while the endpoints answered as if they had. It stays off
+            // until group membership feeds API-key policies.
+            .merge(quota_handlers::router(quota_state).layer(
+                axum::middleware::from_fn_with_state(admin_auth.clone(), api_keys::require_admin),
+            ));
 
     // Tenant invitations. Needs a database: an invitation is a durable,
     // single-use record, and an in-memory one would be silently forgotten on

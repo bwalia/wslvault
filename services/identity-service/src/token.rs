@@ -188,11 +188,18 @@ impl TokenManager {
                 reason: format!("invalid token: {e}"),
             })?;
 
-        // Never issued under this secret (see `issue_for_tenant`), and every
-        // service holding it could forge one. Only the system key signs it.
+        // Neither is ever issued under this secret (see `signing_keys::issue`),
+        // and every service holding it could forge one. Same rule as
+        // `wslvault_core::auth`.
         if token_data.claims.superuser {
             return Err(VaultError::Unauthenticated {
                 reason: "a superuser token must be signed by the system key".into(),
+            });
+        }
+        let admin = wslvault_core::auth::admin_policy_name();
+        if token_data.claims.policies.contains(&admin) {
+            return Err(VaultError::Unauthenticated {
+                reason: format!("a token carrying '{admin}' must be signed by a per-tenant key"),
             });
         }
         Ok(token_data.claims)

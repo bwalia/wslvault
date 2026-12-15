@@ -348,6 +348,7 @@ impl DeviceFlowManager {
         &self,
         device_code: &str,
         token_manager: &TokenManager,
+        signing_keys: Option<&crate::signing_keys::SigningKeys>,
     ) -> Result<DevicePollResponse, DeviceFlowError> {
         // Look up device state — return Expired for unknown codes.
         let state = {
@@ -426,14 +427,17 @@ impl DeviceFlowManager {
             states.remove(device_code);
         }
 
-        let (token, expires_at) = token_manager
-            .issue_token(
-                &oidc_result.subject,
-                &oidc_result.tenant_id,
-                oidc_result.policies.clone(),
-                DEVICE_JWT_TTL_SECONDS,
-            )
-            .map_err(|e| DeviceFlowError::TokenIssuance(e.to_string()))?;
+        let (token, expires_at) = crate::signing_keys::issue(
+            token_manager,
+            signing_keys,
+            &oidc_result.subject,
+            &oidc_result.tenant_id,
+            oidc_result.policies.clone(),
+            DEVICE_JWT_TTL_SECONDS,
+            false,
+        )
+        .await
+        .map_err(DeviceFlowError::TokenIssuance)?;
 
         info!(
             provider = %state.provider_name,
@@ -599,6 +603,7 @@ pub struct DevicePollResponse {
 pub struct DeviceFlowState {
     pub manager: Arc<DeviceFlowManager>,
     pub token_manager: TokenManager,
+    pub signing_keys: Option<crate::signing_keys::SigningKeys>,
 }
 
 /// `POST /v1/auth/oidc/device/start` — initiate a device authorization flow.
@@ -622,7 +627,11 @@ pub async fn handle_device_poll(
 ) -> impl IntoResponse {
     match state
         .manager
-        .poll(&payload.device_code, &state.token_manager)
+        .poll(
+            &payload.device_code,
+            &state.token_manager,
+            state.signing_keys.as_ref(),
+        )
         .await
     {
         Ok(response) => (StatusCode::OK, Json(response)).into_response(),

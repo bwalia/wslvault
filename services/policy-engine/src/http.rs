@@ -672,8 +672,11 @@ mod tests {
         );
     }
 
+    /// The platform-administrator policy is honoured only from a per-tenant
+    /// key. Under the shared secret every service holds, it is a forgery; that
+    /// a genuine holder passes is pinned by `is_platform_admin`'s tests.
     #[tokio::test]
-    async fn a_platform_admin_manages_policies() {
+    async fn a_shared_secret_platform_admin_claim_is_refused() {
         let s = state();
         let platform = token(&[wslvault_core::auth::DEFAULT_ADMIN_POLICY], false);
         assert_eq!(
@@ -685,7 +688,7 @@ mod tests {
                 Some(everything("ops"))
             )
             .await,
-            StatusCode::CREATED
+            StatusCode::UNAUTHORIZED
         );
     }
 

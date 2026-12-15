@@ -758,45 +758,25 @@ pub struct KubernetesState {
     pub signing_keys: Option<crate::signing_keys::SigningKeys>,
 }
 
-/// Mint the session token for an authenticated service account.
-///
-/// Mirrors `api_keys::issue_for_tenant`: sign with the tenant's own key when
-/// per-tenant keys are configured, and fail closed if that key cannot be
-/// loaded rather than quietly downgrading. The HS256 fallback exists only for
-/// deployments without per-tenant keys, and warns, because any service that
-/// holds the shared secret can forge such a token.
+/// Mint the session token for an authenticated service account. See
+/// [`crate::signing_keys::issue`]. Never a superuser: a role grants one
+/// tenant's policies.
 async fn issue_k8s_token(
     state: &KubernetesState,
     subject: &str,
     tenant_id: &str,
     policies: Vec<String>,
 ) -> Result<(String, chrono::DateTime<chrono::Utc>), String> {
-    let Some(signing_keys) = state.signing_keys.as_ref() else {
-        warn!(
-            "issuing a legacy HS256 token for Kubernetes auth: per-tenant signing keys \
-             are not configured, so any service holding VAULT_JWT_SECRET can forge it"
-        );
-        return state
-            .token_manager
-            .issue_token(subject, tenant_id, policies, K8S_JWT_TTL_SECONDS)
-            .map_err(|e| e.to_string());
-    };
-    let tenant = uuid::Uuid::parse_str(tenant_id)
-        .map_err(|e| format!("role tenant_id is not a UUID: {e}"))?;
-    let signer = signing_keys.signer_for(Some(&tenant)).await?;
-    state
-        .token_manager
-        .issue_token_with_key(
-            subject,
-            tenant_id,
-            policies,
-            K8S_JWT_TTL_SECONDS,
-            &signer.encoding,
-            crate::signing_keys::SigningKeys::header(&signer.kid),
-            // Never a superuser: a role grants one tenant's policies.
-            false,
-        )
-        .map_err(|e| e.to_string())
+    crate::signing_keys::issue(
+        &state.token_manager,
+        state.signing_keys.as_ref(),
+        subject,
+        tenant_id,
+        policies,
+        K8S_JWT_TTL_SECONDS,
+        false,
+    )
+    .await
 }
 
 /// Request body for `POST /v1/auth/kubernetes/login`.

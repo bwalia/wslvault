@@ -87,6 +87,8 @@ pub struct IdentityServiceImpl {
     azure_workload_manager: Option<Arc<AzureWorkloadManager>>,
     /// Gate for the service-account RPCs. `None` refuses them outright.
     admin_auth: Option<crate::api_keys::AdminAuth>,
+    /// Per-tenant token signing keys. `None` leaves only legacy HS256.
+    signing_keys: Option<crate::signing_keys::SigningKeys>,
 }
 
 impl IdentityServiceImpl {
@@ -115,7 +117,43 @@ impl IdentityServiceImpl {
             aws_iam_manager,
             azure_workload_manager,
             admin_auth: None,
+            signing_keys: None,
         }
+    }
+
+    /// Sign issued tokens with per-tenant keys, and verify tokens signed so.
+    pub fn with_signing_keys(mut self, keys: Option<crate::signing_keys::SigningKeys>) -> Self {
+        self.signing_keys = keys;
+        self
+    }
+
+    /// See [`crate::signing_keys::issue`].
+    async fn issue(
+        &self,
+        subject: &str,
+        tenant_id: &str,
+        policies: Vec<String>,
+        ttl_seconds: i64,
+    ) -> Result<(String, chrono::DateTime<Utc>), Status> {
+        crate::signing_keys::issue(
+            &self.token_manager,
+            self.signing_keys.as_ref(),
+            subject,
+            tenant_id,
+            policies,
+            ttl_seconds,
+            false,
+        )
+        .await
+        .map_err(|e| {
+            error!(error = %e, "token issuance failed");
+            Status::internal(format!("token issuance failed: {e}"))
+        })
+    }
+
+    /// See [`crate::signing_keys::verify`].
+    async fn verify(&self, token: &str) -> Result<crate::token::TokenClaims, VaultError> {
+        crate::signing_keys::verify(&self.token_manager, self.signing_keys.as_ref(), token).await
     }
 
     /// Require the HTTP admin credentials on the service-account RPCs.
@@ -191,7 +229,9 @@ impl IdentityService for IdentityServiceImpl {
     /// Authenticates a caller using the supplied method and issues a new JWT.
     ///
     /// Supported methods:
-    /// - `TokenAuth`: validates an existing token and re-issues a fresh one.
+    /// - `TokenAuth`: refused. Re-issuing a fresh token for a valid one let a
+    ///   holder renew forever, past the revocation of the API key behind it,
+    ///   and turned a shared-secret (HS256) token into a per-tenant signed one.
     /// - `OidcAuth`: stub — not yet integrated with an OIDC provider.
     /// - `MtlsAuth`: validates a PEM-encoded X.509 client certificate against
     ///   the configured trusted CA and issues a token for the cert principal.
@@ -211,30 +251,10 @@ impl IdentityService for IdentityServiceImpl {
 
         // Resolve (principal_id, policies) from the supplied auth method.
         let (principal_id, policies): (String, Vec<String>) = match method {
-            Method::Token(token_auth) => {
-                if self.is_revoked(&token_auth.token).await {
-                    return Err(Status::unauthenticated("token has been revoked"));
-                }
-
-                let claims = self
-                    .token_manager
-                    .validate_token(&token_auth.token)
-                    .map_err(vault_err_to_status)?;
-
-                // Confirm the token belongs to the requested tenant.
-                if claims.tenant_id != req.tenant_id {
-                    warn!(
-                        principal_id = %claims.sub,
-                        token_tenant = %claims.tenant_id,
-                        request_tenant = %req.tenant_id,
-                        "tenant mismatch during token authentication"
-                    );
-                    return Err(Status::permission_denied(
-                        "token does not belong to the requested tenant",
-                    ));
-                }
-
-                (claims.sub, claims.policies)
+            Method::Token(_) => {
+                return Err(Status::unimplemented(
+                    "token renewal is not supported: authenticate with the original credential",
+                ));
             }
             Method::Oidc(oidc_auth) => {
                 // Require that an OIDC manager is configured; return a clear
@@ -440,14 +460,13 @@ impl IdentityService for IdentityServiceImpl {
                 }
 
                 let (token, expires_at) = self
-                    .token_manager
-                    .issue_token(
+                    .issue(
                         &mtls_principal_id,
                         &result.tenant_id,
                         result.policies.clone(),
                         TOKEN_REISSUE_TTL_SECONDS,
                     )
-                    .map_err(vault_err_to_status)?;
+                    .await?;
 
                 let lease_id = crate::lease_client::try_create_token_lease(
                     &result.tenant_id,
@@ -479,14 +498,13 @@ impl IdentityService for IdentityServiceImpl {
         };
 
         let (new_token, expires_at) = self
-            .token_manager
-            .issue_token(
+            .issue(
                 &principal_id,
                 &req.tenant_id,
                 policies.clone(),
                 TOKEN_REISSUE_TTL_SECONDS,
             )
-            .map_err(vault_err_to_status)?;
+            .await?;
 
         let lease_id = crate::lease_client::try_create_token_lease(
             &req.tenant_id,
@@ -543,7 +561,7 @@ impl IdentityService for IdentityServiceImpl {
             }));
         }
 
-        match self.token_manager.validate_token(&req.token) {
+        match self.verify(&req.token).await {
             Ok(claims) => Ok(Response::new(ValidateTokenResponse {
                 valid: true,
                 principal_id: claims.sub,
@@ -584,15 +602,14 @@ impl IdentityService for IdentityServiceImpl {
         // Decode without verifying: we want the exp/sub/tenant of a token we
         // are about to reject, and refusing to revoke an already-expired or
         // otherwise unverifiable token would be the wrong way round.
-        let (tenant_id, principal_id, expires_at) =
-            match self.token_manager.validate_token(&req.token) {
-                Ok(c) => (c.tenant_id, c.sub, c.exp),
-                Err(_) => (
-                    String::new(),
-                    String::new(),
-                    chrono::Utc::now().timestamp() + 3600,
-                ),
-            };
+        let (tenant_id, principal_id, expires_at) = match self.verify(&req.token).await {
+            Ok(c) => (c.tenant_id, c.sub, c.exp),
+            Err(_) => (
+                String::new(),
+                String::new(),
+                chrono::Utc::now().timestamp() + 3600,
+            ),
+        };
 
         if let Some(pool) = &self.revocation_pool {
             wslvault_storage::revocation_store::revoke(
@@ -715,13 +732,14 @@ impl IdentityService for IdentityServiceImpl {
             created_at: Utc::now(),
         };
 
+        // Issue first: a refused token must not leave a principal behind, and
+        // a token that is never returned to anyone is harmless.
+        let (token, _expires_at) = self
+            .issue(&principal_id, &req.tenant_id, req.policies, ttl_seconds)
+            .await?;
+
         self.store
             .create_principal(record)
-            .map_err(vault_err_to_status)?;
-
-        let (token, _expires_at) = self
-            .token_manager
-            .issue_token(&principal_id, &req.tenant_id, req.policies, ttl_seconds)
             .map_err(vault_err_to_status)?;
 
         let lease_id = crate::lease_client::try_create_token_lease(
@@ -801,15 +819,27 @@ mod tests {
         .with_admin_auth(AdminAuth::new(
             TokenManager::new(SECRET),
             None,
-            DEFAULT_ADMIN_POLICY,
+            TEST_ADMIN_POLICY,
         ))
     }
 
+    /// A gate policy other than the platform one, so the shared-secret tokens
+    /// these tests mint are not refused for carrying it.
+    const TEST_ADMIN_POLICY: &str = "ops:admin";
+
     fn create_req(tenant: &str, bearer: Option<&str>) -> Request<CreateServiceAccountRequest> {
+        create_req_with(tenant, bearer, "read")
+    }
+
+    fn create_req_with(
+        tenant: &str,
+        bearer: Option<&str>,
+        policy: &str,
+    ) -> Request<CreateServiceAccountRequest> {
         let mut req = Request::new(CreateServiceAccountRequest {
             tenant_id: tenant.into(),
             name: "ci".into(),
-            policies: vec![DEFAULT_ADMIN_POLICY.into()],
+            policies: vec![policy.into()],
             ttl_seconds: 60,
         });
         if let Some(t) = bearer {
@@ -821,9 +851,63 @@ mod tests {
 
     fn admin_token(tenant: &str) -> String {
         TokenManager::new(SECRET)
-            .issue_token("ops", tenant, vec![DEFAULT_ADMIN_POLICY.into()], 3600)
+            .issue_token("ops", tenant, vec![TEST_ADMIN_POLICY.into()], 3600)
             .unwrap()
             .0
+    }
+
+    /// Every service holds the shared secret, so a platform-admin token under
+    /// it is a forgery and the gate must not accept it.
+    #[tokio::test]
+    async fn a_shared_secret_platform_admin_token_is_refused() {
+        let gated = svc().with_admin_auth(AdminAuth::new(
+            TokenManager::new(SECRET),
+            None,
+            DEFAULT_ADMIN_POLICY,
+        ));
+        let forged = TokenManager::new(SECRET)
+            .issue_token("ops", "t1", vec![DEFAULT_ADMIN_POLICY.into()], 3600)
+            .unwrap()
+            .0;
+        let err = gated
+            .create_service_account(create_req("t1", Some(&forged)))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Unauthenticated);
+    }
+
+    /// Without per-tenant keys a platform-admin service account could only be
+    /// minted under the shared secret, which verifiers refuse.
+    #[tokio::test]
+    async fn a_platform_admin_account_needs_per_tenant_keys() {
+        let svc = svc();
+        let err = svc
+            .create_service_account(create_req_with(
+                "t1",
+                Some(&admin_token("t1")),
+                DEFAULT_ADMIN_POLICY,
+            ))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+        assert!(
+            svc.store.list_principals("t1").unwrap().is_empty(),
+            "no account may be stored when its token could not be issued"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_token_cannot_be_renewed() {
+        let err = svc()
+            .authenticate(Request::new(AuthenticateRequest {
+                tenant_id: "t1".into(),
+                method: Some(Method::Token(crate::proto::TokenAuth {
+                    token: admin_token("t1"),
+                })),
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Unimplemented);
     }
 
     #[tokio::test]
