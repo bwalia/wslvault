@@ -641,6 +641,14 @@ spec:
       ports:
         - port: {{ .Values.auditService.grpcPort }}
           protocol: TCP
+    # Wrapped transit keys live in PostgreSQL
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: postgresql
+      ports:
+        - port: 5432
+          protocol: TCP
 {{- end }}
 
 {{/*

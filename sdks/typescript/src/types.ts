@@ -145,10 +145,6 @@ export interface TransitVerifyResponse {
   valid: boolean;
 }
 
-export interface TransitHashResponse {
-  hash: string;
-}
-
 export interface TransitHmacResponse {
   hmac: string;
 }

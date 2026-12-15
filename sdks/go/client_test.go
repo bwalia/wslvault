@@ -2,6 +2,7 @@ package wslvault_test
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -41,6 +42,12 @@ func newTestServer(t *testing.T, status int, body interface{}) (*httptest.Server
 		t.Fatalf("NewClient: %v", err)
 	}
 	return srv, client
+}
+
+// b64JSON encodes v the way the server returns secret data: base64(JSON).
+func b64JSON(v interface{}) string {
+	b, _ := json.Marshal(v)
+	return base64.StdEncoding.EncodeToString(b)
 }
 
 // newHandlerServer creates an httptest.Server driven by a custom handler,
@@ -233,7 +240,7 @@ func TestClient_RetriesOn503(t *testing.T) {
 		// Third attempt succeeds.
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(map[string]interface{}{
-			"data":    map[string]interface{}{"key": "value"},
+			"data":    b64JSON(map[string]interface{}{"key": "value"}),
 			"version": 1,
 		}) //nolint:errcheck
 	}))
@@ -307,6 +314,19 @@ func TestClient_RetriesExhaustedReturnsLastError(t *testing.T) {
 	}
 }
 
+func TestClient_MaxRetriesZeroDisablesRetries(t *testing.T) {
+	calls := 0
+	_, client := newHandlerServer(t, func(w http.ResponseWriter, _ *http.Request) {
+		calls++
+		w.WriteHeader(http.StatusServiceUnavailable)
+	})
+
+	client.Secrets.Get(context.Background(), "path") //nolint:errcheck
+	if calls != 1 {
+		t.Errorf("MaxRetries: 0 made %d HTTP calls, want 1", calls)
+	}
+}
+
 // ---------------------------------------------------------------------------
 // Context cancellation
 // ---------------------------------------------------------------------------
@@ -340,7 +360,7 @@ func TestClient_RespectsContextCancellation(t *testing.T) {
 
 func TestSecretsGet_ParsesResponse(t *testing.T) {
 	payload := map[string]interface{}{
-		"data":       map[string]interface{}{"password": "s3cr3t", "user": "admin"},
+		"data":       b64JSON(map[string]interface{}{"colour": "blue", "user": "admin"}),
 		"version":    3,
 		"created_at": "2024-01-01T00:00:00Z",
 	}
@@ -353,8 +373,8 @@ func TestSecretsGet_ParsesResponse(t *testing.T) {
 	if secret.Version != 3 {
 		t.Errorf("Version = %d, want 3", secret.Version)
 	}
-	if secret.Data["password"] != "s3cr3t" {
-		t.Errorf("Data[password] = %v, want s3cr3t", secret.Data["password"])
+	if secret.Data["colour"] != "blue" {
+		t.Errorf("Data[colour] = %v, want blue", secret.Data["colour"])
 	}
 }
 
@@ -363,7 +383,7 @@ func TestSecretsGet_SendsCorrectPath(t *testing.T) {
 	_, client := newHandlerServer(t, func(w http.ResponseWriter, r *http.Request) {
 		capturedPath = r.URL.Path
 		w.WriteHeader(http.StatusOK)
-		json.NewEncoder(w).Encode(map[string]interface{}{"data": map[string]interface{}{}, "version": 1}) //nolint:errcheck
+		json.NewEncoder(w).Encode(map[string]interface{}{"data": b64JSON(map[string]interface{}{}), "version": 1}) //nolint:errcheck
 	})
 
 	client.Secrets.Get(context.Background(), "prod/database/password") //nolint:errcheck
@@ -395,10 +415,18 @@ func TestSecretsPut_SendsCorrectBodyAndPath(t *testing.T) {
 	if capturedPath != "/v1/secret/data/service/config" {
 		t.Errorf("path = %q, want /v1/secret/data/service/config", capturedPath)
 	}
-	// The body must wrap data under a "data" key.
-	innerData, ok := capturedBody["data"].(map[string]interface{})
+	// The server takes body.data as base64(JSON), not as an object.
+	encoded, ok := capturedBody["data"].(string)
 	if !ok {
-		t.Fatalf("expected body.data to be an object, got %T", capturedBody["data"])
+		t.Fatalf("expected body.data to be a base64 string, got %T", capturedBody["data"])
+	}
+	plain, err := base64.StdEncoding.DecodeString(encoded)
+	if err != nil {
+		t.Fatalf("body.data is not base64: %v", err)
+	}
+	var innerData map[string]interface{}
+	if err := json.Unmarshal(plain, &innerData); err != nil {
+		t.Fatalf("body.data does not decode to JSON: %v", err)
 	}
 	if innerData["api_key"] != "super-secret" {
 		t.Errorf("body.data.api_key = %v, want super-secret", innerData["api_key"])
@@ -484,6 +512,21 @@ func TestTransitDecrypt_ParsesPlaintext(t *testing.T) {
 	}
 	if resp.Plaintext != "dGVzdA==" {
 		t.Errorf("Plaintext = %q, want dGVzdA==", resp.Plaintext)
+	}
+}
+
+func TestTransitHMAC_SendsDataField(t *testing.T) {
+	var body map[string]string
+	_, client := newHandlerServer(t, func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{"hmac": "vault:v1:ab", "key_version": 1})
+	})
+
+	if _, err := client.Transit.HMAC(context.Background(), "k", "aGk="); err != nil {
+		t.Fatalf("HMAC: %v", err)
+	}
+	if body["data"] != "aGk=" {
+		t.Errorf("body = %v, want data=aGk=", body)
 	}
 }
 
@@ -655,7 +698,7 @@ func TestLoginWithAPIKey_UpdatesClientToken(t *testing.T) {
 		// Capture the auth header from a subsequent request.
 		w.Header().Set("X-Captured-Auth", r.Header.Get("Authorization"))
 		w.WriteHeader(http.StatusOK)
-		json.NewEncoder(w).Encode(map[string]interface{}{"data": map[string]interface{}{}, "version": 1}) //nolint:errcheck
+		json.NewEncoder(w).Encode(map[string]interface{}{"data": b64JSON(map[string]interface{}{}), "version": 1}) //nolint:errcheck
 	}))
 	t.Cleanup(srv.Close)
 
@@ -706,11 +749,9 @@ func TestPoliciesCreate_SendsRulesBody(t *testing.T) {
 }
 
 func TestPoliciesList_ReturnsAllPolicies(t *testing.T) {
-	_, client := newTestServer(t, http.StatusOK, map[string]interface{}{
-		"policies": []map[string]interface{}{
-			{"name": "admin", "rules": []interface{}{}},
-			{"name": "read-only", "rules": []interface{}{}},
-		},
+	_, client := newTestServer(t, http.StatusOK, []map[string]interface{}{
+		{"name": "admin", "rules": []interface{}{}},
+		{"name": "read-only", "rules": []interface{}{}},
 	})
 
 	resp, err := client.Policies.List(context.Background())
@@ -735,12 +776,18 @@ func TestAuditList_SendsFilterParams(t *testing.T) {
 	})
 
 	_, err := client.Audit.List(context.Background(), &wslvault.AuditQueryFilters{
+		StartTime:    "2025-01-01T00:00:00Z",
+		EndTime:      "2025-01-02T00:00:00Z",
 		ActionFilter: "secret.read",
 		Limit:        50,
 		Offset:       10,
 	})
 	if err != nil {
 		t.Fatalf("List: %v", err)
+	}
+	// audit-service reads the time bounds as `from` / `to`.
+	if !strings.Contains(capturedQuery, "from=2025-01-01") || !strings.Contains(capturedQuery, "to=2025-01-02") {
+		t.Errorf("query %q missing from/to params", capturedQuery)
 	}
 	if !strings.Contains(capturedQuery, "action=secret.read") {
 		t.Errorf("query %q missing action param", capturedQuery)

@@ -20,7 +20,7 @@ describe("SecretsSection", () => {
         path: "/v1/secret/data/prod/db/password",
         status: 200,
         body: {
-          data: { password: "s3cret" },
+          data: Buffer.from(JSON.stringify({ colour: "blue" })).toString("base64"),
           version: 1,
           created_at: "2025-01-01T00:00:00Z",
         },
@@ -30,7 +30,7 @@ describe("SecretsSection", () => {
 
     const client = new WslVaultClient({ endpoint: ENDPOINT, token: TOKEN, maxRetries: 0 });
     const secret = await client.secrets.get("prod/db/password");
-    expect(secret.data.password).toBe("s3cret");
+    expect(secret.data.colour).toBe("blue");
   });
 
   it("puts a secret", async () => {
@@ -45,10 +45,11 @@ describe("SecretsSection", () => {
     restore = r;
 
     const client = new WslVaultClient({ endpoint: ENDPOINT, token: TOKEN, maxRetries: 0 });
-    const resp = await client.secrets.put("prod/db/password", { password: "new-pass" });
+    const resp = await client.secrets.put("prod/db/password", { colour: "green" });
 
     expect(resp.version).toBe(2);
-    expect(calls[0].body).toEqual({ data: { password: "new-pass" } });
+    const sent = (calls[0].body as { data: string }).data;
+    expect(JSON.parse(Buffer.from(sent, "base64").toString())).toEqual({ colour: "green" });
   });
 
   it("deletes secret versions", async () => {

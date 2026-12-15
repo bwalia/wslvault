@@ -33,8 +33,9 @@ func (p *PoliciesClient) Get(ctx context.Context, name string) (*PolicyResponse,
 
 // List returns all policies for the configured tenant.
 func (p *PoliciesClient) List(ctx context.Context) (*PolicyListResponse, error) {
+	// The server returns a bare JSON array, not a {"policies": [...]} envelope.
 	var out PolicyListResponse
-	if err := p.c.do(ctx, "GET", "/v1/policies", requestOptions{expectBody: true}, &out); err != nil {
+	if err := p.c.do(ctx, "GET", "/v1/policies", requestOptions{expectBody: true}, &out.Policies); err != nil {
 		return nil, err
 	}
 	return &out, nil

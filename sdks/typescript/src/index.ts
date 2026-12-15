@@ -64,7 +64,6 @@ export type {
   TenantResponse,
   TransitDecryptResponse,
   TransitEncryptResponse,
-  TransitHashResponse,
   TransitHmacResponse,
   TransitKeyResponse,
   TransitKeyRotateResponse,

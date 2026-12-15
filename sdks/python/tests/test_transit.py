@@ -66,3 +66,13 @@ async def test_rotate_key(client: WslVaultClient, mock_api: respx.MockRouter) ->
 
     resp = await client.transit.rotate_key("my-key")
     assert resp.new_version == 2
+
+
+async def test_hmac_sends_data_field(client: WslVaultClient, mock_api: respx.MockRouter) -> None:
+    route = mock_api.post("/v1/transit/hmac/my-key").respond(
+        200, json={"hmac": "vault:v1:abcd", "key_version": 1}
+    )
+
+    resp = await client.transit.hmac("my-key", "dGVzdA==")
+    assert resp.hmac == "vault:v1:abcd"
+    assert route.calls.last.request.content == b'{"data":"dGVzdA=="}'
