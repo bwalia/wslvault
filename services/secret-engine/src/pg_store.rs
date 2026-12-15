@@ -10,7 +10,6 @@
 use std::collections::HashMap;
 
 use async_trait::async_trait;
-use tracing::warn;
 use wslvault_core::types::secret::{SecretEngine, SecretEnvironment};
 use wslvault_core::types::tenant::TenantId;
 use wslvault_core::VaultError;
@@ -76,12 +75,16 @@ impl PgSecretBackend {
         Self { pool, region_id }
     }
 
-    /// Write a replication event to the outbox table for cross-region sync.
+    /// Write a replication event to the outbox, in the write's own transaction.
     ///
-    /// Best-effort: called after the write commits, and a failure is logged by
-    /// the caller rather than failing a write that already landed.
+    /// It commits or rolls back with the write, so a write is never left
+    /// unannounced, and peers never see the event before the write commits:
+    /// the outbox serves only events from finished transactions (044). The
+    /// event's created_at is the transaction's start, the same now() the
+    /// write stamped on the row, so peers order it by the row's own time.
     async fn emit_replication_event(
         &self,
+        conn: &mut sqlx::PgConnection,
         event_type: &str,
         payload: serde_json::Value,
     ) -> Result<(), VaultError> {
@@ -94,7 +97,7 @@ impl PgSecretBackend {
         .bind(event_type)
         .bind(&self.region_id)
         .bind(payload)
-        .execute(self.pool.inner())
+        .execute(conn)
         .await
         .map_err(|e| VaultError::Database {
             reason: format!("replication event write failed: {}", e),
@@ -232,26 +235,15 @@ impl SecretStoreBackend for PgSecretBackend {
         )
         .await?;
 
-        // Commit before emitting: the event announces a write that has landed,
-        // and emitting from inside the transaction would advertise one that
-        // could still roll back.
-        scope.commit().await?;
-
-        // Emit a replication event so cross-region agents can propagate this write.
-        // This is best-effort: failure to write the event does not fail the write.
         let payload = serde_json::json!({
             "tenant_id": tenant_id,
             "path": path,
             "ciphertext": ciphertext,
             "dek_id": dek_id,
         });
-        if let Err(e) = self.emit_replication_event("secret_upsert", payload).await {
-            warn!(
-                error = %e,
-                path,
-                "failed to emit replication event for secret upsert"
-            );
-        }
+        self.emit_replication_event(scope.conn(), "secret_upsert", payload)
+            .await?;
+        scope.commit().await?;
 
         Ok((secret_id.to_string(), version))
     }
@@ -279,18 +271,14 @@ impl SecretStoreBackend for PgSecretBackend {
         }
 
         let deleted = secret_store::soft_delete_versions(scope.conn(), &meta.id, &targets).await?;
-        scope.commit().await?;
-
-        // Peers already apply secret_delete; nothing emitted it, so a secret
-        // deleted here stayed readable in every other region.
         let payload = serde_json::json!({
             "tenant_id": tenant_id,
             "path": path,
             "versions": targets,
         });
-        if let Err(e) = self.emit_replication_event("secret_delete", payload).await {
-            warn!(error = %e, path, "failed to emit replication event for secret delete");
-        }
+        self.emit_replication_event(scope.conn(), "secret_delete", payload)
+            .await?;
+        scope.commit().await?;
         Ok(deleted)
     }
 
@@ -329,17 +317,14 @@ impl SecretStoreBackend for PgSecretBackend {
         }
 
         let destroyed = secret_store::destroy_versions(scope.conn(), &meta.id, &targets).await?;
-        scope.commit().await?;
-
-        // As for delete: without this, destroyed ciphertext lived on in peers.
         let payload = serde_json::json!({
             "tenant_id": tenant_id,
             "path": path,
             "versions": targets,
         });
-        if let Err(e) = self.emit_replication_event("secret_destroy", payload).await {
-            warn!(error = %e, path, "failed to emit replication event for secret destroy");
-        }
+        self.emit_replication_event(scope.conn(), "secret_destroy", payload)
+            .await?;
+        scope.commit().await?;
         Ok(destroyed)
     }
 

@@ -147,19 +147,30 @@ async fn apply_secret_upsert(
         serde_json::from_value(event.vector_clock.clone()).unwrap_or_default();
 
     // Check if the secret already exists locally.
-    let local_meta: Option<(chrono::DateTime<chrono::Utc>, serde_json::Value)> = sqlx::query_as(
+    let local_meta: Option<(
+        chrono::DateTime<chrono::Utc>,
+        serde_json::Value,
+        Option<String>,
+    )> = sqlx::query_as(
         r#"
-        SELECT updated_at, vector_clock
-        FROM shared.secrets
-        WHERE tenant_id = $1::uuid AND path = $2
-        "#,
+            SELECT updated_at, vector_clock, origin_region
+            FROM shared.secrets
+            WHERE tenant_id = $1::uuid AND path = $2
+            "#,
     )
     .bind(tenant_id)
     .bind(path)
     .fetch_optional(&mut *pool)
     .await?;
 
-    if let Some((local_ts, local_vc_json)) = local_meta {
+    if let Some((local_ts, local_vc_json, origin)) = local_meta {
+        // This very write, delivered again (a re-delivered page or a parked
+        // retry). Every apply adds a version, so applying it twice would too.
+        if local_ts == remote_updated_at && origin.as_deref() == Some(&event.source_region) {
+            debug!(path, "secret_upsert already applied");
+            return Ok(());
+        }
+
         let local_vc: HashMap<String, i64> =
             serde_json::from_value(local_vc_json).unwrap_or_default();
 
@@ -203,6 +214,11 @@ async fn apply_secret_upsert(
         }
     }
 
+    // Keep updated_at as the origin wrote it (046), and the write unannounced.
+    sqlx::query("SET LOCAL app.replication_agent = 'true'")
+        .execute(&mut *pool)
+        .await?;
+
     // Apply the remote secret version using the vault_upsert_secret function.
     // We bypass CAS here since this is a replicated write.
     sqlx::query(
@@ -219,11 +235,12 @@ async fn apply_secret_upsert(
     .execute(&mut *pool)
     .await?;
 
-    // Update origin_region and vector_clock on the secret.
+    // Stamp the row with the origin's write time, which vault_upsert_secret
+    // set to now(): the next write from the origin is ordered against it.
     sqlx::query(
         r#"
         UPDATE shared.secrets
-        SET origin_region = $1, vector_clock = $2
+        SET origin_region = $1, vector_clock = $2, updated_at = $5
         WHERE tenant_id = $3::uuid AND path = $4
         "#,
     )
@@ -231,6 +248,7 @@ async fn apply_secret_upsert(
     .bind(&event.vector_clock)
     .bind(tenant_id)
     .bind(path)
+    .bind(remote_updated_at)
     .execute(&mut *pool)
     .await?;
 
@@ -957,6 +975,26 @@ async fn apply_tenant_update(
             .fetch_optional(&mut *pool)
             .await?;
 
+    // Prevent the DB trigger from emitting a new outbox event for this
+    // replication-originated write (see 015_replication_event_triggers.sql).
+    sqlx::query("SET LOCAL app.replication_agent = 'true'")
+        .execute(&mut *pool)
+        .await?;
+
+    // A deletion is never undone by a peer, and applies even from an event
+    // older than a local edit: nothing in the product restores a tenant, so a
+    // peer's copy without it has only not heard of it yet.
+    if deleted_at.is_some() {
+        sqlx::query(
+            "UPDATE system.tenants SET deleted_at = $2
+             WHERE id = $1::uuid AND deleted_at IS NULL",
+        )
+        .bind(tenant_id)
+        .bind(deleted_at)
+        .execute(&mut *pool)
+        .await?;
+    }
+
     if let Some((local_ts,)) = local_updated_at {
         if local_ts > remote_updated_at {
             debug!(
@@ -966,12 +1004,6 @@ async fn apply_tenant_update(
             return Ok(());
         }
     }
-
-    // Prevent the DB trigger from emitting a new outbox event for this
-    // replication-originated write (see 015_replication_event_triggers.sql).
-    sqlx::query("SET LOCAL app.replication_agent = 'true'")
-        .execute(&mut *pool)
-        .await?;
 
     // Upsert the tenant.  If the row already exists and the local `updated_at`
     // is newer, the WHERE clause on the DO UPDATE ensures it is a no-op.
@@ -987,7 +1019,7 @@ async fn apply_tenant_update(
                 tier         = EXCLUDED.tier,
                 root_key_id  = EXCLUDED.root_key_id,
                 updated_at   = EXCLUDED.updated_at,
-                deleted_at   = EXCLUDED.deleted_at
+                deleted_at   = COALESCE(system.tenants.deleted_at, EXCLUDED.deleted_at)
         WHERE system.tenants.updated_at <= EXCLUDED.updated_at
         "#,
     )
@@ -1112,6 +1144,103 @@ mod tests {
 
     /// A local policy delete emits `policy_delete`; applying a peer's
     /// `policy_delete` removes the policy and emits nothing back.
+    #[tokio::test]
+    async fn a_peers_writes_keep_their_order() {
+        let Ok(url) = std::env::var("DATABASE_URL") else {
+            return;
+        };
+        let pool = DbPool::connect(&wslvault_core::config::DatabaseConfig {
+            url,
+            ..Default::default()
+        })
+        .await
+        .expect("DATABASE_URL is set but unreachable");
+        let db = pool.inner();
+        let tenant = uuid::Uuid::now_v7();
+        let slug = format!("repl-order-{tenant}");
+        sqlx::query(
+            "INSERT INTO system.tenants (id, slug, display_name, tier, root_key_id)
+             VALUES ($1, $2, 'replication test', 'shared', 'test')",
+        )
+        .bind(tenant)
+        .bind(&slug)
+        .execute(db)
+        .await
+        .unwrap();
+        let pool = &pool;
+        let apply = move |event: ReplicationEvent| async move {
+            apply_event(pool, &event, "lww", "here").await.unwrap();
+        };
+        let event = |event_type: &str, payload, created_at| ReplicationEvent {
+            id: uuid::Uuid::now_v7(),
+            event_type: event_type.into(),
+            source_region: "peer".into(),
+            payload,
+            vector_clock: serde_json::json!({}),
+            created_at,
+            txid: None,
+            seq: None,
+        };
+        let now = chrono::Utc::now();
+        let write = |ciphertext: &str, at| {
+            event(
+                "secret_upsert",
+                serde_json::json!({
+                    "tenant_id": tenant.to_string(), "path": "app/db",
+                    "ciphertext": ciphertext, "dek_id": "dek-test",
+                }),
+                at,
+            )
+        };
+
+        // Two writes the peer made a few seconds apart, both applied after
+        // the second: the first's apply time must not shadow the second.
+        let second = write("two", now - chrono::Duration::seconds(5));
+        apply(write("one", now - chrono::Duration::seconds(10))).await;
+        apply(second.clone()).await;
+        // The second delivered again adds no version.
+        apply(second.clone()).await;
+        let (version, updated_at, ciphertext): (i32, chrono::DateTime<chrono::Utc>, String) =
+            sqlx::query_as(
+                "SELECT s.current_version, s.updated_at, v.ciphertext
+                 FROM shared.secrets s
+                 JOIN shared.secret_versions v
+                   ON v.secret_id = s.id AND v.version = s.current_version
+                 WHERE s.tenant_id = $1 AND s.path = 'app/db'",
+            )
+            .bind(tenant)
+            .fetch_one(db)
+            .await
+            .unwrap();
+        assert_eq!(
+            (version, updated_at, ciphertext.as_str()),
+            (2, second.created_at, "two")
+        );
+
+        // A tenant deletion applies even from an event older than the local
+        // row, and a newer copy without it does not undo it.
+        let tenant_update = |deleted_at: Option<chrono::DateTime<chrono::Utc>>, at| {
+            event(
+                "tenant_update",
+                serde_json::json!({
+                    "id": tenant.to_string(), "slug": slug, "display_name": "replication test",
+                    "tier": "shared", "root_key_id": "test", "deleted_at": deleted_at,
+                }),
+                at,
+            )
+        };
+        let long_ago = now - chrono::Duration::minutes(10);
+        apply(tenant_update(Some(long_ago), long_ago)).await;
+        apply(tenant_update(None, now + chrono::Duration::seconds(1))).await;
+        let deleted_at: Option<chrono::DateTime<chrono::Utc>> =
+            sqlx::query_scalar("SELECT deleted_at FROM system.tenants WHERE id = $1")
+                .bind(tenant)
+                .fetch_one(db)
+                .await
+                .unwrap();
+        assert_eq!(deleted_at, Some(long_ago));
+    }
+
     #[tokio::test]
     async fn policy_deletes_replicate_without_echoing() {
         let Ok(url) = std::env::var("DATABASE_URL") else {
