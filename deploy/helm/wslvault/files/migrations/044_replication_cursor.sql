@@ -31,7 +31,8 @@
 --   (txid, seq) is the order transactions first wrote, not the order they
 --   committed, so an event can arrive before one it depends on (a policy
 --   before its tenant). A peer that cannot apply an event parks it in
---   replication_parked, retries it every 30 s, and carries on.
+--   replication_parked, with every later event for the same entity behind it,
+--   retries it with backoff, and carries on with everything else.
 --
 --   Events that already exist take txid 1, below every real transaction id,
 --   numbered in created_at order and, within a transaction, insertion order:
@@ -41,9 +42,21 @@
 --
 --   region_sequences keeps the old offset (`sequence`), frozen once a peer
 --   serves positions, so rolling either side back replays rather than skips.
---   halted_reason stops replication from a peer whose position the peer does
---   not recognise (its database was restored) until an operator resets it.
+--   A peer checks it still holds the last event a reader had from it
+--   (cursor_event_id). If not (its database was restored, or it failed over
+--   and lost its last commits), its transaction ids may be reused below the
+--   reader's position, and halted_reason stops replication from it until an
+--   operator resets the cursor.
+--
+--   After restoring a database logically (pg_dump), its events keep the old
+--   cluster's transaction ids, which the new one has not reached: run
+--   `UPDATE system.replication_events SET txid = '1'` there before it serves
+--   peers, then reset the peers' cursors to replay it.
 
+-- The backfill below holds the outbox's lock while it renumbers every event,
+-- and outbox writes (secret writes among them) wait for it. Check the size
+-- first: SELECT count(*) FROM system.replication_events.
+--
 -- Queue behind a long transaction for at most this long, rather than block
 -- every outbox write behind the queued lock. The migration job retries.
 SET lock_timeout = '10s';
@@ -81,15 +94,22 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_replication_events_cursor
     ON system.replication_events (txid, seq);
 
 ALTER TABLE system.region_sequences
-    ADD COLUMN IF NOT EXISTS cursor_txid   xid8,
-    ADD COLUMN IF NOT EXISTS cursor_seq    bigint,
-    ADD COLUMN IF NOT EXISTS halted_reason text;
+    ADD COLUMN IF NOT EXISTS cursor_txid     xid8,
+    ADD COLUMN IF NOT EXISTS cursor_seq      bigint,
+    ADD COLUMN IF NOT EXISTS cursor_event_id uuid,
+    ADD COLUMN IF NOT EXISTS halted_reason   text;
 
--- Events from a peer that failed to apply, retried until they do. Delete a
--- row to give up on an event.
+-- Events from a peer kept to apply later: ones that failed, and the later
+-- events for the same entity, which wait behind them. Delete a row to give up
+-- on an event.
 CREATE TABLE IF NOT EXISTS system.replication_parked (
     peer_region     text        NOT NULL,
     event_id        uuid        NOT NULL,
+    -- What the event writes (a secret, policy, key, tenant, DEK); one
+    -- entity's events apply in the order the peer wrote them.
+    entity          text        NOT NULL,
+    txid            bigint,
+    seq             bigint,
     event           jsonb       NOT NULL,
     error           text        NOT NULL,
     attempts        integer     NOT NULL DEFAULT 1,
@@ -97,3 +117,5 @@ CREATE TABLE IF NOT EXISTS system.replication_parked (
     last_attempt_at timestamptz NOT NULL DEFAULT now(),
     PRIMARY KEY (peer_region, event_id)
 );
+CREATE INDEX IF NOT EXISTS idx_replication_parked_entity
+    ON system.replication_parked (peer_region, entity, txid, seq, parked_at);

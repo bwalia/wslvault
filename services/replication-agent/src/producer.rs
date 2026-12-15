@@ -21,6 +21,8 @@ pub struct EventsQuery {
     /// The position of the last event the peer applied.
     pub after_txid: Option<i64>,
     pub after_event_seq: Option<i64>,
+    /// That event's id, which must still be in this outbox.
+    pub after_event_id: Option<uuid::Uuid>,
     /// The pre-044 cursor: how many events the peer has received. Served by
     /// the old query, unless `cursor=v2` asks for it to be turned into a
     /// position first.
@@ -58,6 +60,32 @@ pub async fn get_events_handler(
     let offset = q.after_seq.unwrap_or(0).max(0);
     let db = pool.inner();
 
+    // The last event the peer read from here must still be here. If not, this
+    // database was restored, or failed over and lost its last commits, and its
+    // transaction ids may be reused below the peer's position: serving from
+    // there could skip events, so say so instead.
+    if let (Some(txid), Some(seq), Some(id)) = (q.after_txid, q.after_event_seq, q.after_event_id) {
+        let held: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM system.replication_events
+                            WHERE txid = $1::bigint::text::xid8 AND seq = $2 AND id = $3)",
+        )
+        .bind(txid)
+        .bind(seq)
+        .bind(id)
+        .fetch_one(db)
+        .await
+        .map_err(|e| internal("check the replication position", e))?;
+        if !held {
+            let msg = format!(
+                "event {id} at position ({txid}, {seq}) is not in this outbox: was this \
+                 database restored, or did it fail over? Reset the peer's cursor in \
+                 system.region_sequences to replay"
+            );
+            error!(peer = region, "{msg}");
+            return Err((StatusCode::CONFLICT, msg));
+        }
+    }
+
     let rows: Result<Vec<Row>, sqlx::Error> = match (q.after_txid, q.after_event_seq) {
         (Some(txid), Some(seq)) => {
             sqlx::query_as(&format!(
@@ -65,7 +93,7 @@ pub async fn get_events_handler(
                  WHERE source_region <> $1
                    AND (txid, seq) > ($2::bigint::text::xid8, $3)
                    AND txid < pg_snapshot_xmin(pg_current_snapshot())
-                 ORDER BY txid, seq
+                 ORDER BY replication_events.txid, replication_events.seq
                  LIMIT $4"
             ))
             .bind(region)
@@ -91,7 +119,7 @@ pub async fn get_events_handler(
                            '-infinity')
                        ORDER BY txid, seq LIMIT 1)
                    AND txid < pg_snapshot_xmin(pg_current_snapshot())
-                 ORDER BY txid, seq
+                 ORDER BY replication_events.txid, replication_events.seq
                  LIMIT $3"
             ))
             .bind(region)
@@ -135,27 +163,6 @@ pub async fn get_events_handler(
         .await
         .map_err(|e| internal("measure the held-back outbox", e))?;
         crate::metrics::OUTBOX_HELD_SECONDS.set(held.unwrap_or(0.0).max(0.0));
-    }
-
-    // A position this database has never assigned comes from another history:
-    // it was restored into a new cluster, and its transaction ids restarted
-    // below what the peer holds. Every page would be empty, so say so.
-    if let (true, Some(txid)) = (rows.is_empty(), q.after_txid) {
-        let ahead: bool = sqlx::query_scalar(
-            "SELECT $1::bigint::text::xid8 >= pg_snapshot_xmax(pg_current_snapshot())",
-        )
-        .bind(txid)
-        .fetch_one(db)
-        .await
-        .map_err(|e| internal("check the replication position", e))?;
-        if ahead {
-            let msg = format!(
-                "position txid {txid} is ahead of this database: was it restored into a \
-                 new cluster? Reset the peer's cursor in system.region_sequences"
-            );
-            error!(peer = region, "{msg}");
-            return Err((StatusCode::CONFLICT, msg));
-        }
     }
 
     Ok(Json(
@@ -271,24 +278,35 @@ mod tests {
         assert_eq!(served, ["slow", "fast"]);
     }
 
-    /// A position from a database's earlier history is refused, not answered
-    /// with an empty page forever.
+    /// A position whose event this outbox no longer holds (a restore, or a
+    /// failover that lost commits) is refused, not served from.
     #[tokio::test]
     async fn a_position_from_another_history_is_refused() {
         let Some(pool) = pool().await else {
             return;
         };
-        let refused = get_events_handler(
-            State(pool),
-            Query(EventsQuery {
-                source_region: Some("peer".into()),
-                after_txid: Some(i64::MAX / 2),
-                after_event_seq: Some(0),
-                ..Default::default()
-            }),
+        let (txid, seq, id): (i64, i64, uuid::Uuid) = sqlx::query_as(
+            "INSERT INTO system.replication_events (event_type, source_region, payload)
+             VALUES ('region_failover', 'here', '{}')
+             RETURNING txid::text::bigint, seq, id",
         )
+        .fetch_one(pool.inner())
         .await
-        .unwrap_err();
+        .unwrap();
+        let ask = |id| {
+            get_events_handler(
+                State(pool.clone()),
+                Query(EventsQuery {
+                    source_region: Some("peer".into()),
+                    after_txid: Some(txid),
+                    after_event_seq: Some(seq),
+                    after_event_id: Some(id),
+                    ..Default::default()
+                }),
+            )
+        };
+        assert!(ask(id).await.is_ok());
+        let refused = ask(uuid::Uuid::now_v7()).await.unwrap_err();
         assert_eq!(refused.0, StatusCode::CONFLICT);
     }
 }

@@ -71,16 +71,17 @@ struct Cursor {
     /// Frozen once the peer serves positions, so rolling either side back
     /// replays from there rather than skipping.
     offset: i64,
-    /// The position (`txid`, `seq`) of the last event handled, once the peer
-    /// serves positions (044_replication_cursor.sql).
-    position: Option<(i64, i64)>,
+    /// The last event handled, once the peer serves positions
+    /// (044_replication_cursor.sql): its (`txid`, `seq`) and its id, which the
+    /// peer checks it still holds.
+    position: Option<(i64, i64, uuid::Uuid)>,
 }
 
 impl Cursor {
     fn query(&self) -> String {
         match self.position {
-            Some((txid, seq)) => format!(
-                "after_seq={}&after_txid={txid}&after_event_seq={seq}",
+            Some((txid, seq, id)) => format!(
+                "after_seq={}&after_txid={txid}&after_event_seq={seq}&after_event_id={id}",
                 self.offset
             ),
             // Ask an upgraded peer to turn the offset into a position. A peer
@@ -95,10 +96,11 @@ impl Cursor {
             Some(ReplicationEvent {
                 txid: Some(txid),
                 seq: Some(seq),
+                id,
                 ..
             }) => Cursor {
                 offset: self.offset,
-                position: Some((*txid, *seq)),
+                position: Some((*txid, *seq, *id)),
             },
             Some(_) => Cursor {
                 offset: self.offset + page.len() as i64,
@@ -109,8 +111,52 @@ impl Cursor {
     }
 }
 
+/// What an event writes. Events that write the same thing apply in the order
+/// the peer wrote them: one is never applied while an earlier one waits.
+fn entity(event: &ReplicationEvent) -> String {
+    let field = |k: &str| event.payload[k].as_str().unwrap_or_default();
+    match event.event_type.as_str() {
+        "secret_upsert" | "secret_delete" | "secret_destroy" => {
+            format!("secret:{}:{}", field("tenant_id"), field("path"))
+        }
+        "policy_update" | "policy_delete" => {
+            format!("policy:{}:{}", field("tenant_id"), field("name"))
+        }
+        "api_key_upsert" => format!("api_key:{}", field("id")),
+        "tenant_update" => format!("tenant:{}", field("id")),
+        "dek_upsert" => format!("dek:{}", field("key_id")),
+        // Region and key events: one stream each.
+        other => other.to_string(),
+    }
+}
+
 /// Fetch events from a single peer and apply them locally.
 async fn fetch_and_apply_events(
+    client: &reqwest::Client,
+    pool: &DbPool,
+    peer: &crate::config::PeerEndpoint,
+    config: &ReplicationAgentConfig,
+) -> anyhow::Result<usize> {
+    // One agent at a time works a peer's stream: a deposed leader finishing a
+    // page must not interleave with the new one. The lock belongs to this
+    // transaction, which writes nothing, and goes with it however this ends.
+    let mut lock = pool.inner().begin().await?;
+    let ours: bool = sqlx::query_scalar(
+        "SELECT pg_try_advisory_xact_lock(hashtext('wslvault:replication:' || $1))",
+    )
+    .bind(&peer.region_id)
+    .fetch_one(&mut *lock)
+    .await?;
+    if !ours {
+        debug!(peer = %peer.region_id, "another agent is replicating from this peer");
+        return Ok(0);
+    }
+    let result = poll_peer(client, pool, peer, config).await;
+    lock.rollback().await?;
+    result
+}
+
+async fn poll_peer(
     client: &reqwest::Client,
     pool: &DbPool,
     peer: &crate::config::PeerEndpoint,
@@ -125,7 +171,7 @@ async fn fetch_and_apply_events(
     }
     halted_gauge.set(0.0);
 
-    retry_parked(pool, peer, config).await?;
+    let mut waiting = retry_parked(pool, peer, config).await?;
 
     let url = format!(
         "{}/v1/replication/events?source_region={}&{}&limit={}",
@@ -142,10 +188,10 @@ async fn fetch_and_apply_events(
     let resp = req.send().await?;
     let status = resp.status();
     if status == reqwest::StatusCode::CONFLICT {
-        // The peer has never assigned our position: its database was
-        // restored. Carrying on once its transaction ids catch up would skip
-        // everything in between, so stop until an operator says where to
-        // resume.
+        // The peer no longer holds the last event we read from it: its
+        // database was restored, or it failed over and lost its last commits.
+        // Its transaction ids may be reused below our position, so carrying on
+        // could skip events. Stop until an operator resets the cursor.
         let reason = match resp.text().await {
             Ok(body) if !body.is_empty() => body,
             _ => format!("peer refused our position ({status})"),
@@ -161,9 +207,9 @@ async fn fetch_and_apply_events(
         error!(
             peer_region = %peer.region_id,
             reason,
-            "halted replication from this peer. To resume, set its cursor_txid and \
-             cursor_seq in system.region_sequences (both NULL to start from its \
-             `sequence` offset) and clear halted_reason"
+            "halted replication from this peer. To replay its outbox, set sequence to 0, \
+             and cursor_txid, cursor_seq, cursor_event_id and halted_reason to NULL, in \
+             its row of system.region_sequences"
         );
         return Ok(0);
     }
@@ -185,9 +231,15 @@ async fn fetch_and_apply_events(
     // retried, and the stream carries on. Positions follow the order
     // transactions first wrote, not the order they committed, so an event can
     // arrive before one it depends on; parking lets the later one land first.
-    // If parking itself fails the page is not marked read, and it is fetched
-    // and applied again next poll.
+    // Later events for the same entity are parked behind it, so a late retry
+    // never lands on top of a newer write. If parking itself fails the page is
+    // not marked read, and it is fetched and applied again next poll.
     for event in &events {
+        let entity = entity(event);
+        if waiting.contains(&entity) {
+            park(pool, &peer.region_id, event, &entity, None).await?;
+            continue;
+        }
         match applier::apply_event(pool, event, &config.conflict_strategy, &config.local_region)
             .await
         {
@@ -200,15 +252,17 @@ async fn fetch_and_apply_events(
                 crate::metrics::EVENTS_APPLIED
                     .with_label_values(&[peer.region_id.as_str(), "failed"])
                     .inc();
-                park(pool, &peer.region_id, event, &e).await?;
+                park(pool, &peer.region_id, event, &entity, Some(&e)).await?;
                 error!(
                     peer_region = %peer.region_id,
                     event_id = %event.id,
                     event_type = %event.event_type,
                     error = %e,
                     "replication event did not apply; parked in system.replication_parked \
-                     and retried every 30 s. Delete its row there to give up on it"
+                     with later events for the same entity, and retried with backoff. \
+                     Delete its row there to give up on it"
                 );
+                waiting.insert(entity);
             }
         }
     }
@@ -233,80 +287,6 @@ async fn fetch_and_apply_events(
         save_cursor(pool, &peer.region_id, cursor.advance(&events)).await?;
     }
 
-    Ok(events.len())
-}
-
-/// Keep an event that did not apply, to retry it.
-async fn park(
-    pool: &DbPool,
-    peer_region: &str,
-    event: &ReplicationEvent,
-    error: &anyhow::Error,
-) -> anyhow::Result<()> {
-    sqlx::query(
-        r#"
-        INSERT INTO system.replication_parked (peer_region, event_id, event, error)
-        VALUES ($1, $2, $3, $4)
-        ON CONFLICT (peer_region, event_id) DO UPDATE SET
-            attempts        = system.replication_parked.attempts + 1,
-            error           = EXCLUDED.error,
-            last_attempt_at = now()
-        "#,
-    )
-    .bind(peer_region)
-    .bind(event.id)
-    .bind(serde_json::to_value(event)?)
-    .bind(format!("{error:#}"))
-    .execute(pool.inner())
-    .await?;
-    Ok(())
-}
-
-/// Retry this peer's parked events, in the order they were parked, at most
-/// every 30 s each. An event that applies is removed.
-async fn retry_parked(
-    pool: &DbPool,
-    peer: &crate::config::PeerEndpoint,
-    config: &ReplicationAgentConfig,
-) -> anyhow::Result<()> {
-    let due: Vec<(uuid::Uuid, serde_json::Value)> = sqlx::query_as(
-        "SELECT event_id, event FROM system.replication_parked
-         WHERE peer_region = $1 AND last_attempt_at < now() - interval '30 seconds'
-         ORDER BY parked_at
-         LIMIT 100",
-    )
-    .bind(&peer.region_id)
-    .fetch_all(pool.inner())
-    .await?;
-
-    for (event_id, event) in due {
-        let event: ReplicationEvent = serde_json::from_value(event)?;
-        match applier::apply_event(
-            pool,
-            &event,
-            &config.conflict_strategy,
-            &config.local_region,
-        )
-        .await
-        {
-            Ok(()) => {
-                sqlx::query(
-                    "DELETE FROM system.replication_parked
-                     WHERE peer_region = $1 AND event_id = $2",
-                )
-                .bind(&peer.region_id)
-                .bind(event_id)
-                .execute(pool.inner())
-                .await?;
-                info!(peer_region = %peer.region_id, %event_id, "parked replication event applied");
-            }
-            Err(e) => {
-                debug!(peer_region = %peer.region_id, %event_id, error = %e, "parked event still does not apply");
-                park(pool, &peer.region_id, &event, &e).await?;
-            }
-        }
-    }
-
     let parked: i64 =
         sqlx::query_scalar("SELECT count(*) FROM system.replication_parked WHERE peer_region = $1")
             .bind(&peer.region_id)
@@ -315,15 +295,153 @@ async fn retry_parked(
     crate::metrics::PARKED_EVENTS
         .with_label_values(&[peer.region_id.as_str()])
         .set(parked as f64);
+
+    Ok(events.len())
+}
+
+/// Keep an event to apply later: one that failed (`error`), or one waiting
+/// behind an earlier parked event for the same entity.
+async fn park(
+    pool: &DbPool,
+    peer_region: &str,
+    event: &ReplicationEvent,
+    entity: &str,
+    error: Option<&anyhow::Error>,
+) -> anyhow::Result<()> {
+    sqlx::query(
+        r#"
+        INSERT INTO system.replication_parked
+            (peer_region, event_id, entity, txid, seq, event, error, attempts)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+        ON CONFLICT (peer_region, event_id) DO UPDATE SET
+            attempts        = system.replication_parked.attempts + EXCLUDED.attempts,
+            error           = CASE WHEN EXCLUDED.attempts > 0 THEN EXCLUDED.error
+                                   ELSE system.replication_parked.error END,
+            last_attempt_at = CASE WHEN EXCLUDED.attempts > 0 THEN now()
+                                   ELSE system.replication_parked.last_attempt_at END
+        "#,
+    )
+    .bind(peer_region)
+    .bind(event.id)
+    .bind(entity)
+    .bind(event.txid)
+    .bind(event.seq)
+    .bind(serde_json::to_value(event)?)
+    .bind(match error {
+        Some(e) => format!("{e:#}"),
+        None => "waiting for an earlier event for the same entity".to_string(),
+    })
+    .bind(i32::from(error.is_some()))
+    .execute(pool.inner())
+    .await?;
     Ok(())
+}
+
+/// Retry this peer's parked events, each entity's in the order the peer wrote
+/// them, and return the entities that still have events waiting.
+///
+/// An entity's first event is retried with backoff: 30 s after each failed
+/// attempt, times the number of attempts, at most an hour. Once it applies,
+/// the events behind it follow at once.
+async fn retry_parked(
+    pool: &DbPool,
+    peer: &crate::config::PeerEndpoint,
+    config: &ReplicationAgentConfig,
+) -> anyhow::Result<std::collections::HashSet<String>> {
+    // Each parked entity's first event, and whether its retry is due.
+    let heads: Vec<(String, bool)> = sqlx::query_as(
+        "SELECT DISTINCT ON (entity) entity,
+                last_attempt_at < now() - LEAST(attempts, 120) * interval '30 seconds'
+         FROM system.replication_parked
+         WHERE peer_region = $1
+         ORDER BY entity, txid, seq, parked_at",
+    )
+    .bind(&peer.region_id)
+    .fetch_all(pool.inner())
+    .await?;
+
+    let mut waiting = std::collections::HashSet::new();
+    // Bounds the time one poll spends here.
+    let mut budget = 500;
+    for (entity, due) in heads {
+        if !due || budget == 0 {
+            waiting.insert(entity);
+            continue;
+        }
+        loop {
+            let next: Option<(uuid::Uuid, serde_json::Value)> = sqlx::query_as(
+                "SELECT event_id, event FROM system.replication_parked
+                 WHERE peer_region = $1 AND entity = $2
+                 ORDER BY txid, seq, parked_at
+                 LIMIT 1",
+            )
+            .bind(&peer.region_id)
+            .bind(&entity)
+            .fetch_optional(pool.inner())
+            .await?;
+            let Some((event_id, event)) = next else {
+                break;
+            };
+            if budget == 0 {
+                waiting.insert(entity);
+                break;
+            }
+            budget -= 1;
+            let event: ReplicationEvent = match serde_json::from_value(event) {
+                Ok(event) => event,
+                Err(e) => {
+                    error!(
+                        peer_region = %peer.region_id, %event_id, error = %e,
+                        "a parked replication event no longer parses; delete its row in \
+                         system.replication_parked to let its entity's later events apply"
+                    );
+                    waiting.insert(entity);
+                    break;
+                }
+            };
+            match applier::apply_event(
+                pool,
+                &event,
+                &config.conflict_strategy,
+                &config.local_region,
+            )
+            .await
+            {
+                Ok(()) => {
+                    sqlx::query(
+                        "DELETE FROM system.replication_parked
+                         WHERE peer_region = $1 AND event_id = $2",
+                    )
+                    .bind(&peer.region_id)
+                    .bind(event_id)
+                    .execute(pool.inner())
+                    .await?;
+                    info!(peer_region = %peer.region_id, %event_id, "parked replication event applied");
+                }
+                Err(e) => {
+                    debug!(peer_region = %peer.region_id, %event_id, error = %e, "parked event still does not apply");
+                    park(pool, &peer.region_id, &event, &entity, Some(&e)).await?;
+                    waiting.insert(entity);
+                    break;
+                }
+            }
+        }
+    }
+    Ok(waiting)
 }
 
 /// The cursor for a peer, and why replication from it is halted, if it is.
 async fn get_cursor(pool: &DbPool, region_id: &str) -> anyhow::Result<(Cursor, Option<String>)> {
-    // (sequence, cursor_txid, cursor_seq, halted_reason)
-    type Row = (i64, Option<i64>, Option<i64>, Option<String>);
+    // (sequence, cursor_txid, cursor_seq, cursor_event_id, halted_reason)
+    type Row = (
+        i64,
+        Option<i64>,
+        Option<i64>,
+        Option<uuid::Uuid>,
+        Option<String>,
+    );
     let row: Option<Row> = sqlx::query_as(
-        "SELECT sequence, cursor_txid::text::bigint, cursor_seq, halted_reason
+        "SELECT sequence, cursor_txid::text::bigint, cursor_seq, cursor_event_id, halted_reason
          FROM system.region_sequences WHERE region_id = $1",
     )
     .bind(region_id)
@@ -331,10 +449,10 @@ async fn get_cursor(pool: &DbPool, region_id: &str) -> anyhow::Result<(Cursor, O
     .await?;
 
     Ok(match row {
-        Some((offset, txid, seq, halted)) => (
+        Some((offset, txid, seq, id, halted)) => (
             Cursor {
                 offset,
-                position: txid.zip(seq),
+                position: txid.zip(seq).zip(id).map(|((t, s), i)| (t, s, i)),
             },
             halted,
         ),
@@ -346,19 +464,21 @@ async fn save_cursor(pool: &DbPool, region_id: &str, cursor: Cursor) -> anyhow::
     sqlx::query(
         r#"
         INSERT INTO system.region_sequences
-            (region_id, sequence, cursor_txid, cursor_seq, updated_at)
-        VALUES ($1, $2, $3::bigint::text::xid8, $4, now())
+            (region_id, sequence, cursor_txid, cursor_seq, cursor_event_id, updated_at)
+        VALUES ($1, $2, $3::bigint::text::xid8, $4, $5, now())
         ON CONFLICT (region_id) DO UPDATE SET
-            sequence    = EXCLUDED.sequence,
-            cursor_txid = EXCLUDED.cursor_txid,
-            cursor_seq  = EXCLUDED.cursor_seq,
-            updated_at  = now()
+            sequence        = EXCLUDED.sequence,
+            cursor_txid     = EXCLUDED.cursor_txid,
+            cursor_seq      = EXCLUDED.cursor_seq,
+            cursor_event_id = EXCLUDED.cursor_event_id,
+            updated_at      = now()
         "#,
     )
     .bind(region_id)
     .bind(cursor.offset)
     .bind(cursor.position.map(|p| p.0))
     .bind(cursor.position.map(|p| p.1))
+    .bind(cursor.position.map(|p| p.2))
     .execute(pool.inner())
     .await?;
 
@@ -404,29 +524,37 @@ mod tests {
             position: None,
         };
         assert_eq!(fresh.query(), "after_seq=7&cursor=v2");
-        let moved = fresh.advance(&[event(Some((90, 4))), event(Some((91, 5)))]);
+        let last = event(Some((91, 5)));
+        let moved = fresh.advance(&[event(Some((90, 4))), last.clone()]);
         assert_eq!(
             moved,
             Cursor {
                 offset: 7,
-                position: Some((91, 5)),
+                position: Some((91, 5, last.id)),
             },
             "the offset stays put once positions are served, so a rollback replays"
         );
-        assert_eq!(moved.query(), "after_seq=7&after_txid=91&after_event_seq=5");
+        assert_eq!(
+            moved.query(),
+            format!(
+                "after_seq=7&after_txid=91&after_event_seq=5&after_event_id={}",
+                last.id
+            )
+        );
     }
 
     #[test]
     fn a_peer_without_positions_keeps_the_offset_moving() {
+        let id = uuid::Uuid::now_v7();
         let cursor = Cursor {
             offset: 3,
-            position: Some((50, 1)),
+            position: Some((50, 1, id)),
         };
         assert_eq!(
             cursor.advance(&[event(None)]),
             Cursor {
                 offset: 4,
-                position: Some((50, 1)),
+                position: Some((50, 1, id)),
             }
         );
     }
@@ -446,9 +574,10 @@ mod tests {
         assert_eq!((old.txid, old.seq), (None, None));
     }
 
-    /// An event that does not apply is parked and applied later, the stream
-    /// moves past it, and a peer that refuses our position halts replication
-    /// until an operator resets it.
+    /// An event that does not apply is parked and applied later, with the
+    /// later events for the same entity in order behind it; the stream moves
+    /// past them; and a peer that refuses our position halts replication until
+    /// an operator resets it.
     #[tokio::test]
     async fn a_failed_event_is_parked_and_a_refused_position_halts() {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -475,19 +604,24 @@ mod tests {
             .execute(db)
         };
         add_tenant(present).await.unwrap();
-        let policy = |tenant: uuid::Uuid, seq: i64| ReplicationEvent {
-            event_type: "policy_update".into(),
+        let policy = |event_type: &str, tenant: uuid::Uuid, seq: i64| ReplicationEvent {
+            event_type: event_type.into(),
             payload: serde_json::json!({
                 "tenant_id": tenant.to_string(), "name": "parked", "document": {}
             }),
             ..event(Some((100, seq)))
         };
-        let (early, late) = (policy(missing, 1), policy(present, 2));
-        let parked_id = early.id;
+        // The second applies at once. The third, a delete for the same policy
+        // as the first, would apply too, as a no-op, and leave the policy the
+        // first creates on retry: it must wait behind the first instead.
+        let early = policy("policy_update", missing, 1);
+        let late = policy("policy_update", present, 2);
+        let delete = policy("policy_delete", missing, 3);
+        let (parked_id, last) = (early.id, delete.id);
 
-        // A peer that serves both events, then refuses the position after them.
+        // A peer that serves the events, then refuses the position after them.
         let hits = Arc::new(AtomicUsize::new(0));
-        let page = serde_json::to_value([early, late]).unwrap();
+        let page = serde_json::to_value([early, late, delete]).unwrap();
         let app = axum::Router::new().route(
             "/v1/replication/events",
             axum::routing::get({
@@ -521,11 +655,9 @@ mod tests {
         let poll = || fetch_and_apply_events(&client, &pool, &peer, &config);
         let parked = || {
             sqlx::query_scalar::<_, i64>(
-                "SELECT count(*) FROM system.replication_parked
-                 WHERE peer_region = $1 AND event_id = $2",
+                "SELECT count(*) FROM system.replication_parked WHERE peer_region = $1",
             )
             .bind(&peer.region_id)
-            .bind(parked_id)
             .fetch_one(db)
         };
         let applied = |tenant: uuid::Uuid| {
@@ -538,21 +670,30 @@ mod tests {
 
         // The event for a tenant that does not exist yet is parked; the next
         // one applies, and the cursor moves past both.
-        assert_eq!(poll().await.unwrap(), 2);
-        assert_eq!(parked().await.unwrap(), 1);
+        assert_eq!(poll().await.unwrap(), 3);
+        assert_eq!(parked().await.unwrap(), 2);
         assert_eq!(applied(present).await.unwrap(), 1);
+        let attempted: i32 = sqlx::query_scalar(
+            "SELECT attempts FROM system.replication_parked WHERE event_id = $1",
+        )
+        .bind(parked_id)
+        .fetch_one(db)
+        .await
+        .unwrap();
+        assert_eq!(attempted, 1);
         let (cursor, halted) = get_cursor(&pool, &peer.region_id).await.unwrap();
         assert_eq!(
             cursor,
             Cursor {
                 offset: 0,
-                position: Some((100, 2)),
+                position: Some((100, 3, last)),
             }
         );
         assert_eq!(halted, None);
 
-        // Once its tenant exists the parked event applies on retry. Then the
-        // peer refuses the position, and replication from it halts.
+        // Once its tenant exists the parked event applies on retry, and then
+        // the delete behind it. Then the peer refuses the position, and
+        // replication from it halts.
         add_tenant(missing).await.unwrap();
         sqlx::query(
             "UPDATE system.replication_parked SET last_attempt_at = now() - interval '1 minute'
@@ -564,7 +705,7 @@ mod tests {
         .unwrap();
         assert_eq!(poll().await.unwrap(), 0);
         assert_eq!(parked().await.unwrap(), 0);
-        assert_eq!(applied(missing).await.unwrap(), 1);
+        assert_eq!(applied(missing).await.unwrap(), 0, "applied in order");
         let (_, halted) = get_cursor(&pool, &peer.region_id).await.unwrap();
         assert_eq!(halted.as_deref(), Some("restored"));
 
