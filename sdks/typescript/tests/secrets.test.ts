@@ -20,7 +20,7 @@ describe("SecretsSection", () => {
         path: "/v1/secret/data/prod/db/password",
         status: 200,
         body: {
-          data: { password: "s3cret" },
+          data: Buffer.from(JSON.stringify({ password: "s3cret" })).toString("base64"),
           version: 1,
           created_at: "2025-01-01T00:00:00Z",
         },
@@ -48,7 +48,8 @@ describe("SecretsSection", () => {
     const resp = await client.secrets.put("prod/db/password", { password: "new-pass" });
 
     expect(resp.version).toBe(2);
-    expect(calls[0].body).toEqual({ data: { password: "new-pass" } });
+    const sent = (calls[0].body as { data: string }).data;
+    expect(JSON.parse(Buffer.from(sent, "base64").toString())).toEqual({ password: "new-pass" });
   });
 
   it("deletes secret versions", async () => {

@@ -14,6 +14,7 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -345,7 +346,15 @@ impl VaultClient {
     /// Read a secret at the given path.
     pub async fn read_secret(&self, path: &str) -> Result<SecretData, VaultClientError> {
         let url = format!("{}/v1/secret/data/{}", self.config.endpoint, path);
-        self.get(&url).await
+        let mut raw: Value = self.get(&url).await?;
+        // On the wire `data` is base64(JSON object), not an object.
+        let ser = VaultClientError::Serialization;
+        let encoded = raw["data"]
+            .as_str()
+            .ok_or_else(|| ser("secret data is not a base64 string".into()))?;
+        let plain = BASE64.decode(encoded).map_err(|e| ser(e.to_string()))?;
+        raw["data"] = serde_json::from_slice(&plain).map_err(|e| ser(e.to_string()))?;
+        serde_json::from_value(raw).map_err(|e| ser(e.to_string()))
     }
 
     /// Write a secret at the given path.
@@ -355,7 +364,10 @@ impl VaultClient {
         data: Value,
     ) -> Result<WriteResponse, VaultClientError> {
         let url = format!("{}/v1/secret/data/{}", self.config.endpoint, path);
-        let body = serde_json::json!({ "data": data });
+        let plain = serde_json::to_vec(&data)
+            .map_err(|e| VaultClientError::Serialization(e.to_string()))?;
+        // The server takes `data` as base64 of the stored bytes, not as an object.
+        let body = serde_json::json!({ "data": BASE64.encode(plain) });
         self.post(&url, &body).await
     }
 

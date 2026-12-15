@@ -90,6 +90,20 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+// The server stores secret `data` as base64 of the bytes, and every client
+// (UI, CLI, skills) puts base64(JSON object) there. UTF-8 safe in Node 18+
+// and browsers alike, which `btoa(JSON.stringify(...))` alone is not.
+function encodeSecretData(data: Record<string, unknown>): string {
+  let bin = "";
+  for (const b of new TextEncoder().encode(JSON.stringify(data))) bin += String.fromCharCode(b);
+  return btoa(bin);
+}
+
+function decodeSecretData(b64: string): Record<string, unknown> {
+  const bytes = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+  return JSON.parse(new TextDecoder().decode(bytes)) as Record<string, unknown>;
+}
+
 // ---------------------------------------------------------------------------
 // Section base class
 // ---------------------------------------------------------------------------
@@ -118,12 +132,17 @@ class BaseSection {
 class SecretsSection extends BaseSection {
   /** Read a secret at *path*. */
   async get(path: string): Promise<SecretData> {
-    return super.get<SecretData>(`/v1/secret/data/${path}`);
+    const raw = await super.get<Omit<SecretData, "data"> & { data: string }>(
+      `/v1/secret/data/${path}`,
+    );
+    return { ...raw, data: decodeSecretData(raw.data) };
   }
 
   /** Write *data* to a secret at *path*. */
   async put(path: string, data: Record<string, unknown>): Promise<WriteResponse> {
-    return this.post<WriteResponse>(`/v1/secret/data/${path}`, { data });
+    return this.post<WriteResponse>(`/v1/secret/data/${path}`, {
+      data: encodeSecretData(data),
+    });
   }
 
   /** Soft-delete specific *versions* of a secret (or pass an empty array for all). */

@@ -33,6 +33,8 @@ doubling each attempt and capped at 10 s.
 from __future__ import annotations
 
 import asyncio
+import base64
+import json as _json
 import logging
 from typing import Any, Optional, Type, TypeVar
 
@@ -117,11 +119,14 @@ class _SecretsSection(_BaseSection):
     async def get(self, path: str) -> SecretData:
         """Read a secret at *path*."""
         data = await self._get(f"/v1/secret/data/{path}")
+        # On the wire `data` is base64(JSON object), not an object.
+        data["data"] = _json.loads(base64.b64decode(data["data"], validate=True))
         return SecretData.model_validate(data)
 
     async def put(self, path: str, data: dict[str, Any]) -> WriteResponse:
         """Write *data* to a secret at *path*."""
-        resp = await self._post(f"/v1/secret/data/{path}", json={"data": data})
+        encoded = base64.b64encode(_json.dumps(data).encode()).decode()
+        resp = await self._post(f"/v1/secret/data/{path}", json={"data": encoded})
         return WriteResponse.model_validate(resp)
 
     async def delete(self, path: str, versions: Optional[list[int]] = None) -> None:

@@ -2,6 +2,7 @@ package wslvault_test
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -41,6 +42,12 @@ func newTestServer(t *testing.T, status int, body interface{}) (*httptest.Server
 		t.Fatalf("NewClient: %v", err)
 	}
 	return srv, client
+}
+
+// b64JSON encodes v the way the server returns secret data: base64(JSON).
+func b64JSON(v interface{}) string {
+	b, _ := json.Marshal(v)
+	return base64.StdEncoding.EncodeToString(b)
 }
 
 // newHandlerServer creates an httptest.Server driven by a custom handler,
@@ -233,7 +240,7 @@ func TestClient_RetriesOn503(t *testing.T) {
 		// Third attempt succeeds.
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(map[string]interface{}{
-			"data":    map[string]interface{}{"key": "value"},
+			"data":    b64JSON(map[string]interface{}{"key": "value"}),
 			"version": 1,
 		}) //nolint:errcheck
 	}))
@@ -340,7 +347,7 @@ func TestClient_RespectsContextCancellation(t *testing.T) {
 
 func TestSecretsGet_ParsesResponse(t *testing.T) {
 	payload := map[string]interface{}{
-		"data":       map[string]interface{}{"password": "s3cr3t", "user": "admin"},
+		"data":       b64JSON(map[string]interface{}{"password": "s3cr3t", "user": "admin"}),
 		"version":    3,
 		"created_at": "2024-01-01T00:00:00Z",
 	}
@@ -363,7 +370,7 @@ func TestSecretsGet_SendsCorrectPath(t *testing.T) {
 	_, client := newHandlerServer(t, func(w http.ResponseWriter, r *http.Request) {
 		capturedPath = r.URL.Path
 		w.WriteHeader(http.StatusOK)
-		json.NewEncoder(w).Encode(map[string]interface{}{"data": map[string]interface{}{}, "version": 1}) //nolint:errcheck
+		json.NewEncoder(w).Encode(map[string]interface{}{"data": b64JSON(map[string]interface{}{}), "version": 1}) //nolint:errcheck
 	})
 
 	client.Secrets.Get(context.Background(), "prod/database/password") //nolint:errcheck
@@ -395,10 +402,18 @@ func TestSecretsPut_SendsCorrectBodyAndPath(t *testing.T) {
 	if capturedPath != "/v1/secret/data/service/config" {
 		t.Errorf("path = %q, want /v1/secret/data/service/config", capturedPath)
 	}
-	// The body must wrap data under a "data" key.
-	innerData, ok := capturedBody["data"].(map[string]interface{})
+	// The server takes body.data as base64(JSON), not as an object.
+	encoded, ok := capturedBody["data"].(string)
 	if !ok {
-		t.Fatalf("expected body.data to be an object, got %T", capturedBody["data"])
+		t.Fatalf("expected body.data to be a base64 string, got %T", capturedBody["data"])
+	}
+	plain, err := base64.StdEncoding.DecodeString(encoded)
+	if err != nil {
+		t.Fatalf("body.data is not base64: %v", err)
+	}
+	var innerData map[string]interface{}
+	if err := json.Unmarshal(plain, &innerData); err != nil {
+		t.Fatalf("body.data does not decode to JSON: %v", err)
 	}
 	if innerData["api_key"] != "super-secret" {
 		t.Errorf("body.data.api_key = %v, want super-secret", innerData["api_key"])
@@ -655,7 +670,7 @@ func TestLoginWithAPIKey_UpdatesClientToken(t *testing.T) {
 		// Capture the auth header from a subsequent request.
 		w.Header().Set("X-Captured-Auth", r.Header.Get("Authorization"))
 		w.WriteHeader(http.StatusOK)
-		json.NewEncoder(w).Encode(map[string]interface{}{"data": map[string]interface{}{}, "version": 1}) //nolint:errcheck
+		json.NewEncoder(w).Encode(map[string]interface{}{"data": b64JSON(map[string]interface{}{}), "version": 1}) //nolint:errcheck
 	}))
 	t.Cleanup(srv.Close)
 

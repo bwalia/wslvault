@@ -2,6 +2,8 @@ package wslvault
 
 import (
 	"context"
+	"encoding/base64"
+	"encoding/json"
 	"fmt"
 )
 
@@ -18,9 +20,22 @@ type SecretsClient struct {
 //	if err != nil { ... }
 //	fmt.Println(secret.Data["password"])
 func (s *SecretsClient) Get(ctx context.Context, path string) (*SecretData, error) {
-	var out SecretData
-	if err := s.c.do(ctx, "GET", fmt.Sprintf("/v1/secret/data/%s", path), requestOptions{expectBody: true}, &out); err != nil {
+	// On the wire `data` is base64(JSON object); the outer field shadows the
+	// embedded map so the rest of the response decodes straight into SecretData.
+	var raw struct {
+		SecretData
+		Data string `json:"data"`
+	}
+	if err := s.c.do(ctx, "GET", fmt.Sprintf("/v1/secret/data/%s", path), requestOptions{expectBody: true}, &raw); err != nil {
 		return nil, err
+	}
+	plain, err := base64.StdEncoding.DecodeString(raw.Data)
+	if err != nil {
+		return nil, fmt.Errorf("wslvault: secret data is not valid base64: %w", err)
+	}
+	out := raw.SecretData
+	if err := json.Unmarshal(plain, &out.Data); err != nil {
+		return nil, fmt.Errorf("wslvault: secret data is not a JSON object: %w", err)
 	}
 	return &out, nil
 }
@@ -28,7 +43,12 @@ func (s *SecretsClient) Get(ctx context.Context, path string) (*SecretData, erro
 // Put writes data to a secret at path. If the secret already exists a new
 // version is created. The response contains the newly created version number.
 func (s *SecretsClient) Put(ctx context.Context, path string, data map[string]interface{}) (*WriteResponse, error) {
-	body := map[string]interface{}{"data": data}
+	plain, err := json.Marshal(data)
+	if err != nil {
+		return nil, fmt.Errorf("wslvault: encode secret data: %w", err)
+	}
+	// The server takes `data` as base64 of the stored bytes, not as an object.
+	body := map[string]interface{}{"data": base64.StdEncoding.EncodeToString(plain)}
 	var out WriteResponse
 	if err := s.c.do(ctx, "POST", fmt.Sprintf("/v1/secret/data/%s", path), requestOptions{body: body, expectBody: true}, &out); err != nil {
 		return nil, err
