@@ -128,7 +128,8 @@ fn write_labels(
     Ok((meta, environment))
 }
 
-/// Reject secret environments the tenant is not allowed to store.
+/// Refuse a write to a deleted tenant, or naming an environment the tenant may
+/// not store. Runs on every write; `env` is checked only when named.
 ///
 /// Project tenants (INT/TEST/ACC) cannot write PROD — keep production in a
 /// separate tenancy. When no DB pool is configured (in-memory/dev), the check
@@ -136,7 +137,7 @@ fn write_labels(
 async fn validate_secret_environment(
     state: &AppState,
     tenant_id: &str,
-    env: wslvault_core::SecretEnvironment,
+    env: Option<wslvault_core::SecretEnvironment>,
 ) -> Result<(), Response> {
     let Some(pool) = state.tenant_pool.as_ref() else {
         return Ok(());
@@ -182,9 +183,9 @@ async fn validate_secret_environment(
                 .into_response());
         }
     };
-    if tenant.allows_environment(env) {
+    let Some(env) = env.filter(|e| !tenant.allows_environment(*e)) else {
         return Ok(());
-    }
+    };
     let allowed: Vec<&str> = tenant
         .allowed_environments
         .iter()
@@ -797,10 +798,9 @@ pub async fn put_secret(
                 .into_response()
         }
     };
-    if let Some(env) = environment {
-        if let Err(resp) = validate_secret_environment(&state, &tenant_id, env).await {
-            return resp;
-        }
+    // Always: this is also the deleted-tenant guard.
+    if let Err(resp) = validate_secret_environment(&state, &tenant_id, environment).await {
+        return resp;
     }
 
     let aad = format!("{}:{}", tenant_id, normalized_path).into_bytes();
@@ -2428,5 +2428,53 @@ mod label_tests {
     #[test]
     fn an_unknown_environment_is_refused() {
         assert!(write_labels(&HashMap::new(), Some("staging"), None).is_err());
+    }
+}
+
+#[cfg(test)]
+mod tenant_guard_tests {
+    use axum::http::StatusCode;
+
+    /// A deleted tenant cannot write, even when the write names no environment:
+    /// the environment check is also the deleted-tenant guard. Needs Postgres.
+    #[tokio::test]
+    async fn a_deleted_tenant_cannot_write_without_naming_an_environment() {
+        let Ok(url) = std::env::var("DATABASE_URL") else {
+            return;
+        };
+        let config = wslvault_core::config::DatabaseConfig {
+            url,
+            ..Default::default()
+        };
+        let Ok(pool) = wslvault_storage::pool::DbPool::connect(&config).await else {
+            return;
+        };
+        let tenant = uuid::Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO system.tenants
+                 (id, slug, display_name, tier, root_key_id, tenant_kind,
+                  allowed_environments, default_environment, deleted_at)
+             VALUES ($1, $2, 'deleted', 'shared', 'test', 'project',
+                     ARRAY['INT'], 'INT', now())",
+        )
+        .bind(tenant)
+        .bind(format!("deleted-{tenant}"))
+        .execute(pool.inner())
+        .await
+        .unwrap();
+
+        let unused = "http://127.0.0.1:1".to_string();
+        let state = super::AppState {
+            store: crate::kv_store::KvStore::new(),
+            crypto_channel: wslvault_core::grpc_channel::lazy_channel(&unused).unwrap(),
+            audit_client: crate::audit_client::AuditClient::new(unused.clone()),
+            policy_client: crate::policy_client::PolicyClient::new(unused.clone()),
+            lease_client: crate::lease_client::LeaseClient::new(unused),
+            tenant_pool: Some(pool),
+        };
+        let refused = super::validate_secret_environment(&state, &tenant.to_string(), None)
+            .await
+            .unwrap_err();
+        assert_eq!(refused.status(), StatusCode::FORBIDDEN);
     }
 }

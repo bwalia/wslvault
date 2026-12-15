@@ -328,12 +328,12 @@ pub async fn upsert_secret_version(
 
     // Persist first-class labels and keep the secrets-row custom_metadata in
     // sync (vault_upsert_secret only writes it on INSERT, not on conflict).
-    // Each is kept when the caller did not supply it: KV v2 and gRPC writes
-    // carry no metadata, and overwriting unconditionally wiped the tags and
+    // Each is kept when the caller did not supply it: KV v2 writes and native
+    // value-only writes carry none, and overwriting unconditionally wiped the tags and
     // custom metadata and reset the environment to INT on every such write.
     //
     // A NEW secret with no environment takes the tenant's default. The column
-    // default is 'INT', so a KV v2 or gRPC write into a PROD-only tenant used
+    // default is 'INT', so a KV v2 write into a PROD-only tenant used
     // to create a secret in an environment that tenant may not hold.
     //
     // Custom metadata: none keeps what is stored, the label keys alone are
