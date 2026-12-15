@@ -27,6 +27,7 @@ use zeroize::Zeroizing;
 use crate::ca;
 use crate::error::PkiError;
 use crate::key_protect::RootKek;
+use crate::policy_client::PolicyClient;
 use crate::store::PkiStore;
 use crate::types::{IssuedCert, KeyType, KeyUsage, PkiRole, TenantCa};
 
@@ -43,6 +44,8 @@ use crate::types::{IssuedCert, KeyType, KeyUsage, PkiRole, TenantCa};
 pub struct AppState {
     pub store: Arc<dyn PkiStore>,
     pub kek: Arc<RootKek>,
+    /// Every handler asks it before acting.
+    pub policy: PolicyClient,
 }
 
 // ---------------------------------------------------------------------------
@@ -73,24 +76,55 @@ fn pki_error_response(err: PkiError) -> (StatusCode, Json<ErrorBody>) {
 // Header extraction
 // ---------------------------------------------------------------------------
 
-/// The caller's tenant, from a verified token via
-/// [`wslvault_core::auth::resolve_identity`].
+/// The caller's tenant, once policy-engine allows `action` on `resource`.
 ///
-/// This used to read the raw `X-Tenant-Id` header with no token check, so
-/// anyone who could reach `/v1/pki` could create a CA or issue certificates
-/// for any tenant by naming it.
-async fn extract_tenant_id(headers: &HeaderMap) -> Result<String, (StatusCode, Json<ErrorBody>)> {
-    wslvault_core::auth::resolve_identity(headers)
+/// The identity comes from a verified token via
+/// [`wslvault_core::auth::resolve_identity`]. Authenticating alone used to be
+/// enough here, so any token of a tenant, however narrow its policies, could
+/// create or replace the tenant's CA and issue certificates from it.
+async fn authorize(
+    state: &AppState,
+    headers: &HeaderMap,
+    action: &str,
+    resource: &str,
+) -> Result<String, (StatusCode, Json<ErrorBody>)> {
+    let refuse = |status, error: String| (status, Json(ErrorBody { error }));
+    let identity = wslvault_core::auth::resolve_identity(headers)
         .await
-        .map(|identity| identity.tenant_id)
+        .map_err(|e| refuse(StatusCode::UNAUTHORIZED, e.to_string()))?;
+    state
+        .policy
+        .authorize(
+            &identity.tenant_id,
+            &identity.principal_id,
+            &identity.policies,
+            action,
+            resource,
+        )
+        .await
         .map_err(|e| {
-            (
-                StatusCode::UNAUTHORIZED,
-                Json(ErrorBody {
-                    error: e.to_string(),
-                }),
-            )
-        })
+            let status = match e {
+                wslvault_core::VaultError::PermissionDenied { .. } => StatusCode::FORBIDDEN,
+                _ => StatusCode::SERVICE_UNAVAILABLE,
+            };
+            refuse(status, e.to_string())
+        })?;
+    Ok(identity.tenant_id)
+}
+
+/// A role name must be one path segment and not a glob, or the resource
+/// `pki/roles/<name>` could match policy rules meant for other roles: `a/b`
+/// slips past a deny on `pki/issue/*`.
+fn check_role_name(name: &str) -> Result<(), (StatusCode, Json<ErrorBody>)> {
+    if name.is_empty() || name.contains(['/', '*']) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(ErrorBody {
+                error: format!("invalid role name {name:?}: must be non-empty, without '/' or '*'"),
+            }),
+        ));
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -289,7 +323,7 @@ pub async fn generate_ca_handler(
     headers: HeaderMap,
     Json(body): Json<GenerateCaRequest>,
 ) -> impl IntoResponse {
-    let tenant_id = match extract_tenant_id(&headers).await {
+    let tenant_id = match authorize(&state, &headers, "write", "pki/ca").await {
         Ok(t) => t,
         Err(e) => return e.into_response(),
     };
@@ -360,7 +394,7 @@ pub async fn get_ca_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> impl IntoResponse {
-    let tenant_id = match extract_tenant_id(&headers).await {
+    let tenant_id = match authorize(&state, &headers, "read", "pki/ca").await {
         Ok(t) => t,
         Err(e) => return e.into_response(),
     };
@@ -393,7 +427,7 @@ pub async fn import_ca_handler(
     headers: HeaderMap,
     Json(body): Json<ImportCaRequest>,
 ) -> impl IntoResponse {
-    let tenant_id = match extract_tenant_id(&headers).await {
+    let tenant_id = match authorize(&state, &headers, "write", "pki/ca").await {
         Ok(t) => t,
         Err(e) => return e.into_response(),
     };
@@ -458,7 +492,10 @@ pub async fn upsert_role_handler(
     headers: HeaderMap,
     Json(body): Json<UpsertRoleRequest>,
 ) -> impl IntoResponse {
-    let tenant_id = match extract_tenant_id(&headers).await {
+    if let Err(e) = check_role_name(&name) {
+        return e.into_response();
+    }
+    let tenant_id = match authorize(&state, &headers, "write", &format!("pki/roles/{name}")).await {
         Ok(t) => t,
         Err(e) => return e.into_response(),
     };
@@ -516,7 +553,10 @@ pub async fn get_role_handler(
     Path(name): Path<String>,
     headers: HeaderMap,
 ) -> impl IntoResponse {
-    let tenant_id = match extract_tenant_id(&headers).await {
+    if let Err(e) = check_role_name(&name) {
+        return e.into_response();
+    }
+    let tenant_id = match authorize(&state, &headers, "read", &format!("pki/roles/{name}")).await {
         Ok(t) => t,
         Err(e) => return e.into_response(),
     };
@@ -545,7 +585,11 @@ pub async fn delete_role_handler(
     Path(name): Path<String>,
     headers: HeaderMap,
 ) -> impl IntoResponse {
-    let tenant_id = match extract_tenant_id(&headers).await {
+    if let Err(e) = check_role_name(&name) {
+        return e.into_response();
+    }
+    let tenant_id = match authorize(&state, &headers, "delete", &format!("pki/roles/{name}")).await
+    {
         Ok(t) => t,
         Err(e) => return e.into_response(),
     };
@@ -581,10 +625,14 @@ pub async fn issue_handler(
     headers: HeaderMap,
     Json(body): Json<IssueRequest>,
 ) -> impl IntoResponse {
-    let tenant_id = match extract_tenant_id(&headers).await {
-        Ok(t) => t,
-        Err(e) => return e.into_response(),
-    };
+    if let Err(e) = check_role_name(&role_name) {
+        return e.into_response();
+    }
+    let tenant_id =
+        match authorize(&state, &headers, "write", &format!("pki/issue/{role_name}")).await {
+            Ok(t) => t,
+            Err(e) => return e.into_response(),
+        };
 
     // Fetch CA and role concurrently to minimise latency.
     let (ca_result, role_result) = tokio::join!(
@@ -705,10 +753,14 @@ pub async fn sign_csr_handler(
     headers: HeaderMap,
     Json(body): Json<SignCsrRequest>,
 ) -> impl IntoResponse {
-    let tenant_id = match extract_tenant_id(&headers).await {
-        Ok(t) => t,
-        Err(e) => return e.into_response(),
-    };
+    if let Err(e) = check_role_name(&role_name) {
+        return e.into_response();
+    }
+    let tenant_id =
+        match authorize(&state, &headers, "write", &format!("pki/sign/{role_name}")).await {
+            Ok(t) => t,
+            Err(e) => return e.into_response(),
+        };
 
     let (ca_result, role_result) = tokio::join!(
         state.store.get_ca(&tenant_id),
@@ -812,7 +864,7 @@ pub async fn revoke_handler(
     headers: HeaderMap,
     Json(body): Json<RevokeRequest>,
 ) -> impl IntoResponse {
-    let tenant_id = match extract_tenant_id(&headers).await {
+    let tenant_id = match authorize(&state, &headers, "write", "pki/revoke").await {
         Ok(t) => t,
         Err(e) => return e.into_response(),
     };
@@ -846,7 +898,7 @@ pub async fn revoke_handler(
     tag = "pki-revoke"
 )]
 pub async fn crl_handler(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
-    let tenant_id = match extract_tenant_id(&headers).await {
+    let tenant_id = match authorize(&state, &headers, "read", "pki/crl").await {
         Ok(t) => t,
         Err(e) => return e.into_response(),
     };
@@ -939,4 +991,64 @@ fn extract_cn_from_cert_pem(cert_pem: &str) -> String {
     };
 
     cn
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::InMemoryPkiStore;
+
+    #[test]
+    fn a_role_name_is_one_literal_segment() {
+        assert!(check_role_name("web-prod.v2").is_ok());
+        for bad in ["", "a/b", "prod/", "*", "web*"] {
+            assert!(check_role_name(bad).is_err(), "{bad:?} must be refused");
+        }
+    }
+
+    /// A valid token is not enough: with policy-engine unreachable the request
+    /// is refused and no CA is created.
+    #[tokio::test]
+    async fn issuing_a_ca_needs_a_policy_decision() {
+        const SECRET: &str = "test-secret-at-least-32-bytes-long!!";
+        std::env::set_var("VAULT_JWT_SECRET", SECRET);
+        let token = jsonwebtoken::encode(
+            &jsonwebtoken::Header::default(),
+            &serde_json::json!({
+                "sub": "key-1",
+                "tenant_id": "acme",
+                "policies": ["default"],
+                "exp": Utc::now().timestamp() + 3600,
+            }),
+            &jsonwebtoken::EncodingKey::from_secret(SECRET.as_bytes()),
+        )
+        .unwrap();
+
+        let store = Arc::new(InMemoryPkiStore::new());
+        let state = AppState {
+            store: store.clone(),
+            kek: Arc::new(RootKek::new_for_test([7; 32])),
+            policy: PolicyClient::new("http://127.0.0.1:1".into()),
+        };
+        let generate = |headers: HeaderMap| {
+            generate_ca_handler(
+                State(state.clone()),
+                headers,
+                Json(GenerateCaRequest {
+                    common_name: "Acme Root".into(),
+                    ttl_seconds: None,
+                    key_type: None,
+                }),
+            )
+        };
+
+        let anonymous = generate(HeaderMap::new()).await.into_response();
+        assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
+
+        let mut headers = HeaderMap::new();
+        headers.insert("authorization", format!("Bearer {token}").parse().unwrap());
+        let refused = generate(headers).await.into_response();
+        assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(store.get_ca("acme").await.is_err(), "no CA may be created");
+    }
 }

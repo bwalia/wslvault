@@ -124,6 +124,8 @@ services:
       context: .
       dockerfile: deploy/docker/pki-engine/Dockerfile
     environment:
+      # Every PKI request is authorized by policy-engine over gRPC.
+      VAULT_INTERNAL_TOKEN: "dev-internal-token-change-in-production"
       DATABASE_URL: "postgres://wslvault:devpassword@postgres:5432/wslvault"
       # Dev-only key; production must supply a KMS-managed value.
       PKI_ROOT_KEY: "q83vEjRWeJq83vEjRWeJq83vEjRWeJq83vEjRWeJq8M="

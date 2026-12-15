@@ -42,7 +42,7 @@ Facts and line numbers are as of 2026-12-15. Check a line before acting on it.
 | audit-service | 8085 | 50056 | HMAC-chained audit log; env var is `AUDIT_SIGNING_KEY` |
 | transit-engine | 8086 | – | encryption as a service; uses `VAULT_ROOT_KEY` directly |
 | mcp-server | 8087 | – | |
-| pki-engine | 8088 | – | per-tenant CA; uses `PKI_ROOT_KEY` |
+| pki-engine | 8088 | – | per-tenant CA; uses `PKI_ROOT_KEY`; every route asks policy-engine (`pki/ca`, `pki/roles/<name>`, `pki/issue/<role>`, `pki/sign/<role>`, `pki/revoke`, `pki/crl`) |
 | replication-agent | 8091 | – | |
 | region-health | 8092 | – | `/v1/sys/regions`, `/v1/sys/cluster` |
 | sync-scheduler | 8093 | – | |
@@ -151,7 +151,7 @@ Helm's `HTTP_PORT`/`GRPC_PORT` env vars are **ignored** by the binaries. Each bi
 - `default_environment`, `tags`.
 - Soft delete via `deleted_at`.
 
-A new tenant gets a seeded `default` policy: `secret/**` read/write/list/delete and `transit/**` read/write/list.
+A new tenant gets a seeded `default` policy: `secret/**` read/write/list/delete and `transit/**` read/write/list. It does not grant `pki/**`: certificate issuance is granted deliberately.
 
 **Routes** (`services/identity-service/src/tenant_handlers.rs`, `invitations.rs`):
 - `POST/GET /v1/tenants` and `DELETE /v1/tenants/:id`: admin.

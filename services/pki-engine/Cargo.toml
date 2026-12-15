@@ -35,6 +35,9 @@ hex = { workspace = true }
 rand = { workspace = true }
 utoipa = { workspace = true }
 utoipa-swagger-ui = { workspace = true }
+# Policy-engine Authorize client (see build.rs).
+tonic = { workspace = true }
+prost = { workspace = true }
 
 # Certificate generation and CSR handling.
 # pem: enables from_ca_cert_pem / CertificateSigningRequestParams::from_pem.
@@ -50,3 +53,9 @@ pem = "3"
 rsa = { workspace = true }
 # ECDSA P-256 support (for ECDSA CA/leaf keys)
 p256 = { workspace = true }
+
+[build-dependencies]
+tonic-build = { workspace = true }
+
+[dev-dependencies]
+jsonwebtoken = { workspace = true }
