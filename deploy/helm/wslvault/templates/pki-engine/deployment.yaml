@@ -65,6 +65,31 @@ spec:
                   name: {{ include "wslvault.pkiRootKeySecretName" . }}
                   key: {{ include "wslvault.pkiRootKeySecretKey" . }}
                   optional: false
+            # pki-engine takes the caller's tenant from a verified token, so it
+            # needs the same verification inputs as secret-engine. Without them
+            # every request is rejected with 401.
+            - name: VAULT_JWT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "wslvault.jwtSecretName" . }}
+                  key: {{ include "wslvault.jwtSecretKey" . }}
+                  optional: false
+            - name: VAULT_JWKS_URL
+              value: "http://{{ include "wslvault.componentFullname" (dict "component" "identity-service" "context" $) }}:8082/v1/identity/.well-known/jwks.json"
+            # Without a database the engine keeps CAs in memory: lost on restart
+            # and different on each replica.
+            - name: DB_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "wslvault.dbCredentialsSecretName" . }}
+                  key: {{ include "wslvault.dbAppPasswordSecretKey" . }}
+                  optional: false
+            - name: DATABASE_URL
+              value: {{ printf "postgresql://%s:$(DB_PASSWORD)@%s:%s/%s"
+                          (include "wslvault.dbAppUser" .)
+                          (include "wslvault.postgresHost" .)
+                          (include "wslvault.postgresPort" .)
+                          .Values.postgresql.auth.database }}
             {{- with .Values.pkiEngine.extraEnv }}
             {{- toYaml . | nindent 12 }}
             {{- end }}

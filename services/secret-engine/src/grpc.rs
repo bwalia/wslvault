@@ -120,8 +120,10 @@ impl SecretServiceImpl {
     #[allow(clippy::result_large_err)]
     async fn crypto_client(
         &self,
-    ) -> Result<CryptoServiceClient<tonic::transport::Channel>, Status> {
-        Ok(CryptoServiceClient::new(self.crypto_channel.clone()))
+    ) -> Result<CryptoServiceClient<wslvault_core::grpc_auth::AuthedChannel>, Status> {
+        Ok(CryptoServiceClient::new(wslvault_core::grpc_auth::authed(
+            self.crypto_channel.clone(),
+        )))
     }
 
     /// Build the additional authenticated data (AAD) bytes used for envelope
@@ -220,10 +222,12 @@ impl SecretService for SecretServiceImpl {
             }
         };
 
+        // Crypto-service expects "<dek_id>:<ciphertext_b64>", as the HTTP read
+        // path sends it. Sending the bare ciphertext made every gRPC read fail.
         let decrypt_resp = match crypto
             .decrypt(crypto_proto::DecryptRequest {
                 tenant_id: req.tenant_id.clone(),
-                ciphertext_b64: ver_entry.ciphertext.clone(),
+                ciphertext_b64: format!("{}:{}", ver_entry.dek_id, ver_entry.ciphertext),
                 aad,
             })
             .await

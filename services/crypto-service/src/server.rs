@@ -59,11 +59,17 @@ pub async fn run(
     config: ServerConfig,
 ) -> Result<(), anyhow::Error> {
     let grpc_service = CryptoServiceImpl::new(kek_store);
+    wslvault_core::grpc_auth::warn_if_unconfigured("crypto-service");
 
     // Build the tonic gRPC server.
     let grpc_addr = config.grpc_addr;
     let grpc_server = TonicServer::builder()
-        .add_service(CryptoServiceServer::new(grpc_service))
+        // Encrypt/Decrypt trust the tenant named in the request, so only other
+        // wslvault services may call them.
+        .add_service(CryptoServiceServer::with_interceptor(
+            grpc_service,
+            wslvault_core::grpc_auth::check,
+        ))
         .serve_with_shutdown(grpc_addr, shutdown_signal());
 
     // Build the axum HTTP server.

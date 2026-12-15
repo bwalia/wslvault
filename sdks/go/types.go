@@ -162,11 +162,6 @@ type TransitVerifyResponse struct {
 	Valid bool `json:"valid"`
 }
 
-// TransitHashResponse is the response from a transit hash call.
-type TransitHashResponse struct {
-	Hash string `json:"hash"`
-}
-
 // TransitHmacResponse is the response from a transit HMAC call.
 type TransitHmacResponse struct {
 	HMAC string `json:"hmac"`

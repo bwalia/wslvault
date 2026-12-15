@@ -38,6 +38,11 @@ pub enum LeaseTarget {
         /// before this field existed.
         #[serde(default)]
         principal_id: String,
+        /// Unix time the JWT itself expires. A revocation must outlive the
+        /// token, and the lease's own expiry can be earlier (the lease TTL is
+        /// capped). 0 on rows written before this field existed.
+        #[serde(default)]
+        token_expires_at: i64,
     },
     DynamicSecret {
         path: String,
@@ -56,6 +61,7 @@ impl LeaseTarget {
             LeaseTarget::Token {
                 principal_id,
                 token_id,
+                ..
             } => {
                 if principal_id.is_empty() {
                     let prefix: String = token_id.chars().take(8).collect();
@@ -124,6 +130,7 @@ mod tests {
             target: LeaseTarget::Token {
                 token_id: "tok-1".into(),
                 principal_id: String::new(),
+                token_expires_at: 0,
             },
             state: LeaseState::Active,
             ttl_seconds: 60,
@@ -145,6 +152,7 @@ mod tests {
             target: LeaseTarget::Token {
                 token_id: "tok-2".into(),
                 principal_id: "user-2".into(),
+                token_expires_at: 0,
             },
             state: LeaseState::Active,
             ttl_seconds: 3600,

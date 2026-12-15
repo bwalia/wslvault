@@ -286,6 +286,11 @@ secrets:
   # a JWT carrying the administrator policy works too. Leave empty to disable
   # the bootstrap path entirely (JWT-only). Generate with: openssl rand -hex 32
   adminToken: ""
+  # -- Shared token every service presents on internal gRPC calls
+  # (VAULT_INTERNAL_TOKEN). Without it the gRPC ports trust anything that can
+  # reach them, including CryptoService.Decrypt. Optional so existing installs
+  # keep working; set it. Generate with: openssl rand -hex 32
+  internalToken: ""
   # -- SMTP password for tenant invitation emails. Optional: without it,
   # invitations are still created and the link is returned for the operator to
   # deliver by hand. For Gmail this must be an APP PASSWORD (2-Step
@@ -311,6 +316,8 @@ secrets:
     auditSigningKey: audit-signing-key
     # Optional: absent from existingSecret means the bootstrap path stays off.
     adminToken: admin-token
+    # Optional: absent means internal gRPC stays unauthenticated.
+    internalToken: internal-token
     smtpPassword: smtp-password
 
 # -- crypto-service: AES-GCM and ChaCha20 encryption primitives

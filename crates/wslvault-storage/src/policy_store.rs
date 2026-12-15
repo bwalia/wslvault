@@ -79,7 +79,7 @@ pub async fn get_policy(
     pool: &DbPool,
     tenant_id: &Uuid,
     name: &str,
-) -> Result<StoredPolicy, VaultError> {
+) -> Result<Option<StoredPolicy>, VaultError> {
     let row = sqlx::query(
         "SELECT id, tenant_id, name, document, created_at, updated_at
          FROM shared.policies
@@ -91,21 +91,18 @@ pub async fn get_policy(
     .await
     .map_err(|e| VaultError::Database {
         reason: e.to_string(),
-    })?
-    .ok_or_else(|| VaultError::Storage {
-        reason: format!("policy '{}' not found for tenant {}", name, tenant_id),
     })?;
 
-    Ok(row_to_stored_policy(&row))
+    Ok(row.as_ref().map(row_to_stored_policy))
 }
 
-/// Delete a policy by tenant and name.
-///
-/// Succeeds silently when no matching row exists, matching the behaviour of
-/// the in-memory `PolicyStore::delete_policy` which returns `None` rather than
-/// an error on a missing key.
-pub async fn delete_policy(pool: &DbPool, tenant_id: &Uuid, name: &str) -> Result<(), VaultError> {
-    sqlx::query(
+/// Delete a policy by tenant and name. `Ok(false)` when no such policy existed.
+pub async fn delete_policy(
+    pool: &DbPool,
+    tenant_id: &Uuid,
+    name: &str,
+) -> Result<bool, VaultError> {
+    let result = sqlx::query(
         "DELETE FROM shared.policies
          WHERE tenant_id = $1 AND name = $2",
     )
@@ -117,7 +114,7 @@ pub async fn delete_policy(pool: &DbPool, tenant_id: &Uuid, name: &str) -> Resul
         reason: e.to_string(),
     })?;
 
-    Ok(())
+    Ok(result.rows_affected() > 0)
 }
 
 /// Return the names of all policies belonging to a tenant, ordered

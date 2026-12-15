@@ -3,16 +3,20 @@
  * WSLVault Secret Lifecycle Example — PHP 8.0+
  *
  * Shows the full flow:
+ *   0. Exchange an API key for a short-lived JWT via /v1/auth/api-key
  *   1. Write a secret (base64-encoded payload)
  *   2. Read the secret back and decode it
  *   3. List secrets
  *   4. Read a specific version
  *   5. Soft-delete a version
- *   6. (Optional) Exchange an API key for a JWT via /v1/auth/api-key
+ *
+ * The tenant, principal and policies all come from the signed token; services
+ * ignore X-Tenant-Id / X-Policies headers.
  *
  * Usage:
  *   VAULT_ADDR=http://localhost:8081 \
- *   VAULT_TENANT_ID=019d813d-74bc-7660-89a7-f02fd9f2736d \
+ *   VAULT_IDENTITY_ADDR=http://localhost:18082 \
+ *   VAULT_API_KEY=wslv_... \
  *   php wslvault_example.php
  *
  * Prerequisites: PHP extension ext-curl (standard in most PHP builds)
@@ -31,43 +35,28 @@ function envOrDefault(string $name, string $default): string
 
 $vaultAddr   = envOrDefault('VAULT_ADDR', 'http://localhost:8081');
 $identityAddr = envOrDefault('VAULT_IDENTITY_ADDR', 'http://localhost:18082');
-$tenantId    = envOrDefault('VAULT_TENANT_ID', '019d813d-74bc-7660-89a7-f02fd9f2736d');
-$principalId = envOrDefault('VAULT_PRINCIPAL_ID', 'php-example');
-$policies    = envOrDefault('VAULT_POLICIES', 'admin');
+$apiKey       = envOrDefault('VAULT_API_KEY', '');
 
 /**
- * Send an authenticated HTTP request to WSLVault and return the decoded JSON body.
+ * Send an HTTP request to WSLVault and return the decoded JSON body.
  *
- * In production the gateway injects X-Principal-Id / X-Policies from the JWT.
- * When calling the secret-engine directly (dev / service mesh), pass them manually.
- *
- * @param  string                   $method      HTTP method (GET, POST, …)
- * @param  string                   $url         Full URL
- * @param  array<string,mixed>|null $body        Payload to JSON-encode, or null for no body
- * @param  string                   $tenantId
- * @param  string                   $principalId
- * @param  string                   $policies
+ * @param  string                   $method HTTP method (GET, POST, …)
+ * @param  string                   $url    Full URL
+ * @param  array<string,mixed>|null $body   Payload to JSON-encode, or null for no body
+ * @param  string|null              $token  Bearer JWT; null only for the login call
  * @return array<string,mixed>
  */
-function vaultRequest(
-    string $method,
-    string $url,
-    ?array $body,
-    string $tenantId,
-    string $principalId,
-    string $policies
-): array {
+function vaultRequest(string $method, string $url, ?array $body, ?string $token): array
+{
     $ch = curl_init($url);
     if ($ch === false) {
         throw new RuntimeException("curl_init failed for {$url}");
     }
 
-    $headers = [
-        'Content-Type: application/json',
-        "X-Tenant-Id: {$tenantId}",
-        "X-Principal-Id: {$principalId}",
-        "X-Policies: {$policies}",
-    ];
+    $headers = ['Content-Type: application/json'];
+    if ($token !== null) {
+        $headers[] = "Authorization: Bearer {$token}";
+    }
 
     curl_setopt_array($ch, [
         CURLOPT_RETURNTRANSFER => true,
@@ -100,27 +89,26 @@ function vaultRequest(
     return json_decode($response, true, 512, JSON_THROW_ON_ERROR);
 }
 
-/*
- * Optional: exchange an API key for a short-lived JWT.
- *
- * function exchangeApiKey(string $identityAddr, string $apiKey, string $tenantId): string {
- *     $ch = curl_init("{$identityAddr}/v1/auth/api-key");
- *     curl_setopt_array($ch, [
- *         CURLOPT_RETURNTRANSFER => true,
- *         CURLOPT_POST           => true,
- *         CURLOPT_HTTPHEADER     => ['Content-Type: application/json'],
- *         CURLOPT_POSTFIELDS     => json_encode([
- *             'api_key'   => $apiKey,
- *             'tenant_id' => $tenantId,
- *         ]),
- *     ]);
- *     $body = json_decode(curl_exec($ch), true);
- *     curl_close($ch);
- *     return $body['token']; // Use as: Authorization: Bearer <token>
- * }
- */
+/** Exchange a raw API key for a short-lived JWT. */
+function exchangeApiKey(string $identityAddr, string $apiKey): string
+{
+    $resp = vaultRequest('POST', "{$identityAddr}/v1/auth/api-key", ['api_key' => $apiKey], null);
+    if (empty($resp['token'])) {
+        // Keys with MFA enabled answer with a challenge instead of a token.
+        throw new RuntimeException('API key login returned no token (MFA required?)');
+    }
+    return $resp['token'];
+}
 
 try {
+    if ($apiKey === '') {
+        throw new RuntimeException('set VAULT_API_KEY to a wslv_... API key');
+    }
+
+    // ── 0. Log in ──────────────────────────────────────────────────────────────
+    echo "==> 0. Exchanging API key for JWT...\n";
+    $token = exchangeApiKey($identityAddr, $apiKey);
+
     // ── 1. Write a secret ──────────────────────────────────────────────────────
     echo "==> 1. Writing secret to '" . SECRET_PATH . "'...\n";
     $payload = json_encode([
@@ -134,7 +122,7 @@ try {
         'POST',
         "{$vaultAddr}/v1/secret/data/" . SECRET_PATH,
         ['data' => $data],
-        $tenantId, $principalId, $policies
+        $token
     );
     echo "    secret_id={$writeResp['secret_id']}  version={$writeResp['version']}\n";
     $version = $writeResp['version'];
@@ -145,7 +133,7 @@ try {
         'GET',
         "{$vaultAddr}/v1/secret/data/" . SECRET_PATH,
         null,
-        $tenantId, $principalId, $policies
+        $token
     );
     $decoded = base64_decode($readResp['data']);
     echo "    Decoded: {$decoded}\n";
@@ -156,7 +144,7 @@ try {
         'GET',
         "{$vaultAddr}/v1/secret/list",
         null,
-        $tenantId, $principalId, $policies
+        $token
     );
     echo '    Secrets: ' . json_encode($listResp, JSON_PRETTY_PRINT) . "\n";
 
@@ -166,7 +154,7 @@ try {
         'GET',
         "{$vaultAddr}/v1/secret/data/" . SECRET_PATH . "?version={$version}",
         null,
-        $tenantId, $principalId, $policies
+        $token
     );
     echo "    version={$verResp['version']}  created_at={$verResp['created_at']}\n";
 
@@ -176,7 +164,7 @@ try {
         'POST',
         "{$vaultAddr}/v1/secret/delete/" . SECRET_PATH,
         ['versions' => [$version]],
-        $tenantId, $principalId, $policies
+        $token
     );
     echo "    Deleted (soft — data retained for undelete).\n";
 

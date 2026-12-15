@@ -62,6 +62,7 @@ async fn apply_event_inner(
         "secret_destroy" => apply_secret_destroy(pool, event).await,
         "key_rotate" => apply_key_rotate(pool, event).await,
         "policy_update" => apply_policy_update(pool, event).await,
+        "policy_delete" => apply_policy_delete(pool, event).await,
         "tenant_update" => apply_tenant_update(pool, event).await,
         "api_key_upsert" => apply_api_key_upsert(pool, event).await,
         "region_failover" => {
@@ -107,7 +108,7 @@ async fn apply_dek_upsert(pool: &mut PgConnection, event: &ReplicationEvent) -> 
         INSERT INTO system.key_descriptors
             (id, version, algorithm, purpose, state, tenant_id, wrapped_key)
         VALUES ($1::uuid, $2, $3, 'data_encryption', 'active', $4::uuid, $5)
-        ON CONFLICT (id) DO NOTHING
+        ON CONFLICT (id, version) DO NOTHING
         "#,
     )
     .bind(key_id)
@@ -444,6 +445,49 @@ async fn apply_policy_update(
         "replicated policy_update"
     );
 
+    Ok(())
+}
+
+/// Apply a `policy_delete` event from a peer region.
+///
+/// Last-write-wins against the local copy, like `policy_update`: a policy
+/// updated here after the peer deleted it survives.
+// ponytail: no tombstones, so a stale policy_update that arrives after this
+// delete re-creates the policy. Add a tombstone table if regions reorder events.
+async fn apply_policy_delete(
+    pool: &mut PgConnection,
+    event: &ReplicationEvent,
+) -> anyhow::Result<()> {
+    let tenant_id = event.payload["tenant_id"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("missing tenant_id in policy_delete payload"))?;
+    let name = event.payload["name"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("missing name in policy_delete payload"))?;
+
+    // Keep the delete trigger from emitting this delete back to its source.
+    sqlx::query("SET LOCAL app.replication_agent = 'true'")
+        .execute(&mut *pool)
+        .await?;
+
+    let removed = sqlx::query(
+        "DELETE FROM shared.policies
+         WHERE tenant_id = $1::uuid AND name = $2 AND updated_at <= $3",
+    )
+    .bind(tenant_id)
+    .bind(name)
+    .bind(event.created_at)
+    .execute(&mut *pool)
+    .await?
+    .rows_affected();
+
+    info!(
+        tenant_id,
+        policy = name,
+        removed,
+        source_region = %event.source_region,
+        "replicated policy_delete"
+    );
     Ok(())
 }
 
@@ -819,6 +863,86 @@ async fn apply_region_promote(
     );
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A local policy delete emits `policy_delete`; applying a peer's
+    /// `policy_delete` removes the policy and emits nothing back.
+    #[tokio::test]
+    async fn policy_deletes_replicate_without_echoing() {
+        let Ok(url) = std::env::var("DATABASE_URL") else {
+            return;
+        };
+        let config = wslvault_core::config::DatabaseConfig {
+            url,
+            ..Default::default()
+        };
+        let Ok(pool) = DbPool::connect(&config).await else {
+            return;
+        };
+        let db = pool.inner();
+        let tenant = uuid::Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO system.tenants (id, slug, display_name, tier, root_key_id)
+             VALUES ($1, $2, 'replication test', 'shared', 'test')",
+        )
+        .bind(tenant)
+        .bind(format!("repl-test-{tenant}"))
+        .execute(db)
+        .await
+        .unwrap();
+        let emitted = move |name: &'static str| {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM system.replication_events
+                 WHERE event_type = 'policy_delete'
+                   AND payload->>'tenant_id' = $1 AND payload->>'name' = $2",
+            )
+            .bind(tenant.to_string())
+            .bind(name)
+            .fetch_one(db)
+        };
+        let insert = move |name: &'static str| {
+            sqlx::query(
+                "INSERT INTO shared.policies (tenant_id, name, document) VALUES ($1, $2, '{}')",
+            )
+            .bind(tenant)
+            .bind(name)
+            .execute(db)
+        };
+
+        // A local delete is announced.
+        insert("local").await.unwrap();
+        sqlx::query("DELETE FROM shared.policies WHERE tenant_id = $1 AND name = 'local'")
+            .bind(tenant)
+            .execute(db)
+            .await
+            .unwrap();
+        assert_eq!(emitted("local").await.unwrap(), 1);
+
+        // A peer's delete is applied, and not announced again.
+        insert("peer").await.unwrap();
+        let event = ReplicationEvent {
+            id: uuid::Uuid::now_v7(),
+            event_type: "policy_delete".into(),
+            source_region: "peer".into(),
+            payload: serde_json::json!({ "tenant_id": tenant.to_string(), "name": "peer" }),
+            vector_clock: serde_json::json!({}),
+            created_at: chrono::Utc::now(),
+        };
+        apply_event(&pool, &event, "lww", "local").await.unwrap();
+        let left: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM shared.policies WHERE tenant_id = $1 AND name = 'peer'",
+        )
+        .bind(tenant)
+        .fetch_one(db)
+        .await
+        .unwrap();
+        assert_eq!(left, 0, "the peer's delete must apply");
+        assert_eq!(emitted("peer").await.unwrap(), 0, "and must not echo");
+    }
 }
 
 #[cfg(test)]

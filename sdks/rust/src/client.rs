@@ -14,6 +14,7 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -183,12 +184,6 @@ pub struct TransitVerifyResponse {
     pub valid: bool,
 }
 
-/// Response from a transit hash operation.
-#[derive(Debug, Deserialize)]
-pub struct TransitHashResponse {
-    pub hash: String,
-}
-
 /// Response from a transit HMAC operation.
 #[derive(Debug, Deserialize)]
 pub struct TransitHmacResponse {
@@ -345,7 +340,15 @@ impl VaultClient {
     /// Read a secret at the given path.
     pub async fn read_secret(&self, path: &str) -> Result<SecretData, VaultClientError> {
         let url = format!("{}/v1/secret/data/{}", self.config.endpoint, path);
-        self.get(&url).await
+        let mut raw: Value = self.get(&url).await?;
+        // On the wire `data` is base64(JSON object), not an object.
+        let ser = VaultClientError::Serialization;
+        let encoded = raw["data"]
+            .as_str()
+            .ok_or_else(|| ser("secret data is not a base64 string".into()))?;
+        let plain = BASE64.decode(encoded).map_err(|e| ser(e.to_string()))?;
+        raw["data"] = serde_json::from_slice(&plain).map_err(|e| ser(e.to_string()))?;
+        serde_json::from_value(raw).map_err(|e| ser(e.to_string()))
     }
 
     /// Write a secret at the given path.
@@ -355,7 +358,10 @@ impl VaultClient {
         data: Value,
     ) -> Result<WriteResponse, VaultClientError> {
         let url = format!("{}/v1/secret/data/{}", self.config.endpoint, path);
-        let body = serde_json::json!({ "data": data });
+        let plain = serde_json::to_vec(&data)
+            .map_err(|e| VaultClientError::Serialization(e.to_string()))?;
+        // The server takes `data` as base64 of the stored bytes, not as an object.
+        let body = serde_json::json!({ "data": BASE64.encode(plain) });
         self.post(&url, &body).await
     }
 
@@ -406,7 +412,10 @@ impl VaultClient {
     /// List all policies for the configured tenant.
     pub async fn list_policies(&self) -> Result<PolicyListResponse, VaultClientError> {
         let url = format!("{}/v1/policies", self.config.endpoint);
-        self.get(&url).await
+        // The server returns a bare JSON array, not a {"policies": [...]} envelope.
+        Ok(PolicyListResponse {
+            policies: self.get(&url).await?,
+        })
     }
 
     // -----------------------------------------------------------------------
@@ -420,10 +429,10 @@ impl VaultClient {
     ) -> Result<AuditQueryResponse, VaultClientError> {
         let mut params: Vec<(&str, String)> = Vec::new();
         if let Some(ref s) = filters.start_time {
-            params.push(("start_time", s.clone()));
+            params.push(("from", s.clone()));
         }
         if let Some(ref e) = filters.end_time {
-            params.push(("end_time", e.clone()));
+            params.push(("to", e.clone()));
         }
         if let Some(ref a) = filters.action_filter {
             params.push(("action", a.clone()));
@@ -536,25 +545,14 @@ impl VaultClient {
         self.post(&url, &body).await
     }
 
-    /// Compute a SHA-256 hash of input data (hex-encoded input).
-    pub async fn transit_hash(
-        &self,
-        key_name: &str,
-        input: &str,
-    ) -> Result<TransitHashResponse, VaultClientError> {
-        let url = format!("{}/v1/transit/hash/{}", self.config.endpoint, key_name);
-        let body = serde_json::json!({ "input": input });
-        self.post(&url, &body).await
-    }
-
-    /// Compute an HMAC over input data using the named transit key.
+    /// Compute an HMAC over base64-encoded data using the named transit key.
     pub async fn transit_hmac(
         &self,
         key_name: &str,
-        input: &str,
+        data: &str,
     ) -> Result<TransitHmacResponse, VaultClientError> {
         let url = format!("{}/v1/transit/hmac/{}", self.config.endpoint, key_name);
-        let body = serde_json::json!({ "input": input });
+        let body = serde_json::json!({ "data": data });
         self.post(&url, &body).await
     }
 

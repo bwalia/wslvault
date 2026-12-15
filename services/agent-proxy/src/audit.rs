@@ -62,7 +62,7 @@ impl Audit {
             client_ip: String::new(),
         };
         tokio::spawn(async move {
-            if let Err(e) = AuditServiceClient::new(channel)
+            if let Err(e) = AuditServiceClient::new(wslvault_core::grpc_auth::authed(channel))
                 .emit_event(tonic::Request::new(req))
                 .await
             {

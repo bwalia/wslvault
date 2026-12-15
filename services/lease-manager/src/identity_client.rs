@@ -34,7 +34,8 @@ impl IdentityClient {
         principal_id: &str,
         expires_at: i64,
     ) -> Result<(), String> {
-        let mut client = IdentityServiceClient::new(self.channel.clone());
+        let mut client =
+            IdentityServiceClient::new(wslvault_core::grpc_auth::authed(self.channel.clone()));
         client
             .revoke_token_by_hash(RevokeTokenByHashRequest {
                 token_hash: token_hash.to_string(),

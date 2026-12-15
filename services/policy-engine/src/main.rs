@@ -42,30 +42,6 @@ use pg_store::PgPolicyBackend;
 use proto::policy_service_server::PolicyServiceServer;
 use store::{PolicyStore, PolicyStoreBackend};
 use wslvault_core::config::DatabaseConfig;
-use wslvault_core::middleware::{GatewayAuth, GATEWAY_AUTH_HEADER};
-
-/// Verifies the shared gateway secret in gRPC request metadata.
-///
-/// When enforcement is disabled (`VAULT_GATEWAY_SECRET` unset) this is a no-op.
-/// Otherwise the request must carry a matching `x-gateway-auth` metadata entry,
-/// compared in constant time to avoid leaking the secret via timing.
-fn gateway_auth_interceptor(
-    req: tonic::Request<()>,
-    auth: &GatewayAuth,
-) -> Result<tonic::Request<()>, tonic::Status> {
-    let provided = req
-        .metadata()
-        .get(GATEWAY_AUTH_HEADER)
-        .map(|v| v.as_encoded_bytes());
-
-    if auth.is_authorized_bytes(provided) {
-        Ok(req)
-    } else {
-        Err(tonic::Status::unauthenticated(
-            "request must originate from the WSLVault gateway",
-        ))
-    }
-}
 use wslvault_storage::pool::DbPool;
 
 // ---------------------------------------------------------------------------
@@ -141,7 +117,15 @@ async fn run_compilation_task(
     loop {
         ticker.tick().await;
 
-        let all_docs = store.get_all().await;
+        // A failed read keeps the snapshot already serving. Rebuilding it from
+        // an empty result (what this did) silently dropped every grant.
+        let all_docs = match store.get_all().await {
+            Ok(docs) => docs,
+            Err(e) => {
+                warn!(error = %e, "policy store unreadable; keeping the previous snapshot");
+                continue;
+            }
+        };
         let mut new_snapshot = CompiledPolicies::new();
 
         for (tenant_id, doc) in all_docs {
@@ -231,7 +215,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Perform an initial synchronous compilation so the first request is not
     // served against an empty snapshot.
     {
-        let all_docs = store.get_all().await;
+        let all_docs = store.get_all().await.unwrap_or_else(|e| {
+            error!(error = %e, "policy store unreadable at startup; serving no policies until the next compile");
+            Vec::new()
+        });
         let mut snapshot = compiled.write().await;
         for (tenant_id, doc) in all_docs {
             snapshot.upsert(tenant_id, doc.name.clone(), doc.rules);
@@ -252,14 +239,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let grpc_addr = config.grpc_listen_addr.parse()?;
     let policy_service = PolicyServiceImpl::new(Arc::clone(&store), Arc::clone(&compiled));
 
-    // Gateway-origin authentication for gRPC: the same shared secret verified
-    // on the HTTP side is expected in the `x-gateway-auth` request metadata.
-    // `GatewayAuth::from_env` logs a warning when the secret is unset (no-op).
-    let grpc_gateway_auth = GatewayAuth::from_env();
+    // Only other wslvault services may call the gRPC surface: Put/Delete take
+    // the tenant from the request body. This used the gateway secret, which no
+    // gRPC client sent and Helm never set, so it checked nothing.
+    wslvault_core::grpc_auth::warn_if_unconfigured("policy-engine");
     let grpc_server = Server::builder()
         .add_service(PolicyServiceServer::with_interceptor(
             policy_service,
-            move |req: tonic::Request<()>| gateway_auth_interceptor(req, &grpc_gateway_auth),
+            wslvault_core::grpc_auth::check,
         ))
         .serve_with_shutdown(grpc_addr, shutdown_signal());
 

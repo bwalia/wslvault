@@ -61,7 +61,8 @@ impl LeaseClient {
         max_ttl_seconds: i64,
         renewable: bool,
     ) -> Option<LeaseInfo> {
-        let mut client = LeaseServiceClient::new(self.channel.clone());
+        let mut client =
+            LeaseServiceClient::new(wslvault_core::grpc_auth::authed(self.channel.clone()));
         match client
             .create_lease(lease_proto::CreateLeaseRequest {
                 tenant_id: tenant_id.to_string(),
@@ -117,7 +118,7 @@ impl LeaseClient {
 
         // Fire-and-forget: spawn a background task so the caller is not blocked.
         tokio::spawn(async move {
-            let mut client = LeaseServiceClient::new(channel);
+            let mut client = LeaseServiceClient::new(wslvault_core::grpc_auth::authed(channel));
             if let Err(e) = client
                 .revoke_lease(lease_proto::RevokeLeaseRequest { lease_id })
                 .await

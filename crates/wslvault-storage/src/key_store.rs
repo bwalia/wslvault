@@ -284,6 +284,43 @@ pub async fn get_key_with_wrapped_key(
     }))
 }
 
+/// The newest loadable tenant KEK for one tenant, if any.
+///
+/// The crypto-service consults this before minting a KEK it has not cached:
+/// a second KEK for the same tenant cannot be persisted (the unique index on
+/// tenant, purpose and version refuses it) and would strand every DEK wrapped
+/// under it.
+pub async fn get_tenant_kek_with_wrapped_key(
+    pool: &DbPool,
+    tenant_id: &Uuid,
+) -> Result<Option<PersistedKeyEntry>, VaultError> {
+    let row = sqlx::query(
+        "SELECT id, tenant_id, version, wrapped_key, key_name, algorithm
+         FROM system.key_descriptors
+         WHERE tenant_id = $1 AND purpose = 'tenant_kek'
+           AND state IN ('active', 'rotating_out')
+         ORDER BY version DESC
+         LIMIT 1",
+    )
+    .bind(tenant_id)
+    .fetch_optional(pool.inner())
+    .await
+    .map_err(|e| VaultError::Database {
+        reason: e.to_string(),
+    })?;
+
+    Ok(row.map(|row| PersistedKeyEntry {
+        key_name: row.get::<Option<String>, _>("key_name"),
+        key_id: row.get::<Uuid, _>("id").to_string(),
+        tenant_id: row
+            .get::<Option<Uuid>, _>("tenant_id")
+            .map(|u| u.to_string()),
+        version: row.get::<i32, _>("version") as u32,
+        wrapped_key: row.get("wrapped_key"),
+        algorithm: parse_algorithm(row.get("algorithm")),
+    }))
+}
+
 /// Every stored version of one key id, oldest first.
 ///
 /// The decrypt path needs the whole chain: a ciphertext written before a

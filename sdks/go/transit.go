@@ -57,20 +57,9 @@ func (t *TransitClient) Verify(ctx context.Context, keyName, data, signature str
 	return &out, nil
 }
 
-// Hash computes a SHA-256 hash of inputData using the named key context and
-// returns the hex-encoded digest.
-func (t *TransitClient) Hash(ctx context.Context, keyName, inputData string) (*TransitHashResponse, error) {
-	body := map[string]string{"input": inputData}
-	var out TransitHashResponse
-	if err := t.c.do(ctx, "POST", fmt.Sprintf("/v1/transit/hash/%s", keyName), requestOptions{body: body, expectBody: true}, &out); err != nil {
-		return nil, err
-	}
-	return &out, nil
-}
-
-// HMAC computes an HMAC over inputData using the named transit key.
-func (t *TransitClient) HMAC(ctx context.Context, keyName, inputData string) (*TransitHmacResponse, error) {
-	body := map[string]string{"input": inputData}
+// HMAC computes an HMAC over base64-encoded data using the named transit key.
+func (t *TransitClient) HMAC(ctx context.Context, keyName, data string) (*TransitHmacResponse, error) {
+	body := map[string]string{"data": data}
 	var out TransitHmacResponse
 	if err := t.c.do(ctx, "POST", fmt.Sprintf("/v1/transit/hmac/%s", keyName), requestOptions{body: body, expectBody: true}, &out); err != nil {
 		return nil, err

@@ -79,7 +79,6 @@ pub use client::{
     // Transit types
     TransitDecryptResponse,
     TransitEncryptResponse,
-    TransitHashResponse,
     TransitHmacResponse,
     TransitKeyResponse,
     TransitKeyRotateResponse,

@@ -54,6 +54,9 @@ pub async fn try_create_token_lease(
     let target = wslvault_core::types::lease::LeaseTarget::Token {
         token_id: hash,
         principal_id: principal_id.to_string(),
+        // The token was issued just before this call with the same TTL, so this
+        // is an upper bound on its exp: a revocation kept this long outlives it.
+        token_expires_at: chrono::Utc::now().timestamp() + ttl,
     };
     let target_data = match serde_json::to_string(&target) {
         Ok(s) => s,
@@ -63,7 +66,8 @@ pub async fn try_create_token_lease(
         }
     };
 
-    let mut grpc = LeaseServiceClient::new(client.channel.clone());
+    let mut grpc =
+        LeaseServiceClient::new(wslvault_core::grpc_auth::authed(client.channel.clone()));
     match grpc
         .create_lease(CreateLeaseRequest {
             tenant_id: tenant_id.to_string(),
