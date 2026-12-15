@@ -689,8 +689,11 @@ mod tests {
         );
     }
 
+    /// A superuser claim is honoured only from the system key. Under the
+    /// shared secret every service holds, it is a forgery; that a genuine
+    /// superuser needs no policy is pinned by `is_platform_admin`'s tests.
     #[tokio::test]
-    async fn a_superuser_manages_policies_without_the_policy_name() {
+    async fn a_shared_secret_superuser_claim_is_refused() {
         let s = state();
         let su = token(&[], true);
         assert_eq!(
@@ -702,7 +705,7 @@ mod tests {
                 Some(everything("ops"))
             )
             .await,
-            StatusCode::CREATED
+            StatusCode::UNAUTHORIZED
         );
     }
 

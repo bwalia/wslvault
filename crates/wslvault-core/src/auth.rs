@@ -348,13 +348,24 @@ fn verify_token(token: &str) -> Result<TokenClaims, AuthFailure> {
     // its own tokens. The EdDSA path beside it has always cleared the flag.
     let mut validation = Validation::new(Algorithm::HS256);
     validation.validate_aud = false;
-    decode::<TokenClaims>(
+    let claims = decode::<TokenClaims>(
         token,
         &DecodingKey::from_secret(secret.as_bytes()),
         &validation,
     )
     .map(|data| data.claims)
-    .map_err(|e| AuthFailure(format!("invalid token: {e}")))
+    .map_err(|e| AuthFailure(format!("invalid token: {e}")))?;
+
+    // identity-service never issues a superuser token under this secret
+    // (`issue_for_tenant` refuses), but every service that verifies these
+    // tokens holds it and so could forge one, and the claim grants every
+    // tenant. Only the system key may sign it.
+    if claims.superuser {
+        return Err(AuthFailure(
+            "a superuser token must be signed by the system key, not the shared secret".to_string(),
+        ));
+    }
+    Ok(claims)
 }
 
 /// Optional lookup into the durable token-revocation list.
@@ -797,6 +808,36 @@ mod tests {
             vec!["read-only"],
             "policies must come from the token, not the X-Policies header"
         );
+    }
+
+    /// Every service holds the shared secret, so a superuser claim under it is
+    /// one any of them could have forged.
+    #[tokio::test]
+    async fn a_shared_secret_superuser_token_is_refused() {
+        use jsonwebtoken::{encode, EncodingKey, Header};
+
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        std::env::set_var(JWT_SECRET_ENV, "test-secret-at-least-32-bytes-long!!");
+        std::env::remove_var(TRUST_GATEWAY_HEADERS_ENV);
+
+        let token = encode(
+            &Header::new(Algorithm::HS256),
+            &serde_json::json!({
+                "sub": "forger",
+                "tenant_id": "acme",
+                "policies": [],
+                "superuser": true,
+                "exp": chrono::Utc::now().timestamp() + 3600,
+            }),
+            &EncodingKey::from_secret(b"test-secret-at-least-32-bytes-long!!"),
+        )
+        .expect("test token should encode");
+
+        let result =
+            resolve_identity(&headers(&[("authorization", &format!("Bearer {token}"))])).await;
+        std::env::remove_var(JWT_SECRET_ENV);
+
+        assert!(result.is_err(), "a forged superuser token must not verify");
     }
 
     // ── Superuser ────────────────────────────────────────────────────────────
