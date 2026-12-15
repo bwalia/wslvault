@@ -63,7 +63,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use tracing::{error, info, instrument};
 
-use crate::grpc::crypto_proto;
+use crate::crypto_proto;
 use crate::http::AppState;
 use crate::path::normalize_and_validate;
 use wslvault_core::auth::Identity;
