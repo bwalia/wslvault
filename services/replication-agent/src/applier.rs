@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use sqlx::PgConnection;
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 use wslvault_storage::pool::DbPool;
 
 use crate::conflict::{self, ConflictContext, Resolution};
@@ -553,11 +553,13 @@ async fn apply_api_key_upsert(
     let mfa_required = event.payload["mfa_required"].as_bool();
     let is_superuser = event.payload["is_superuser"].as_bool();
     // When the peer last edited the key's own fields; null for a key it never
-    // edited. Absent from a peer that predates 045, whose edits apply
-    // unconditionally, as they always did.
-    let updated_at: Option<chrono::DateTime<chrono::Utc>> =
-        serde_json::from_value(event.payload["updated_at"].clone()).unwrap_or(None);
-    let unordered = event.payload.get("updated_at").is_none();
+    // edited. A peer that predates 045 sends none: its event is ordered by
+    // when it was written, so a late or re-delivered one cannot undo a newer
+    // edit.
+    let updated_at: Option<chrono::DateTime<chrono::Utc>> = match event.payload.get("updated_at") {
+        None => Some(event.created_at),
+        Some(v) => serde_json::from_value(v.clone()).unwrap_or(None),
+    };
 
     // Stop the local trigger re-emitting this write as a fresh outbox event,
     // which would bounce the row between regions forever.
@@ -565,86 +567,78 @@ async fn apply_api_key_upsert(
         .execute(&mut *pool)
         .await?;
 
+    // The name can be taken here by another active key: two regions minted
+    // the same name before either heard of the other's key. The key's name is
+    // then kept apart here, rather than the event failing for good.
+    let unique_name = format!("{name}-{}", &id[..8.min(id.len())]);
+
     // A key this region has never held arrives whole.
-    sqlx::query(
-        r#"
-        INSERT INTO shared.api_keys
-            (id, tenant_id, name, key_hash, key_prefix, path_prefixes, policies,
-             created_by, created_at, expires_at, revoked_at, rate_limit_per_minute,
-             mfa_required, is_superuser, updated_at)
-        VALUES ($1::uuid, $2::uuid, $3, $4, $5, $6, $7, $8, now(), $9, $10, $11,
-                COALESCE($12, false), COALESCE($13, false), $14)
-        ON CONFLICT (id) DO NOTHING
-        "#,
-    )
-    .bind(&id)
-    .bind(&tenant_id)
-    .bind(&name)
-    .bind(&key_hash)
-    .bind(&key_prefix)
-    .bind(&path_prefixes)
-    .bind(&policies)
-    .bind(&created_by)
-    .bind(expires_at)
-    .bind(revoked_at)
-    .bind(rate_limit)
-    .bind(mfa_required)
-    .bind(is_superuser)
-    .bind(updated_at)
-    .execute(&mut *pool)
-    .await?;
+    let insert = |name: String| {
+        sqlx::query(
+            r#"
+            INSERT INTO shared.api_keys
+                (id, tenant_id, name, key_hash, key_prefix, path_prefixes, policies,
+                 created_by, created_at, expires_at, revoked_at, rate_limit_per_minute,
+                 mfa_required, is_superuser, updated_at)
+            VALUES ($1::uuid, $2::uuid, $3, $4, $5, $6, $7, $8, now(), $9, $10, $11,
+                    COALESCE($12, false), COALESCE($13, false), $14)
+            ON CONFLICT (id) DO NOTHING
+            "#,
+        )
+        .bind(id.clone())
+        .bind(tenant_id.clone())
+        .bind(name)
+        .bind(key_hash.clone())
+        .bind(key_prefix.clone())
+        .bind(path_prefixes.clone())
+        .bind(policies.clone())
+        .bind(created_by.clone())
+        .bind(expires_at)
+        .bind(revoked_at)
+        .bind(rate_limit)
+        .bind(mfa_required)
+        .bind(is_superuser)
+        .bind(updated_at)
+    };
+    if name_clash(pool, insert(name.clone())).await? {
+        warn!(key_id = %id, name = %name, renamed = %unique_name,
+            "a peer's key has the name of another active key here; renamed it here");
+        insert(unique_name.clone()).execute(&mut *pool).await?;
+    }
 
     // The key's own fields: the newest edit wins. A peer that never edited
     // them (null) holds a copy, not an edit.
-    //
-    // A savepoint, because the new name can be taken here by another active
-    // key (two regions minted the same name before keys replicated). That
-    // edit is then skipped rather than failing the whole event, which also
-    // carries revocation and MFA state.
-    sqlx::query("SAVEPOINT api_key_fields")
-        .execute(&mut *pool)
-        .await?;
-    let fields = sqlx::query(
-        r#"
-        UPDATE shared.api_keys SET
-            name                  = $2,
-            key_hash              = $3,
-            key_prefix            = $4,
-            path_prefixes         = $5,
-            policies              = $6,
-            expires_at            = $7,
-            rate_limit_per_minute = $8,
-            updated_at            = COALESCE($9, updated_at)
-        WHERE id = $1::uuid
-          AND ($10 OR (updated_at IS NULL AND $9::timestamptz IS NOT NULL) OR updated_at < $9)
-        "#,
-    )
-    .bind(&id)
-    .bind(&name)
-    .bind(&key_hash)
-    .bind(&key_prefix)
-    .bind(&path_prefixes)
-    .bind(&policies)
-    .bind(expires_at)
-    .bind(rate_limit)
-    .bind(updated_at)
-    .bind(unordered)
-    .execute(&mut *pool)
-    .await;
-    match fields {
-        Ok(_) => {}
-        Err(sqlx::Error::Database(e)) if e.code().as_deref() == Some("23505") => {
-            sqlx::query("ROLLBACK TO SAVEPOINT api_key_fields")
-                .execute(&mut *pool)
-                .await?;
-            warn!(
-                key_id = %id,
-                name = %name,
-                "a peer renamed this key to a name another active key holds here; \
-                 keeping this region's fields for it"
-            );
-        }
-        Err(e) => return Err(e.into()),
+    let fields = |name: Option<String>| {
+        sqlx::query(
+            r#"
+            UPDATE shared.api_keys SET
+                name                  = COALESCE($2, name),
+                key_hash              = $3,
+                key_prefix            = $4,
+                path_prefixes         = $5,
+                policies              = $6,
+                expires_at            = $7,
+                rate_limit_per_minute = $8,
+                updated_at            = $9
+            WHERE id = $1::uuid
+              AND $9::timestamptz IS NOT NULL
+              AND (updated_at IS NULL OR updated_at < $9)
+            "#,
+        )
+        .bind(id.clone())
+        .bind(name)
+        .bind(key_hash.clone())
+        .bind(key_prefix.clone())
+        .bind(path_prefixes.clone())
+        .bind(policies.clone())
+        .bind(expires_at)
+        .bind(rate_limit)
+        .bind(updated_at)
+    };
+    if name_clash(pool, fields(Some(name.clone()))).await? {
+        warn!(key_id = %id, name = %name,
+            "a peer renamed this key to the name of another active key here; kept its name here");
+        fields(None).execute(&mut *pool).await?;
     }
 
     // What only moves one way. A peer can revoke a key, require its second
@@ -678,6 +672,29 @@ async fn apply_api_key_upsert(
     Ok(())
 }
 
+/// Run `query` in a savepoint, and say whether it failed only because an
+/// active key in the tenant already has its name. Any other error is returned.
+async fn name_clash(
+    pool: &mut PgConnection,
+    query: sqlx::query::Query<'_, sqlx::Postgres, sqlx::postgres::PgArguments>,
+) -> anyhow::Result<bool> {
+    sqlx::query("SAVEPOINT api_key_name")
+        .execute(&mut *pool)
+        .await?;
+    match query.execute(&mut *pool).await {
+        Ok(_) => Ok(false),
+        Err(sqlx::Error::Database(e))
+            if e.constraint() == Some("idx_api_keys_tenant_name_active") =>
+        {
+            sqlx::query("ROLLBACK TO SAVEPOINT api_key_name")
+                .execute(&mut *pool)
+                .await?;
+            Ok(true)
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
 /// A peer's enrolment for a key: 042's `mfa` payload.
 #[derive(serde::Deserialize)]
 struct PeerMfa {
@@ -695,7 +712,7 @@ struct PeerRecoveryCode {
 
 #[derive(Debug, PartialEq)]
 enum Enrolment {
-    /// Install the peer's authenticator and its recovery codes.
+    /// Install the peer's authenticator.
     Take,
     /// Keep this region's. `same` when the peer holds that one too.
     Keep { same: bool },
@@ -703,45 +720,47 @@ enum Enrolment {
 
 /// Which authenticator a key keeps when a peer's enrolment arrives.
 ///
-/// The first one confirmed wins. Nothing in the product replaces a confirmed
-/// authenticator, so a second one confirmed elsewhere can only come from a
-/// region that never heard of the first: one holding a stale copy of the key,
-/// where whoever has the key alone could enrol their own. A pending enrolment
-/// never displaces a confirmed one. It does displace one pending here: anyone
-/// holding the key can replace a pending enrolment anyway, and a holder who
-/// restarted enrolment must be able to confirm it in either region.
+/// Only a confirmed one replicates. A pending enrolment is confirmed in the
+/// region it was started in; one from a peer is ignored (045 stops sending
+/// them; a peer still on 042 sends them).
+///
+/// Between confirmed ones, the first confirmed wins. Nothing in the product
+/// replaces a confirmed authenticator, so a second one confirmed elsewhere can
+/// only come from a region that never heard of the first: one holding a stale
+/// copy of the key, where whoever has the key alone could enrol their own.
 fn decide(
     local: Option<(&str, Option<chrono::DateTime<chrono::Utc>>)>,
     peer: &PeerMfa,
 ) -> Enrolment {
-    let Some((secret, confirmed)) = local else {
-        return Enrolment::Take;
+    let same = local.is_some_and(|(secret, _)| secret == peer.wrapped_secret);
+    let Some(there) = peer.confirmed_at else {
+        return Enrolment::Keep { same };
     };
-    match (confirmed, peer.confirmed_at) {
-        (None, _) => Enrolment::Take,
-        (Some(here), Some(there)) if there < here => Enrolment::Take,
-        _ => Enrolment::Keep {
-            same: secret == peer.wrapped_secret,
-        },
+    match local {
+        None | Some((_, None)) => Enrolment::Take,
+        Some((_, Some(here))) if there < here => Enrolment::Take,
+        _ => Enrolment::Keep { same },
     }
 }
 
 /// Whether a peer's recovery codes for the same authenticator replace this
-/// region's: when they were generated later.
+/// region's: when they were generated later. A peer that predates 045 sends
+/// no created_at; its announcement is the nearest thing to when its set was
+/// generated, so a late or re-delivered event cannot bring back a set that
+/// was replaced since.
 fn newer_codes(
     peer: &[PeerRecoveryCode],
     local_newest: Option<chrono::DateTime<chrono::Utc>>,
+    announced_at: chrono::DateTime<chrono::Utc>,
 ) -> bool {
-    if peer.is_empty() {
+    let Some(peer_newest) = peer
+        .iter()
+        .map(|c| c.created_at.unwrap_or(announced_at))
+        .max()
+    else {
         return false;
-    }
-    // A peer that predates 045 sends no created_at; its set applies, as it
-    // always did.
-    if peer.iter().any(|c| c.created_at.is_none()) {
-        return true;
-    }
-    let peer_newest = peer.iter().filter_map(|c| c.created_at).max();
-    local_newest.is_none_or(|here| peer_newest > Some(here))
+    };
+    local_newest.is_none_or(|here| peer_newest > here)
 }
 
 /// Bring this key's enrolment and recovery codes in line with a peer's, as
@@ -772,23 +791,27 @@ async fn apply_api_key_mfa(
     .fetch_optional(&mut *pool)
     .await?;
 
-    let take_codes = match decide(local.as_ref().map(|(s, c)| (s.as_str(), *c)), &peer) {
+    let same = match decide(local.as_ref().map(|(s, c)| (s.as_str(), *c)), &peer) {
         Enrolment::Keep { same: false } => {
-            warn!(
-                key_id,
-                "a peer holds a different authenticator for this key; keeping this region's"
-            );
+            if peer.confirmed_at.is_some() {
+                error!(
+                    key_id,
+                    "a peer holds a different authenticator for this key, confirmed after this \
+                     region's; keeping this region's"
+                );
+            }
             return Ok(());
         }
         Enrolment::Take => {
-            if let Some((secret, Some(_))) = &local {
-                if *secret != peer.wrapped_secret {
-                    warn!(
-                        key_id,
-                        "a peer holds an authenticator for this key confirmed before this \
-                         region's; replacing this region's with it"
-                    );
-                }
+            let same = local
+                .as_ref()
+                .is_some_and(|(secret, _)| *secret == peer.wrapped_secret);
+            if let Some((_, Some(_))) = local.as_ref().filter(|_| !same) {
+                error!(
+                    key_id,
+                    "a peer holds a different authenticator for this key, confirmed before \
+                     this region's; replacing this region's with it"
+                );
             }
             // A different authenticator starts with its own replay window and
             // no lockout: failures run up against the one it replaces say
@@ -814,17 +837,23 @@ async fn apply_api_key_mfa(
             .bind(peer.confirmed_at)
             .execute(&mut *pool)
             .await?;
-            true
+            same
         }
-        Enrolment::Keep { same: true } => {
-            let local_newest: Option<chrono::DateTime<chrono::Utc>> = sqlx::query_scalar(
-                "SELECT max(created_at) FROM shared.mfa_recovery_codes WHERE api_key_id = $1::uuid",
-            )
-            .bind(key_id)
-            .fetch_one(&mut *pool)
-            .await?;
-            newer_codes(&peer.recovery_codes, local_newest)
-        }
+        Enrolment::Keep { same: true } => true,
+    };
+
+    // A different authenticator brings its own codes. For the same one, the
+    // set generated last wins.
+    let take_codes = if same {
+        let local_newest: Option<chrono::DateTime<chrono::Utc>> = sqlx::query_scalar(
+            "SELECT max(created_at) FROM shared.mfa_recovery_codes WHERE api_key_id = $1::uuid",
+        )
+        .bind(key_id)
+        .fetch_one(&mut *pool)
+        .await?;
+        newer_codes(&peer.recovery_codes, local_newest, announced_at)
+    } else {
+        true
     };
 
     if take_codes {
@@ -1221,16 +1250,17 @@ mod api_key_mfa_tests {
         }
         .into();
         payload["name"] = "peer".into();
-        let event = |payload: serde_json::Value| ReplicationEvent {
+        let event_at = |payload: serde_json::Value, created_at| ReplicationEvent {
             id: uuid::Uuid::now_v7(),
             event_type: "api_key_upsert".into(),
             source_region: "peer".into(),
             payload,
             vector_clock: serde_json::json!({}),
-            created_at: chrono::Utc::now(),
+            created_at,
             txid: None,
             seq: None,
         };
+        let event = |payload| event_at(payload, chrono::Utc::now());
         apply_event(&pool, &event(payload.clone()), "lww", "local")
             .await
             .unwrap();
@@ -1347,15 +1377,31 @@ mod api_key_mfa_tests {
         let (_, _, _, secret, codes) = state().await.unwrap();
         assert_eq!((secret.as_str(), codes), ("dek:wrapped", 2));
 
-        // A peer that predates 045 sends no updated_at: its edit applies, as
-        // edits always did, and leaves this region's updated_at alone.
+        // A peer that predates 045 sends no updated_at: its edit is ordered by
+        // when it was written, so a late one does not undo a newer edit.
         let mut legacy = payload.clone();
         legacy.as_object_mut().unwrap().remove("updated_at");
         legacy["name"] = "legacy".into();
-        apply_event(&pool, &event(legacy), "lww", "local")
+        let late = event_at(legacy.clone(), later - chrono::Duration::seconds(30));
+        apply_event(&pool, &late, "lww", "local").await.unwrap();
+        assert_eq!(state().await.unwrap().0, "renamed");
+        let newer = event_at(legacy, later + chrono::Duration::seconds(1));
+        apply_event(&pool, &newer, "lww", "local").await.unwrap();
+        assert_eq!(state().await.unwrap().0, "legacy");
+
+        // A peer's pending enrolment is ignored: it is confirmed where it was
+        // started, and must never displace a confirmed one.
+        let mut pending = payload.clone();
+        pending["mfa"] = serde_json::json!({
+            "wrapped_secret": "dek:pending",
+            "confirmed_at": null,
+            "recovery_codes": [{ "code_hash": "p".repeat(64), "used_at": null, "created_at": later }],
+        });
+        apply_event(&pool, &event(pending), "lww", "local")
             .await
             .unwrap();
-        assert_eq!(state().await.unwrap().0, "legacy");
+        let (_, _, _, secret, codes) = state().await.unwrap();
+        assert_eq!((secret.as_str(), codes), ("dek:wrapped", 2));
 
         // One confirmed before this region's replaces it, with its codes.
         let earlier = chrono::Utc::now() - chrono::Duration::hours(1);
@@ -1388,9 +1434,40 @@ mod api_key_mfa_tests {
         .await
         .unwrap();
         assert_eq!((regenerated, state().await.unwrap().4), (2, 2));
+        let codes_now = move || {
+            sqlx::query_scalar::<_, String>(
+                "SELECT string_agg(left(code_hash, 1), '' ORDER BY code_hash)
+                 FROM shared.mfa_recovery_codes WHERE api_key_id = $1",
+            )
+            .bind(peer_key)
+            .fetch_one(db)
+        };
 
-        // A rename to a name another active key holds here is skipped, and
-        // the rest of the event still applies.
+        // The same authenticator, from an event confirmed even earlier: it is
+        // taken, but its older code set does not replace the newer one.
+        let mut older_set = first.clone();
+        older_set["mfa"]["confirmed_at"] =
+            serde_json::to_value(earlier - chrono::Duration::minutes(1)).unwrap();
+        older_set["mfa"]["recovery_codes"] = serde_json::json!([
+            { "code_hash": "g".repeat(64), "used_at": null,
+              "created_at": earlier - chrono::Duration::minutes(1) },
+        ]);
+        apply_event(&pool, &event(older_set), "lww", "local")
+            .await
+            .unwrap();
+        assert_eq!(codes_now().await.unwrap(), "ef");
+
+        // Nor does a set from a peer that predates 045, announced before it.
+        let mut legacy_set = first.clone();
+        legacy_set["mfa"]["recovery_codes"] =
+            serde_json::json!([{ "code_hash": "h".repeat(64), "used_at": null }]);
+        apply_event(&pool, &event_at(legacy_set, earlier), "lww", "local")
+            .await
+            .unwrap();
+        assert_eq!(codes_now().await.unwrap(), "ef");
+
+        // A rename to a name another active key holds here keeps this
+        // region's name, and the rest of the event still applies.
         sqlx::query(
             "INSERT INTO shared.api_keys (id, tenant_id, name, key_hash, key_prefix, created_by)
              VALUES ($1, $2, 'taken', $3, 'wslv_tkn', 'test')",
@@ -1404,18 +1481,64 @@ mod api_key_mfa_tests {
         let mut clash = first;
         clash["name"] = "taken".into();
         clash["updated_at"] = serde_json::to_value(later + chrono::Duration::seconds(5)).unwrap();
-        clash["revoked_at"] = serde_json::to_value(chrono::Utc::now()).unwrap();
-        apply_event(&pool, &event(clash), "lww", "local")
+        clash["policies"] = serde_json::json!(["clashed"]);
+        apply_event(&pool, &event(clash.clone()), "lww", "local")
             .await
             .unwrap();
-        let (name, revoked): (String, bool) = sqlx::query_as(
-            "SELECT name, revoked_at IS NOT NULL FROM shared.api_keys WHERE id = $1",
-        )
-        .bind(peer_key)
-        .fetch_one(db)
-        .await
-        .unwrap();
-        assert_eq!((name.as_str(), revoked), ("legacy", true));
+        let (name, policies): (String, Vec<String>) =
+            sqlx::query_as("SELECT name, policies FROM shared.api_keys WHERE id = $1")
+                .bind(peer_key)
+                .fetch_one(db)
+                .await
+                .unwrap();
+        assert_eq!(
+            (name.as_str(), policies),
+            ("legacy", vec!["clashed".into()])
+        );
+
+        // A key the peer minted under a name an active key holds here arrives
+        // under a name kept apart, rather than failing for good.
+        let newcomer = uuid::Uuid::now_v7();
+        let mut minted = clash;
+        minted["id"] = newcomer.to_string().into();
+        minted["key_hash_b64"] = {
+            use base64::Engine as _;
+            base64::engine::general_purpose::STANDARD.encode(newcomer.as_bytes())
+        }
+        .into();
+        apply_event(&pool, &event(minted), "lww", "local")
+            .await
+            .unwrap();
+        let name: String = sqlx::query_scalar("SELECT name FROM shared.api_keys WHERE id = $1")
+            .bind(newcomer)
+            .fetch_one(db)
+            .await
+            .unwrap();
+        assert_eq!(name, format!("taken-{}", &newcomer.to_string()[..8]));
+
+        // A key with only a pending enrolment announces none.
+        let half = uuid::Uuid::now_v7();
+        for sql in [
+            "INSERT INTO shared.api_keys (id, tenant_id, name, key_hash, key_prefix, created_by)
+             VALUES ($1, $2, 'half', $3, 'wslv_hlf', 'test')",
+            "INSERT INTO shared.mfa_totp (api_key_id, tenant_id, wrapped_secret)
+             VALUES ($1, $2, 'dek:half')",
+        ] {
+            sqlx::query(sql)
+                .bind(half)
+                .bind(tenant)
+                .bind(half.as_bytes().to_vec())
+                .execute(db)
+                .await
+                .unwrap();
+        }
+        let announced: bool =
+            sqlx::query_scalar("SELECT system.api_key_replication_payload($1) ? 'mfa'")
+                .bind(half)
+                .fetch_one(db)
+                .await
+                .unwrap();
+        assert!(!announced, "a pending enrolment is not announced");
     }
 }
 
@@ -1450,21 +1573,25 @@ mod enrolment_tests {
     }
 
     #[test]
-    fn a_pending_enrolment_displaces_only_a_pending_one() {
-        assert_eq!(decide(None, &peer("theirs", None)), Enrolment::Take);
+    fn a_peers_pending_enrolment_is_ignored() {
+        assert_eq!(
+            decide(None, &peer("theirs", None)),
+            Enrolment::Keep { same: false }
+        );
         assert_eq!(
             decide(Some(("mine", None)), &peer("theirs", None)),
-            Enrolment::Take,
-            "a restarted enrolment replaces the pending one"
+            Enrolment::Keep { same: false }
         );
         assert_eq!(
             decide(Some(("mine", Some(at(100)))), &peer("theirs", None)),
             Enrolment::Keep { same: false }
         );
+        // A confirmed one replaces a pending one here, or fills a gap.
         assert_eq!(
-            decide(Some(("mine", None)), &peer("mine", Some(100))),
+            decide(Some(("mine", None)), &peer("theirs", Some(100))),
             Enrolment::Take
         );
+        assert_eq!(decide(None, &peer("theirs", Some(100))), Enrolment::Take);
     }
 
     #[test]
@@ -1474,13 +1601,17 @@ mod enrolment_tests {
                 created_at: created.map(at),
             }]
         };
-        assert!(newer_codes(&set(Some(200)), Some(at(100))));
-        assert!(!newer_codes(&set(Some(100)), Some(at(100))));
-        assert!(newer_codes(&set(Some(100)), None));
-        assert!(!newer_codes(&[], None), "an empty set replaces nothing");
+        let announced = at(150);
+        assert!(newer_codes(&set(Some(200)), Some(at(100)), announced));
+        assert!(!newer_codes(&set(Some(100)), Some(at(100)), announced));
+        assert!(newer_codes(&set(Some(100)), None, announced));
         assert!(
-            newer_codes(&set(None), Some(at(100))),
-            "a peer that predates 045 applies as it always did"
+            !newer_codes(&[], None, announced),
+            "an empty set replaces nothing"
         );
+        // A peer that predates 045 sends no created_at: its set counts as
+        // generated when it was announced.
+        assert!(newer_codes(&set(None), Some(at(100)), announced));
+        assert!(!newer_codes(&set(None), Some(at(200)), announced));
     }
 }

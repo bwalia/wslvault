@@ -28,11 +28,12 @@
 --   has not heard of it.
 --
 --   The payload gains updated_at, and each recovery code's created_at, which
---   orders regenerated sets. It leaves out `mfa` when the key has no
---   enrolment, and mfa_required / is_superuser when false: a peer still
---   running 042's applier reads "absent" as "keep what you have", where it
---   read null and false as "remove". So once this runs in a region, nothing
---   that region announces can strip MFA anywhere, whatever the peer runs.
+--   orders regenerated sets. It leaves out `mfa` unless the key has a
+--   confirmed enrolment, and mfa_required / is_superuser when false: a peer
+--   still running 042's applier reads "absent" as "keep what you have", where
+--   it read null and false as "remove", and it installs any enrolment it is
+--   sent over its own, so a pending one would replace a confirmed one there.
+--   A pending enrolment is confirmed where it was started.
 --
 --   Re-announcing existing keys to bring peers up to date is left to a later
 --   migration, to run once every region applies these rules: a peer still on
@@ -126,7 +127,7 @@ AS $$
                 ), '[]'::jsonb)
             )
             FROM shared.mfa_totp t
-            WHERE t.api_key_id = k.id
+            WHERE t.api_key_id = k.id AND t.confirmed_at IS NOT NULL
         )
     )
     AS p
