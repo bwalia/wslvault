@@ -85,9 +85,13 @@ async fn apply_event_inner(
 
 /// When the write an event announces took effect at its origin: the time in
 /// its payload (`field`), which is the row's own (046), or, from a peer that
-/// predates 046, when the event was written.
+/// predates 046, when the event was written. In microseconds, as Postgres
+/// stores it, so it compares equal to the same time read back from a row.
 fn written_at(event: &ReplicationEvent, field: &str) -> chrono::DateTime<chrono::Utc> {
-    serde_json::from_value(event.payload[field].clone()).unwrap_or(event.created_at)
+    use chrono::SubsecRound as _;
+    serde_json::from_value(event.payload[field].clone())
+        .unwrap_or(event.created_at)
+        .trunc_subsecs(6)
 }
 
 /// Apply a `dek_upsert` event: install a peer region's data-encryption key so
@@ -1346,7 +1350,8 @@ mod tests {
             txid: None,
             seq: None,
         };
-        let now = chrono::Utc::now();
+        // With nanoseconds, which Postgres does not store.
+        let now = chrono::Utc::now() + chrono::Duration::nanoseconds(789);
         let write = |ciphertext: &str, at| {
             event(
                 "secret_upsert",
@@ -1385,7 +1390,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             (version, updated_at, ciphertext.as_str()),
-            (2, second.created_at, "two")
+            (2, written_at(&second, "updated_at"), "two")
         );
 
         // A tenant deletion applies even from an event older than the local
@@ -1409,7 +1414,10 @@ mod tests {
                 .fetch_one(db)
                 .await
                 .unwrap();
-        assert_eq!(deleted_at, Some(long_ago));
+        assert_eq!(
+            deleted_at,
+            Some(chrono::SubsecRound::trunc_subsecs(long_ago, 6))
+        );
     }
 
     /// A local policy delete emits `policy_delete`; applying a peer's
