@@ -107,7 +107,7 @@ async fn apply_dek_upsert(pool: &mut PgConnection, event: &ReplicationEvent) -> 
         INSERT INTO system.key_descriptors
             (id, version, algorithm, purpose, state, tenant_id, wrapped_key)
         VALUES ($1::uuid, $2, $3, 'data_encryption', 'active', $4::uuid, $5)
-        ON CONFLICT (id) DO NOTHING
+        ON CONFLICT (id, version) DO NOTHING
         "#,
     )
     .bind(key_id)

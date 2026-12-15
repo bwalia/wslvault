@@ -217,6 +217,7 @@ async fn seal(State(state): State<Arc<SysState>>, headers: HeaderMap) -> Respons
     }
 
     state.seal.seal().await;
+    state.kek_store.forget_keys().await;
     warn!("vault SEALED by operator request; crypto operations will fail until unsealed");
     (StatusCode::OK, Json(state.seal.status().await)).into_response()
 }
