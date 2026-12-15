@@ -121,10 +121,12 @@ pub async fn confirm(
     api_key_id: Uuid,
     step: i64,
 ) -> Result<(), VaultError> {
+    // Only a pending enrolment: confirming twice must not rewind
+    // `last_used_step`, which is the replay defence.
     let confirmed = sqlx::query(
         "UPDATE shared.mfa_totp
          SET confirmed_at = now(), last_used_step = $2
-         WHERE api_key_id = $1",
+         WHERE api_key_id = $1 AND confirmed_at IS NULL",
     )
     .bind(api_key_id)
     .bind(step)
@@ -180,10 +182,16 @@ pub async fn try_consume_step(
 }
 
 /// Whether the key is locked out after too many wrong codes.
+///
+/// Locks the enrolment row until the transaction ends. Without that, parallel
+/// guesses all read the count before any of them recorded a failure, so a
+/// burst of requests got far more than the allowed number of tries. With it,
+/// they queue and each sees the failures before it.
 pub async fn is_locked_out(conn: &mut PgConnection, api_key_id: Uuid) -> Result<bool, VaultError> {
     let locked: Option<bool> = sqlx::query_scalar(
         "SELECT COALESCE(locked_until > now(), false)
-         FROM shared.mfa_totp WHERE api_key_id = $1",
+         FROM shared.mfa_totp WHERE api_key_id = $1
+         FOR UPDATE",
     )
     .bind(api_key_id)
     .fetch_optional(&mut *conn)

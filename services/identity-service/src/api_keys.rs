@@ -2353,6 +2353,16 @@ pub async fn handle_mfa_confirm(
         }
     };
 
+    // A confirmed authenticator is not re-confirmed: it would rewind the replay
+    // defence and turn this endpoint into a code checker for a live factor.
+    if enrolment.is_active() {
+        return (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({ "message": "this key's authenticator is already confirmed" })),
+        )
+            .into_response();
+    }
+
     let secret = match crypto
         .unwrap(
             enrolment.tenant_id.to_string(),
@@ -2372,8 +2382,42 @@ pub async fn handle_mfa_confirm(
         }
     };
 
+    // Same lockout as login. Without it this endpoint was an unlimited code
+    // oracle for anyone holding the API key.
+    let unavailable = || {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({ "message": "could not confirm the enrolment" })),
+        )
+            .into_response()
+    };
+    match wslvault_storage::mfa_store::is_locked_out(scope.conn(), validated.key_id).await {
+        Ok(false) => {}
+        Ok(true) => return mfa_locked_out(validated.key_id),
+        Err(e) => {
+            error!(error = %e, "could not read the MFA lockout");
+            return unavailable();
+        }
+    }
+
     let now = chrono::Utc::now().timestamp();
     let Some(step) = crate::mfa::verify_code(&secret, &req.code, now) else {
+        // Committed so the failure counts even though the request fails.
+        let recorded = wslvault_storage::mfa_store::record_failed_code(
+            scope.conn(),
+            validated.key_id,
+            MFA_MAX_FAILURES,
+            MFA_LOCKOUT_SECS,
+        )
+        .await;
+        if let Err(e) = recorded {
+            error!(error = %e, "could not record the failed MFA code");
+            return unavailable();
+        }
+        if let Err(e) = scope.commit().await {
+            error!(error = %e, "could not commit the failed MFA code");
+            return unavailable();
+        }
         return (
             StatusCode::FORBIDDEN,
             Json(serde_json::json!({ "message": "that code does not match the enrolment" })),
@@ -2381,14 +2425,14 @@ pub async fn handle_mfa_confirm(
             .into_response();
     };
 
-    if let Err(e) = wslvault_storage::mfa_store::confirm(scope.conn(), validated.key_id, step).await
-    {
+    let confirmed = async {
+        wslvault_storage::mfa_store::confirm(scope.conn(), validated.key_id, step).await?;
+        wslvault_storage::mfa_store::clear_failed_codes(scope.conn(), validated.key_id).await
+    }
+    .await;
+    if let Err(e) = confirmed {
         error!(error = %e, "could not confirm the enrolment");
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({ "message": "could not confirm the enrolment" })),
-        )
-            .into_response();
+        return unavailable();
     }
 
     // Without this the ScopedTx rolls back on drop and the confirmation is
