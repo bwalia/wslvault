@@ -164,7 +164,13 @@ async fn init(State(state): State<Arc<SysState>>, body: Option<Json<InitRequest>
     // be handed shares for a root key that was never stored.
     if let Err(e) = wslvault_storage::seal_store::save_initial(pool, &material).await {
         error!(error = %e, "failed to persist seal configuration");
-        state.seal.seal().await;
+        // Another replica may have initialized first: adopt what is stored.
+        // Otherwise forget ours, so this process is not "initialized" with
+        // shares nobody was given.
+        match wslvault_storage::seal_store::load(pool).await {
+            Ok(Some(stored)) => state.seal.load(stored).await,
+            _ => state.seal.abandon_init().await,
+        }
         return err(
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("seal configuration could not be stored, vault is NOT initialized: {e}"),
