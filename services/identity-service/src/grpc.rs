@@ -229,7 +229,9 @@ impl IdentityService for IdentityServiceImpl {
     /// Authenticates a caller using the supplied method and issues a new JWT.
     ///
     /// Supported methods:
-    /// - `TokenAuth`: validates an existing token and re-issues a fresh one.
+    /// - `TokenAuth`: refused. Re-issuing a fresh token for a valid one let a
+    ///   holder renew forever, past the revocation of the API key behind it,
+    ///   and turned a shared-secret (HS256) token into a per-tenant signed one.
     /// - `OidcAuth`: stub — not yet integrated with an OIDC provider.
     /// - `MtlsAuth`: validates a PEM-encoded X.509 client certificate against
     ///   the configured trusted CA and issues a token for the cert principal.
@@ -249,30 +251,10 @@ impl IdentityService for IdentityServiceImpl {
 
         // Resolve (principal_id, policies) from the supplied auth method.
         let (principal_id, policies): (String, Vec<String>) = match method {
-            Method::Token(token_auth) => {
-                if self.is_revoked(&token_auth.token).await {
-                    return Err(Status::unauthenticated("token has been revoked"));
-                }
-
-                let claims = self
-                    .verify(&token_auth.token)
-                    .await
-                    .map_err(vault_err_to_status)?;
-
-                // Confirm the token belongs to the requested tenant.
-                if claims.tenant_id != req.tenant_id {
-                    warn!(
-                        principal_id = %claims.sub,
-                        token_tenant = %claims.tenant_id,
-                        request_tenant = %req.tenant_id,
-                        "tenant mismatch during token authentication"
-                    );
-                    return Err(Status::permission_denied(
-                        "token does not belong to the requested tenant",
-                    ));
-                }
-
-                (claims.sub, claims.policies)
+            Method::Token(_) => {
+                return Err(Status::unimplemented(
+                    "token renewal is not supported: authenticate with the original credential",
+                ));
             }
             Method::Oidc(oidc_auth) => {
                 // Require that an OIDC manager is configured; return a clear
@@ -898,7 +880,8 @@ mod tests {
     /// minted under the shared secret, which verifiers refuse.
     #[tokio::test]
     async fn a_platform_admin_account_needs_per_tenant_keys() {
-        let err = svc()
+        let svc = svc();
+        let err = svc
             .create_service_account(create_req_with(
                 "t1",
                 Some(&admin_token("t1")),
@@ -907,6 +890,24 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.code(), tonic::Code::Internal);
+        assert!(
+            svc.store.list_principals("t1").unwrap().is_empty(),
+            "no account may be stored when its token could not be issued"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_token_cannot_be_renewed() {
+        let err = svc()
+            .authenticate(Request::new(AuthenticateRequest {
+                tenant_id: "t1".into(),
+                method: Some(Method::Token(crate::proto::TokenAuth {
+                    token: admin_token("t1"),
+                })),
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Unimplemented);
     }
 
     #[tokio::test]

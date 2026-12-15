@@ -2426,7 +2426,13 @@ pub async fn handle_mfa_confirm(
     };
 
     let confirmed = async {
-        wslvault_storage::mfa_store::confirm(scope.conn(), validated.key_id, step).await?;
+        wslvault_storage::mfa_store::confirm(
+            scope.conn(),
+            validated.key_id,
+            &enrolment.wrapped_secret,
+            step,
+        )
+        .await?;
         wslvault_storage::mfa_store::clear_failed_codes(scope.conn(), validated.key_id).await
     }
     .await;
@@ -3312,6 +3318,12 @@ mod tests {
             "carrying the administrator policy must not confer the ability to \
              mint cross-tenant superuser keys"
         );
+        // The superuser check, not the admin gate's own 403.
+        let body = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["code"], "superuser_grant_denied");
     }
 
     /// The bootstrap token may, because that is how the first one exists.

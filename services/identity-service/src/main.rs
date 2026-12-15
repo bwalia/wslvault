@@ -219,8 +219,6 @@ async fn main() -> Result<(), anyhow::Error> {
     // so the same signing secret is available to the API key HTTP exchange endpoint.
     let token_manager_for_api_keys = token_manager.clone();
     let principal_store = PrincipalStore::new();
-    // Clone before `principal_store` is moved into `IdentityServiceImpl` so
-    // the SCIM handlers can share the same store for principal provisioning.
 
     // Build the optional mTLS manager when mTLS authentication is enabled.
     let mtls_manager: Option<Arc<MtlsManager>> = if config.mtls_enabled {
@@ -708,12 +706,10 @@ async fn main() -> Result<(), anyhow::Error> {
     };
 
     // Build the HTTP router: health probes + tenant CRUD + API key endpoints
-    // + SCIM 2.0 provisioning + quota management endpoints.
+    // + quota management endpoints.
     //
     // Swagger UI is served at /swagger-ui (OpenAPI JSON at
     // /api-docs/openapi.json) for interactive API exploration.
-    // SCIM endpoints are excluded from the OpenAPI doc — they follow RFC 7644
-    // and are documented separately.
     use utoipa::OpenApi as _;
     use utoipa_swagger_ui::SwaggerUi;
 

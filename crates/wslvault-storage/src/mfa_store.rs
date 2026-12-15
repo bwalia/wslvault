@@ -119,17 +119,21 @@ pub async fn upsert_pending(
 pub async fn confirm(
     conn: &mut PgConnection,
     api_key_id: Uuid,
+    wrapped_secret: &str,
     step: i64,
 ) -> Result<(), VaultError> {
     // Only a pending enrolment: confirming twice must not rewind
-    // `last_used_step`, which is the replay defence.
+    // `last_used_step`, which is the replay defence. And only the secret the
+    // code was checked against: a re-enrol racing this request swaps in a new
+    // secret the holder has never seen, and confirming that locks them out.
     let confirmed = sqlx::query(
         "UPDATE shared.mfa_totp
          SET confirmed_at = now(), last_used_step = $2
-         WHERE api_key_id = $1 AND confirmed_at IS NULL",
+         WHERE api_key_id = $1 AND confirmed_at IS NULL AND wrapped_secret = $3",
     )
     .bind(api_key_id)
     .bind(step)
+    .bind(wrapped_secret)
     .execute(&mut *conn)
     .await
     .map_err(|e| VaultError::Database {
