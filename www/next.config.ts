@@ -1,12 +1,15 @@
 import type { NextConfig } from "next";
 
 /**
- * Two build modes, mirroring the vantiq marketing site.
+ * Build modes.
  *
- * Default: a normal Next dev/server build for local work.
+ * Default: a Node server build (`next build` + `next start`, or the standalone
+ * output in the Dockerfile). The blog (/blogs) and contact form (/contact)
+ * need it: they read and write OpsAPI on the server, with ISR revalidation and
+ * the /api/revalidate and /api/contact route handlers.
  *
- * NEXT_STATIC_EXPORT=true: a static export for GitHub Pages, which serves files
- * rather than running a Node server. Deploy CI sets this.
+ * NEXT_STATIC_EXPORT=true: the old GitHub Pages static export. It cannot build
+ * the server routes above, so it fails while they exist; see README.md.
  */
 const isStaticExport = process.env.NEXT_STATIC_EXPORT === "true";
 
@@ -22,7 +25,10 @@ const nextConfig: NextConfig = {
         // Emits /path/index.html, so deep links resolve without rewrite rules.
         trailingSlash: true,
       }
-    : {}),
+    : {
+        // A self-contained server in .next/standalone for the Docker image.
+        output: "standalone",
+      }),
 
   ...(basePath ? { basePath, assetPrefix: basePath } : {}),
 };
