@@ -22,6 +22,21 @@ use crate::proto::{
     PutPolicyResponse,
 };
 use crate::store::PolicyStoreBackend;
+use wslvault_core::error::VaultError;
+
+/// A store failure as a gRPC status. Never "not found": a missing row is
+/// `Ok(None)`, so an error here means the store could not answer.
+fn store_status(err: VaultError) -> Status {
+    match err {
+        VaultError::ValidationError { field, reason } => {
+            Status::invalid_argument(format!("{field}: {reason}"))
+        }
+        other => {
+            tracing::error!(error = %other, "policy store error");
+            Status::unavailable("policy store unavailable")
+        }
+    }
+}
 
 /// The concrete gRPC handler struct. Holds shared references to the mutable
 /// policy store backend and the most-recently-compiled evaluation snapshot.
@@ -227,7 +242,8 @@ impl PolicyService for PolicyServiceImpl {
 
         self.store
             .put_policy(&req.tenant_id, domain_doc.clone())
-            .await;
+            .await
+            .map_err(store_status)?;
 
         // Eagerly update compiled snapshot — no need to wait for the background
         // compilation cycle (which may be skipped when not the leader).
@@ -261,19 +277,13 @@ impl PolicyService for PolicyServiceImpl {
             return Err(Status::invalid_argument("policy name must not be empty"));
         }
 
-        // Check existence first so that NOT_FOUND is returned correctly
-        // regardless of the backing store.  The in-memory store returns the
-        // deleted document from `delete_policy`, but the Postgres backend
-        // always returns `None` (the upsert path does not cheaply recover the
-        // old row).  A pre-delete `get_policy` call normalises the behaviour
-        // across both backends.
-        let exists = self
+        let removed = self
             .store
-            .get_policy(&req.tenant_id, &req.name)
+            .delete_policy(&req.tenant_id, &req.name)
             .await
-            .is_some();
+            .map_err(store_status)?;
 
-        if !exists {
+        if !removed {
             warn!(
                 tenant_id = %req.tenant_id,
                 name       = %req.name,
@@ -284,8 +294,6 @@ impl PolicyService for PolicyServiceImpl {
                 req.name, req.tenant_id
             )));
         }
-
-        self.store.delete_policy(&req.tenant_id, &req.name).await;
 
         // Evict eagerly, mirroring the eager upsert above. Without this a
         // deleted policy keeps granting access until the next background
@@ -310,7 +318,11 @@ impl PolicyService for PolicyServiceImpl {
             return Err(Status::invalid_argument("tenant_id must not be empty"));
         }
 
-        let names = self.store.list_policies(&req.tenant_id).await;
+        let names = self
+            .store
+            .list_policies(&req.tenant_id)
+            .await
+            .map_err(store_status)?;
         Ok(Response::new(ListPoliciesResponse { names }))
     }
 
@@ -336,6 +348,7 @@ impl PolicyService for PolicyServiceImpl {
             .store
             .get_policy(&req.tenant_id, &req.name)
             .await
+            .map_err(store_status)?
             .ok_or_else(|| {
                 Status::not_found(format!(
                     "policy '{}' not found for tenant '{}'",

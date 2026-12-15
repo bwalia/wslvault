@@ -17,6 +17,8 @@ use async_trait::async_trait;
 use tokio::sync::RwLock;
 use tracing::{debug, instrument};
 
+use wslvault_core::error::VaultError;
+
 use crate::model::PolicyDocument;
 
 // ---------------------------------------------------------------------------
@@ -30,36 +32,36 @@ use crate::model::PolicyDocument;
 /// (used in production when `DATABASE_URL` is provided).
 #[async_trait]
 pub trait PolicyStoreBackend: Send + Sync + std::fmt::Debug {
+    // Every method returns `Result`. The Postgres backend used to log
+    // database errors and carry on: a failed write reported success, a failed
+    // read looked like "no such policy", a failed full read rebuilt the live
+    // snapshot from nothing, and delete always said "not found".
+
     /// Insert or replace the policy document for `(tenant_id, policy.name)`.
-    ///
-    /// Returns the previous document if one existed. Backends that cannot
-    /// cheaply retrieve the old value (e.g. a Postgres upsert) SHOULD return
-    /// `None`.
     async fn put_policy(&self, tenant_id: &str, document: PolicyDocument)
-        -> Option<PolicyDocument>;
+        -> Result<(), VaultError>;
 
-    /// Retrieve a single policy by tenant and name.
-    ///
-    /// Returns `None` if the policy does not exist.
-    async fn get_policy(&self, tenant_id: &str, name: &str) -> Option<PolicyDocument>;
+    /// Retrieve a single policy by tenant and name; `Ok(None)` if absent.
+    async fn get_policy(
+        &self,
+        tenant_id: &str,
+        name: &str,
+    ) -> Result<Option<PolicyDocument>, VaultError>;
 
-    /// Remove a policy by tenant and name.
-    ///
-    /// Returns the removed document, or `None` if it was not present (or if
-    /// the backend cannot return the removed document cheaply).
-    async fn delete_policy(&self, tenant_id: &str, name: &str) -> Option<PolicyDocument>;
+    /// Remove a policy by tenant and name; `Ok(false)` if it was not there.
+    async fn delete_policy(&self, tenant_id: &str, name: &str) -> Result<bool, VaultError>;
 
     /// Return the names of all policies belonging to `tenant_id`.
-    async fn list_policies(&self, tenant_id: &str) -> Vec<String>;
+    async fn list_policies(&self, tenant_id: &str) -> Result<Vec<String>, VaultError>;
 
     /// Return all `PolicyDocument`s belonging to `tenant_id`.
-    async fn get_all_for_tenant(&self, tenant_id: &str) -> Vec<PolicyDocument>;
+    async fn get_all_for_tenant(&self, tenant_id: &str) -> Result<Vec<PolicyDocument>, VaultError>;
 
     /// Return every `(tenant_id, PolicyDocument)` pair in the store.
     ///
     /// Used by the background compilation task to rebuild the entire compiled
     /// snapshot without requiring a per-tenant refresh cycle.
-    async fn get_all(&self) -> Vec<(String, PolicyDocument)>;
+    async fn get_all(&self) -> Result<Vec<(String, PolicyDocument)>, VaultError>;
 }
 
 /// Composite key used to namespace policies by tenant.
@@ -175,28 +177,35 @@ impl PolicyStoreBackend for PolicyStore {
         &self,
         tenant_id: &str,
         document: PolicyDocument,
-    ) -> Option<PolicyDocument> {
-        PolicyStore::put_policy(self, tenant_id, document).await
+    ) -> Result<(), VaultError> {
+        PolicyStore::put_policy(self, tenant_id, document).await;
+        Ok(())
     }
 
-    async fn get_policy(&self, tenant_id: &str, name: &str) -> Option<PolicyDocument> {
-        PolicyStore::get_policy(self, tenant_id, name).await
+    async fn get_policy(
+        &self,
+        tenant_id: &str,
+        name: &str,
+    ) -> Result<Option<PolicyDocument>, VaultError> {
+        Ok(PolicyStore::get_policy(self, tenant_id, name).await)
     }
 
-    async fn delete_policy(&self, tenant_id: &str, name: &str) -> Option<PolicyDocument> {
-        PolicyStore::delete_policy(self, tenant_id, name).await
+    async fn delete_policy(&self, tenant_id: &str, name: &str) -> Result<bool, VaultError> {
+        Ok(PolicyStore::delete_policy(self, tenant_id, name)
+            .await
+            .is_some())
     }
 
-    async fn list_policies(&self, tenant_id: &str) -> Vec<String> {
-        PolicyStore::list_policies(self, tenant_id).await
+    async fn list_policies(&self, tenant_id: &str) -> Result<Vec<String>, VaultError> {
+        Ok(PolicyStore::list_policies(self, tenant_id).await)
     }
 
-    async fn get_all_for_tenant(&self, tenant_id: &str) -> Vec<PolicyDocument> {
-        PolicyStore::get_all_for_tenant(self, tenant_id).await
+    async fn get_all_for_tenant(&self, tenant_id: &str) -> Result<Vec<PolicyDocument>, VaultError> {
+        Ok(PolicyStore::get_all_for_tenant(self, tenant_id).await)
     }
 
-    async fn get_all(&self) -> Vec<(String, PolicyDocument)> {
-        PolicyStore::get_all(self).await
+    async fn get_all(&self) -> Result<Vec<(String, PolicyDocument)>, VaultError> {
+        Ok(PolicyStore::get_all(self).await)
     }
 }
 
