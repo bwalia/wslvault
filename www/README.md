@@ -104,6 +104,16 @@ Routes: `/blogs`, `/blogs/page/[n]` (10 a page), `/blogs/tag/[tag]`,
 `/blogs/tag/[tag]/page/[n]`, `/blogs/[slug]` (404 if the slug isn't a published
 wslvault post). Every published post is in `/sitemap.xml`.
 
+Archive (20 a page, each with `/page/[n]`): `/blogs/archive`, `/blogs/archive/[yyyy]`,
+`/blogs/archive/[yyyy]/[mm]` and `/blogs/archive/week/[yyyy-mm-dd]` (a Monday; weeks
+are Monday-start, UTC). Years, months and weeks with posts are in the sitemap.
+
+Every post page has a sidebar: On this page (the post's H2/H3, ids added on the
+server), Blog archive (this week, this month, years and months with counts),
+Recent weeks, a link to the full archive, and Related links (shared tags or
+categories score 3, shared title words 1; hidden when nothing matches). The
+helpers are in `src/lib/blog-archive.ts`; `npm test` runs their unit tests.
+
 ### Checking that leads land in OpsAPI
 
 The form posts to this site's `/api/contact`. That route validates the input, drops
