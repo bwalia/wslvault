@@ -2,49 +2,45 @@
 // WSLVault Secret Lifecycle Example — Node.js (built-in fetch, Node 18+)
 //
 // Shows the full flow:
+//   0. Exchange an API key for a short-lived JWT via /v1/auth/api-key
 //   1. Write a secret (base64-encoded payload)
 //   2. Read the secret back and decode it
 //   3. List secrets
 //   4. Read a specific version
 //   5. Soft-delete a version
-//   6. (Optional) Exchange an API key for a JWT via /v1/auth/api-key
+//
+// The tenant, principal and policies all come from the signed token; services
+// ignore X-Tenant-Id / X-Policies headers.
 //
 // Usage:
 //   VAULT_ADDR=http://localhost:8081 \
 //   VAULT_IDENTITY_ADDR=http://localhost:18082 \
-//   VAULT_TENANT_ID=019d813d-74bc-7660-89a7-f02fd9f2736d \
+//   VAULT_API_KEY=wslv_... \
 //   node wslvault_example.js
 
 'use strict';
 
 const VAULT_ADDR = process.env.VAULT_ADDR ?? 'http://localhost:8081';
 const VAULT_IDENTITY_ADDR = process.env.VAULT_IDENTITY_ADDR ?? 'http://localhost:18082';
-const VAULT_TENANT_ID = process.env.VAULT_TENANT_ID ?? '019d813d-74bc-7660-89a7-f02fd9f2736d';
-const VAULT_PRINCIPAL_ID = process.env.VAULT_PRINCIPAL_ID ?? 'nodejs-example';
-const VAULT_POLICIES = process.env.VAULT_POLICIES ?? 'admin';
+const VAULT_API_KEY = process.env.VAULT_API_KEY;
 
 const SECRET_PATH = 'demo/nodejs/api-key';
 
-// In production the gateway injects X-Principal-Id / X-Policies from the JWT.
-// When calling the secret-engine directly (dev / service mesh), pass them manually.
-const vaultHeaders = {
-  'Content-Type': 'application/json',
-  'X-Tenant-Id': VAULT_TENANT_ID,
-  'X-Principal-Id': VAULT_PRINCIPAL_ID,
-  'X-Policies': VAULT_POLICIES,
-};
-
-// Optional: exchange an API key for a JWT
-//
-// async function authenticate(apiKey) {
-//   const resp = await fetch(`${VAULT_IDENTITY_ADDR}/v1/auth/api-key`, {
-//     method: 'POST',
-//     headers: { 'Content-Type': 'application/json' },
-//     body: JSON.stringify({ api_key: apiKey, tenant_id: VAULT_TENANT_ID }),
-//   });
-//   const { token } = await resp.json();
-//   return token; // Use as: 'Authorization': `Bearer ${token}`
-// }
+/** Exchange a raw API key for a short-lived JWT. */
+async function authenticate(apiKey) {
+  const resp = await fetch(`${VAULT_IDENTITY_ADDR}/v1/auth/api-key`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ api_key: apiKey }),
+  });
+  await assertOk(resp, 'API key login');
+  const body = await resp.json();
+  if (!body.token) {
+    // Keys with MFA enabled answer with a challenge instead of a token.
+    throw new Error('API key login returned no token (MFA required?)');
+  }
+  return body.token;
+}
 
 /** Throw a descriptive error when the HTTP response signals failure. */
 async function assertOk(resp, context) {
@@ -56,6 +52,16 @@ async function assertOk(resp, context) {
 }
 
 async function main() {
+  if (!VAULT_API_KEY) throw new Error('set VAULT_API_KEY to a wslv_... API key');
+
+  // ── 0. Log in ──────────────────────────────────────────────────────────────
+  console.log('==> 0. Exchanging API key for JWT...');
+  const token = await authenticate(VAULT_API_KEY);
+  const vaultHeaders = {
+    'Content-Type': 'application/json',
+    Authorization: `Bearer ${token}`,
+  };
+
   // ── 1. Write a secret ──────────────────────────────────────────────────────
   console.log(`==> 1. Writing secret to '${SECRET_PATH}'...`);
   const secretPayload = { api_key: 'sk-1234567890abcdef', service: 'openai', tier: 'premium' };
