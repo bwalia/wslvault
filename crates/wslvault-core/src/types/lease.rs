@@ -130,6 +130,7 @@ mod tests {
             target: LeaseTarget::Token {
                 token_id: "tok-1".into(),
                 principal_id: String::new(),
+                token_expires_at: 0,
             },
             state: LeaseState::Active,
             ttl_seconds: 60,
@@ -151,6 +152,7 @@ mod tests {
             target: LeaseTarget::Token {
                 token_id: "tok-2".into(),
                 principal_id: "user-2".into(),
+                token_expires_at: 0,
             },
             state: LeaseState::Active,
             ttl_seconds: 3600,
