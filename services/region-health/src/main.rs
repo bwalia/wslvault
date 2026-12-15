@@ -156,6 +156,11 @@ fn spawn_background_init(pool_cell: Arc<OnceCell<DbPool>>, local_region: String)
         };
         info!("region-health: database connected");
 
+        // Revoked tokens are refused from here on. Before this, a revoked
+        // administrator token still passed the operator gate. Until the pool
+        // connects nothing is checked, but no handler can act without it.
+        wslvault_storage::revocation_store::install_auth_revocation_checker(pool.clone());
+
         // Publish the pool so data-plane handlers and readiness can use it.
         if pool_cell.set(pool.clone()).is_err() {
             warn!("region-health: db pool was already initialized");

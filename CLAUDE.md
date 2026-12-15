@@ -36,7 +36,7 @@ Facts and line numbers are as of 2026-12-15. Check a line before acting on it.
 |---|---|---|---|
 | crypto-service | 8080 | 50051 | key hierarchy, seal (`/v1/sys/init`, `unseal`, `seal`, `seal-status`); ports hard-coded |
 | secret-engine | 8081 | 50052 | `/v1/secret/*` native, `/v1/kv/*` Vault KV2 compatible, `/v1/auth/token/*`, `/v1/sys/health` |
-| identity-service | 8082 | 50054 | API keys, JWTs, tenants, invitations, MFA, SCIM, quotas, auth methods; binary defaults to 8080, compose/Helm set 8082 |
+| identity-service | 8082 | 50054 | API keys, JWTs, tenants, invitations, MFA, quotas, auth methods (SCIM code exists but is not served); binary defaults to 8080, compose/Helm set 8082 |
 | policy-engine | 8083 | 50053 | policy CRUD and `Authorize` |
 | lease-manager | 8084 | 50055 | leases, rotation sweep, version cleanup |
 | audit-service | 8085 | 50056 | HMAC-chained audit log; env var is `AUDIT_SIGNING_KEY` |
@@ -58,7 +58,7 @@ Helm's `HTTP_PORT`/`GRPC_PORT` env vars are **ignored** by the binaries. Each bi
 
 | Service | Paths |
 |---|---|
-| identity:8082 | `/v1/auth`, `/v1/tenants`, `/v1/api-keys`, `/v1/quotas`, `/scim` |
+| identity:8082 | `/v1/auth`, `/v1/tenants`, `/v1/api-keys`, `/v1/quotas` |
 | secret-engine:8081 | `/v1/secret`, `/v1/kv`, `/v1/auth/token`, `/v1/sys`, `/healthz`, `/readyz` |
 | region-health:8092 | `/v1/sys/regions`, `/v1/sys/cluster` |
 | transit:8086 | `/v1/transit` |
@@ -88,7 +88,7 @@ Helm's `HTTP_PORT`/`GRPC_PORT` env vars are **ignored** by the binaries. Each bi
    - Challenge TTL is 120 s and skew is ±1 step.
    - Replay is blocked by `last_used_step`.
    - There are 8 recovery codes.
-   - 5 wrong codes (TOTP or recovery) lock the key's second factor for 15 min (migration 038).
+   - 5 wrong codes (TOTP or recovery, at login or at enrolment confirm) lock the key's second factor for 15 min (migration 038). `is_locked_out` takes a row lock, so parallel guesses queue.
    - The challenge store is **in-process**, so multiple replicas need session affinity.
 4. Enrolment routes (`/v1/auth/mfa/totp/{enroll,confirm,recovery-codes}`) are authorised by the pasted API key. `GET …/status` is authorised by the session token.
 5. `mfa_store::confirm` also sets `mfa_required`.
@@ -103,10 +103,10 @@ Helm's `HTTP_PORT`/`GRPC_PORT` env vars are **ignored** by the binaries. Each bi
   - Superuser tokens are signed with the system key (wrap tenant = nil UUID).
   - Each JWK carries `wslv_owner`; verifiers check it with `key_may_sign`, so a tenant key signs only its own tenant's tokens and only the system key signs superuser tokens.
   - Signing keys exist only when **both** `DATABASE_URL` and `CRYPTO_SERVICE_ENDPOINT` are set.
+- Every login method (API key, k8s, LDAP, device flow, OIDC, mTLS, AWS IAM, Azure, gRPC service accounts) mints through `signing_keys::issue`. identity-service verifies its own tokens with `signing_keys::verify`, which dispatches on the header's algorithm.
 - **HS256** under `VAULT_JWT_SECRET` (≥32 bytes, shared by every verifier):
-  - It is the fallback for API-key login.
-  - It is the only format issued by every other auth method: k8s, LDAP, device flow, OIDC, mTLS, AWS IAM, Azure, gRPC service accounts.
-  - An HS256 token claiming `superuser` is always rejected: every holder of the secret could forge one.
+  - It is only the fallback when signing keys are not configured.
+  - An HS256 token claiming `superuser` or carrying the platform-admin policy is always rejected, and never issued: every holder of the secret could forge one.
   - Only identity-service needs `VAULT_JWT_SECRET` to start. A service without it simply refuses HS256.
 
 ### Verifying a request: `wslvault_core::auth::resolve_identity` (`crates/wslvault-core/src/auth.rs`)
@@ -117,7 +117,7 @@ Helm's `HTTP_PORT`/`GRPC_PORT` env vars are **ignored** by the binaries. Each bi
 3. Tier 3: `X-Vault-Token` or `Authorization: Bearer`.
    - EdDSA is verified via the JWKS (`VAULT_JWKS_URL`, cached, refetched at most every 10 s). Otherwise HS256.
    - `validate_aud=false`.
-   - Then the revocation list (`system.revoked_tokens`, SHA-256 of the token) is checked, fail-closed, **but only if** the service called `revocation_store::install_auth_revocation_checker`. Every service with a database installs it; a new service must too.
+   - Then the revocation list (`system.revoked_tokens`, SHA-256 of the token) is checked, fail-closed, **but only if** the service called `revocation_store::install_auth_revocation_checker`. Every service with a database installs it (region-health once its pool connects); a new service must too.
 
 ### Internal gRPC (`crates/wslvault-core/src/grpc_auth.rs`)
 
@@ -319,7 +319,7 @@ Ports 8088, 3011 and 6379 are often held by the user's **other** projects' conta
 - **Internal gRPC is open until `VAULT_INTERNAL_TOKEN` is set.** With it unset, crypto `Encrypt`/`Decrypt`, audit `EmitEvent`, secret-engine gRPC (principal and policies come from metadata) and lease `Get`/`Renew`/`Revoke` trust whoever can reach the port. NetworkPolicy exists only in Helm.
 - **lease gRPC `Get`/`Renew`/`Revoke` take no tenant id.** Any authenticated internal caller can act on any lease. Fixing it needs a proto change.
 - **API key `path_prefixes` and `rate_limit_per_minute`** are stored but never enforced. There is no rate limiting outside the compose gateway, except the MFA lockout.
-- **HS256 is still accepted** (never for superuser) under a secret every service holds. Retiring it is a deployment change: drop `VAULT_JWT_SECRET` from every service except identity once per-tenant signing keys are on.
+- **HS256 is still accepted** (never for superuser or the platform-admin policy) under a secret every service holds. Retiring it is a deployment change: drop `VAULT_JWT_SECRET` from every service except identity once per-tenant signing keys are on.
 - **Helm boots crypto from `VAULT_ROOT_KEY`**, not the Shamir seal.
 - **`GatewayAuth` does nothing while `VAULT_GATEWAY_SECRET` is unset**, and it is unset in Helm.
 - **Audit**: truncating the tail of the chain is undetectable.
