@@ -72,7 +72,7 @@ const opConfig: Record<Operation, { label: string; icon: React.ElementType; inpu
     inputLabel: 'Data (base64)',
     inputField: 'data',
     endpoint: api.transit.sign,
-    bodyField: 'input',
+    bodyField: 'data',
   },
   verify: {
     label: 'Verify',
@@ -80,7 +80,7 @@ const opConfig: Record<Operation, { label: string; icon: React.ElementType; inpu
     inputLabel: 'Data (base64)',
     inputField: 'data',
     endpoint: api.transit.verify,
-    bodyField: 'input',
+    bodyField: 'data',
   },
 }
 
