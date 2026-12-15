@@ -385,6 +385,18 @@ living in Git.
 {{- end }}
 {{- end }}
 
+{{- define "wslvault.internalTokenSecretName" -}}
+{{- .Values.secrets.existingSecret | default (printf "%s-internal-token" (include "wslvault.fullname" .)) }}
+{{- end }}
+
+{{- define "wslvault.internalTokenSecretKey" -}}
+{{- if .Values.secrets.existingSecret }}
+{{- .Values.secrets.existingSecretKeys.internalToken | default "internal-token" }}
+{{- else }}
+{{- print "internal-token" }}
+{{- end }}
+{{- end }}
+
 {{- define "wslvault.pkiRootKeySecretName" -}}
 {{- .Values.secrets.existingSecret | default (printf "%s-pki-root-key" (include "wslvault.fullname" .)) }}
 {{- end }}

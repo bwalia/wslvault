@@ -77,7 +77,8 @@ impl PolicyClient {
         action: &str,
         resource: &str,
     ) -> Result<(), VaultError> {
-        let mut client = PolicyServiceClient::new(self.channel.clone());
+        let mut client =
+            PolicyServiceClient::new(wslvault_core::grpc_auth::authed(self.channel.clone()));
 
         let response = client
             .authorize(policy_proto::AuthorizeRequest {

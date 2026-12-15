@@ -551,7 +551,9 @@ pub async fn get_secret(
     let aad = format!("{}:{}", tenant_id, normalized_path).into_bytes();
 
     let mut crypto_client = match Ok::<_, tonic::transport::Error>(
-        crypto_proto::crypto_service_client::CryptoServiceClient::new(state.crypto_channel.clone()),
+        crypto_proto::crypto_service_client::CryptoServiceClient::new(
+            wslvault_core::grpc_auth::authed(state.crypto_channel.clone()),
+        ),
     ) {
         Ok(c) => c,
         Err(e) => {
@@ -775,7 +777,9 @@ pub async fn put_secret(
     let aad = format!("{}:{}", tenant_id, normalized_path).into_bytes();
 
     let mut crypto_client = match Ok::<_, tonic::transport::Error>(
-        crypto_proto::crypto_service_client::CryptoServiceClient::new(state.crypto_channel.clone()),
+        crypto_proto::crypto_service_client::CryptoServiceClient::new(
+            wslvault_core::grpc_auth::authed(state.crypto_channel.clone()),
+        ),
     ) {
         Ok(c) => c,
         Err(e) => {
@@ -1648,7 +1652,9 @@ pub async fn initiate_rotation(
 
     let aad = format!("{}:{}", tenant_id, normalized_path).into_bytes();
     let mut crypto_client = match Ok::<_, tonic::transport::Error>(
-        crypto_proto::crypto_service_client::CryptoServiceClient::new(state.crypto_channel.clone()),
+        crypto_proto::crypto_service_client::CryptoServiceClient::new(
+            wslvault_core::grpc_auth::authed(state.crypto_channel.clone()),
+        ),
     ) {
         Ok(c) => c,
         Err(e) => {

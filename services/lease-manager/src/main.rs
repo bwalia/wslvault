@@ -137,11 +137,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     info!("HTTP server listening on {}", health_addr);
 
     // Run both servers concurrently; if either fails the process exits.
+    wslvault_core::grpc_auth::warn_if_unconfigured("lease-manager");
     tokio::try_join!(
         // gRPC server
         async {
             GrpcServer::builder()
-                .add_service(LeaseServiceServer::new(lease_service))
+                .add_service(LeaseServiceServer::with_interceptor(
+                    lease_service,
+                    wslvault_core::grpc_auth::check,
+                ))
                 .serve(grpc_addr)
                 .await
                 .map_err(|e| -> Box<dyn std::error::Error> { Box::new(e) })

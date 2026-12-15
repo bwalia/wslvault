@@ -555,7 +555,11 @@ async fn main() -> Result<(), anyhow::Error> {
     // operation would break silently.
     let admin_auth = api_keys::AdminAuth::from_env(token_manager_for_api_keys.clone())
         .with_signing_keys(signing_keys.clone());
-    let grpc_service = IdentityServiceServer::new(identity_svc.with_admin_auth(admin_auth.clone()));
+    wslvault_core::grpc_auth::warn_if_unconfigured("identity-service");
+    let grpc_service = IdentityServiceServer::with_interceptor(
+        identity_svc.with_admin_auth(admin_auth.clone()),
+        wslvault_core::grpc_auth::check,
+    );
 
     let api_key_state = api_keys::ApiKeyState {
         manager: api_key_manager,
