@@ -28,7 +28,7 @@ Facts and line numbers are as of 2026-12-15. Check a line before acting on it.
 - `gateway/`: OpenResty (compose only).
 - `deploy/helm/wslvault`: the real deploy.
 - `deploy/k8s`, Kustomize, Terraform: stale or non-functional.
-- `sdks/`, `wslvault-cli/`, `examples/`: client code. See Known issues: most clients have drifted from the API.
+- `sdks/`, `wslvault-cli/`, `examples/`: client code. Secret `data` is base64(JSON) on the wire both ways; audit events use the server's `AuditEventView` field names.
 
 ## Services and ports
 
@@ -88,6 +88,7 @@ Helm's `HTTP_PORT`/`GRPC_PORT` env vars are **ignored** by the binaries. Each bi
    - Challenge TTL is 120 s and skew is ±1 step.
    - Replay is blocked by `last_used_step`.
    - There are 8 recovery codes.
+   - 5 wrong codes (TOTP or recovery) lock the key's second factor for 15 min (migration 038).
    - The challenge store is **in-process**, so multiple replicas need session affinity.
 4. Enrolment routes (`/v1/auth/mfa/totp/{enroll,confirm,recovery-codes}`) are authorised by the pasted API key. `GET …/status` is authorised by the session token.
 5. `mfa_store::confirm` also sets `mfa_required`.
@@ -100,10 +101,13 @@ Helm's `HTTP_PORT`/`GRPC_PORT` env vars are **ignored** by the binaries. Each bi
   - The private key is wrapped by crypto-service with AAD `wslvault:signing-key:{kid}`.
   - JWKS is served at `GET /v1/identity/.well-known/jwks.json`.
   - Superuser tokens are signed with the system key (wrap tenant = nil UUID).
+  - Each JWK carries `wslv_owner`; verifiers check it with `key_may_sign`, so a tenant key signs only its own tenant's tokens and only the system key signs superuser tokens.
   - Signing keys exist only when **both** `DATABASE_URL` and `CRYPTO_SERVICE_ENDPOINT` are set.
 - **HS256** under `VAULT_JWT_SECRET` (≥32 bytes, shared by every verifier):
   - It is the fallback for API-key login.
   - It is the only format issued by every other auth method: k8s, LDAP, device flow, OIDC, mTLS, AWS IAM, Azure, gRPC service accounts.
+  - An HS256 token claiming `superuser` is always rejected: every holder of the secret could forge one.
+  - Only identity-service needs `VAULT_JWT_SECRET` to start. A service without it simply refuses HS256.
 
 ### Verifying a request: `wslvault_core::auth::resolve_identity` (`crates/wslvault-core/src/auth.rs`)
 
@@ -113,7 +117,13 @@ Helm's `HTTP_PORT`/`GRPC_PORT` env vars are **ignored** by the binaries. Each bi
 3. Tier 3: `X-Vault-Token` or `Authorization: Bearer`.
    - EdDSA is verified via the JWKS (`VAULT_JWKS_URL`, cached, refetched at most every 10 s). Otherwise HS256.
    - `validate_aud=false`.
-   - Then the revocation list (`system.revoked_tokens`, SHA-256 of the token) is checked, fail-closed, **but only if** the service called `revocation_store::install_auth_revocation_checker`. secret-engine, lease-manager and identity install it. transit and audit do not.
+   - Then the revocation list (`system.revoked_tokens`, SHA-256 of the token) is checked, fail-closed, **but only if** the service called `revocation_store::install_auth_revocation_checker`. Every service with a database installs it; a new service must too.
+
+### Internal gRPC (`crates/wslvault-core/src/grpc_auth.rs`)
+
+- Every gRPC server wraps its service with `with_interceptor(.., grpc_auth::check)`. Every client wraps its channel with `grpc_auth::authed(channel)` (or uses `grpc_auth::connect`).
+- The shared token is `VAULT_INTERNAL_TOKEN`, sent as `x-wslvault-internal` and compared in constant time. Helm: `secrets.internalToken`.
+- **It fails open while unset** (a startup warning says so). Set it in every environment.
 
 ### Admins and superusers
 
@@ -207,7 +217,8 @@ crypto-service (`services/crypto-service/src/kek_store.rs`):
 
 Where the root key comes from:
 - **Seal path**: `crates/wslvault-core/src/seal.rs`, Shamir via `blahaj`, persisted in `system.seal_config`.
-- **Legacy path**: `VAULT_ROOT_KEY` env (base64, 32 bytes) boots unsealed. **Helm uses this one.**
+- **Legacy path**: `VAULT_ROOT_KEY` env (base64, 32 bytes) boots unsealed. **Helm uses this one.** `sys/init` refuses to run on a vault unsealed this way.
+- Sealing drops the root key and every cached KEK and DEK. A sealed crypto-service answers gRPC with UNAVAILABLE.
 - `aws-kms` is behind a Cargo feature.
 
 transit and pki keep their own keys outside the seal.
@@ -303,48 +314,19 @@ Ports 8088, 3011 and 6379 are often held by the user's **other** projects' conta
 
 `docs/STATUS.md` and `docs/BUG-SWEEP.md` hold the backlog. They are snapshots: verify each item before acting on it.
 
-## Known issues (verified 2026-12-15), most severe first
+## Known issues (verified 2026-12-15, after PRs #97–#113), most severe first
 
-**Unauthenticated access**
-- **gRPC servers have no auth interceptor.** The tenant comes from the request body. NetworkPolicy is the only guard, and it exists only in Helm.
-  - identity `CreateServiceAccount` mints a token for any tenant with any policies, admin included, and `RevokeToken` is open (`services/identity-service/src/grpc.rs`). The server has no interceptor (`main.rs`). Compose publishes it on host 15054.
-  - crypto `Encrypt`/`Decrypt` decrypt any tenant's data for whoever names it (`services/crypto-service/src/server.rs:65`).
-  - secret-engine gRPC takes principal and policies from metadata.
-  - audit `EmitEvent` accepts forged events.
-  - lease `Get`/`Renew`/`Revoke` don't check the tenant.
-- **pki-engine** takes the tenant from the raw `X-Tenant-Id` header, with no token, policy or audit (`services/pki-engine/src/http.rs:76-89`). It is publicly routed.
-- **Open while `VAULT_GATEWAY_SECRET` is unset:** `/v1/quotas` (including PATCH), all of `/scim/v2/*` (also via the UI's `/api/identity` proxy), and policy-engine gRPC.
-
-**Seal and keys**
-- **`POST /v1/sys/init` is unauthenticated** and does not refuse a vault already unsealed from `VAULT_ROOT_KEY`. `Seal::init` checks only `material` (`crates/wslvault-core/src/seal.rs:195`). On a Helm install it would mint a new root key, and after the next restart every existing KEK would fail to unwrap.
-- `Seal::seal()` only drops the root key; cached KEKs and DEKs keep serving.
-- **crypto `rotate_dek`** re-inserts `key_descriptors` with the same UUID PK, so it always fails after marking v1 RotatingOut. No caller exists yet.
-- KEKs and DEKs are cached in memory before they are persisted (`kek_store.rs` `get_or_create_tenant_kek`, `generate_and_store_dek`).
-
-**Token and auth-method weaknesses**
-- HS256 is accepted forever, under a secret every service holds.
-- EdDSA verification does not bind kid to tenant, and does not require the system key for `superuser` tokens.
-- AWS IAM: the STS URL guard accepts any `https://sts.` host prefix. Unmapped AWS accounts and Azure tenants fall back to the tenant the caller claims.
-- Replication drops `mfa_required` and `is_superuser` from API keys. `shared.mfa_totp` doesn't replicate either.
-
-**Unenforced controls**
-- Soft-deleted tenants' API keys still authenticate (`api_key_store::find_by_hash`, no tenant join). Soft-deleted tenants can still write (`tenant_store::get_tenant` ignores `deleted_at`).
-- API key `path_prefixes` and `rate_limit_per_minute` are stored but never enforced.
-- MFA can be brute-forced: challenges per key are unlimited, and `/totp/recovery-codes` accepts unlimited guesses and issues new codes on success. No rate limit exists outside the compose gateway.
-
-**Data integrity**
-- The KV write path calls `shared.vault_upsert_secret` (migration 010), which resets `secret_type` to `STALE_TTL` on every write. KV2 and gRPC writes also wipe `tags` and `custom_metadata` and reset environment to INT (`secret_store::upsert_secret_version`).
-- `POST /v1/secret/confirm/*path` checks that the rotation belongs to the tenant, not that it matches the path (`secret_store.rs:463-479`).
-- Deletes never replicate.
-- `PolicyStoreBackend` swallows errors.
-- On Postgres, policy DELETE returns 404.
-- Audit chain verification fails on Postgres round-trip.
-
-**Deploy**
-- Helm runs transit and pki **in memory** with 2 replicas: no `DATABASE_URL`, so keys are lost and diverge between pods.
-
-**Clients**
-- Clients (SDKs, CLI, MCP `write_secret`) send secret `data` as a JSON object, but the server wants a base64 string, so they get 422.
-- Examples use header auth, which returns 401.
-- UI transit sign/verify sends `input`; the backend expects `data`.
-- UI Bootstrap omits `root_key_id`.
+- **Internal gRPC is open until `VAULT_INTERNAL_TOKEN` is set.** With it unset, crypto `Encrypt`/`Decrypt`, audit `EmitEvent`, secret-engine gRPC (principal and policies come from metadata) and lease `Get`/`Renew`/`Revoke` trust whoever can reach the port. NetworkPolicy exists only in Helm.
+- **lease gRPC `Get`/`Renew`/`Revoke` take no tenant id.** Any authenticated internal caller can act on any lease. Fixing it needs a proto change.
+- **API key `path_prefixes` and `rate_limit_per_minute`** are stored but never enforced. There is no rate limiting outside the compose gateway, except the MFA lockout.
+- **HS256 is still accepted** (never for superuser) under a secret every service holds. Retiring it is a deployment change: drop `VAULT_JWT_SECRET` from every service except identity once per-tenant signing keys are on.
+- **Helm boots crypto from `VAULT_ROOT_KEY`**, not the Shamir seal.
+- **`GatewayAuth` does nothing while `VAULT_GATEWAY_SECRET` is unset**, and it is unset in Helm.
+- **Audit**: truncating the tail of the chain is undetectable.
+- **Replication**:
+  - A policy delete is last-write-wins against `updated_at`, with no tombstone. A concurrent update in the peer region can resurrect it.
+  - MFA `last_used_step` is per region, so a TOTP code can be replayed once in the other region within its window.
+- **`cargo audit`** still fails:
+  - fixes need major upgrades: zip 2→9, kube-client 0.98→4.2/5.2, crypto-bigint 0.5→0.7, libsqlite3-sys;
+  - no fix exists: chrono RUSTSEC-2026-0543, and the unmaintained backoff, instant, pin-utils, rustls-pemfile and unsafe-libyaml.
+- **Compose gateway routing**: see Routing above.
