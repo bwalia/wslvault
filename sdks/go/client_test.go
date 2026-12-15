@@ -360,7 +360,7 @@ func TestClient_RespectsContextCancellation(t *testing.T) {
 
 func TestSecretsGet_ParsesResponse(t *testing.T) {
 	payload := map[string]interface{}{
-		"data":       b64JSON(map[string]interface{}{"password": "s3cr3t", "user": "admin"}),
+		"data":       b64JSON(map[string]interface{}{"colour": "blue", "user": "admin"}),
 		"version":    3,
 		"created_at": "2024-01-01T00:00:00Z",
 	}
@@ -373,8 +373,8 @@ func TestSecretsGet_ParsesResponse(t *testing.T) {
 	if secret.Version != 3 {
 		t.Errorf("Version = %d, want 3", secret.Version)
 	}
-	if secret.Data["password"] != "s3cr3t" {
-		t.Errorf("Data[password] = %v, want s3cr3t", secret.Data["password"])
+	if secret.Data["colour"] != "blue" {
+		t.Errorf("Data[colour] = %v, want blue", secret.Data["colour"])
 	}
 }
 
