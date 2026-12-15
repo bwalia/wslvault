@@ -35,6 +35,7 @@ use proto::{
 /// - `PermissionDenied` -> `PERMISSION_DENIED`
 /// - Cryptographic failures -> `INTERNAL` (details not surfaced to callers for security)
 /// - Validation errors -> `INVALID_ARGUMENT`
+/// - `Sealed` -> `UNAVAILABLE`
 fn vault_error_to_status(err: VaultError) -> Status {
     match &err {
         VaultError::KeyNotFound { key_id } => Status::not_found(format!("key not found: {key_id}")),
@@ -47,6 +48,8 @@ fn vault_error_to_status(err: VaultError) -> Status {
         VaultError::ValidationError { field, reason } => {
             Status::invalid_argument(format!("validation error on {field}: {reason}"))
         }
+        // Retryable: an operator unseals and the same call succeeds.
+        VaultError::Sealed => Status::unavailable("vault is sealed"),
         VaultError::EncryptionFailed { .. } => {
             // Do not leak internal cryptographic details.
             error!(error = %err, "Encryption failure");
