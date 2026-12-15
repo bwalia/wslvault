@@ -1707,7 +1707,7 @@ mod tests {
             ..Default::default()
         };
         let pool = DbPool::connect(&config).await.ok()?;
-        let tenant = Uuid::new_v4();
+        let tenant = Uuid::now_v7();
         sqlx::query(
             "INSERT INTO system.tenants (id, slug, display_name, tier, root_key_id)
              VALUES ($1, $2, 'kek test', 'shared', 'test')",
