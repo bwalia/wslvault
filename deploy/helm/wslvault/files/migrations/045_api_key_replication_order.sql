@@ -47,7 +47,13 @@
 --   that this region missed, with whatever a re-announce carried.
 --
 --   Statements here only change the schema and functions, and no row is
---   rewritten, so the ACCESS EXCLUSIVE lock on api_keys is brief.
+--   rewritten, so the ACCESS EXCLUSIVE lock on api_keys is held briefly.
+--   Waiting for it is another matter: while it queues behind an open
+--   transaction on api_keys, every login queues behind it.
+
+-- Queue for at most this long, rather than block every login behind the
+-- queued lock. The migration job retries.
+SET lock_timeout = '10s';
 
 -- No default: a key is NULL until it is edited. The applier from before 045,
 -- still running while this migration lands, inserts a peer's key without
@@ -66,15 +72,16 @@ BEGIN
         RETURN NEW;
     END IF;
 
-    -- Never earlier than the edit it replaces, so a skewed clock or a
-    -- transaction that began before a replicated edit landed still wins.
+    -- The time of the write, not of the transaction's start, and never
+    -- earlier than the edit it replaces, so a skewed clock or a transaction
+    -- that began before a replicated edit landed still wins.
     IF ROW(NEW.name, NEW.key_hash, NEW.key_prefix, NEW.path_prefixes,
            NEW.policies, NEW.expires_at, NEW.rate_limit_per_minute)
        IS DISTINCT FROM
        ROW(OLD.name, OLD.key_hash, OLD.key_prefix, OLD.path_prefixes,
            OLD.policies, OLD.expires_at, OLD.rate_limit_per_minute)
     THEN
-        NEW.updated_at := GREATEST(now(), OLD.updated_at + interval '1 microsecond');
+        NEW.updated_at := GREATEST(clock_timestamp(), OLD.updated_at + interval '1 microsecond');
     END IF;
     RETURN NEW;
 END;
