@@ -155,17 +155,19 @@ async fn apply_secret_upsert(
 
     // The local row, locked until the event is applied, so a local write
     // cannot land between the decision and the write and be overwritten.
-    let local_meta: Option<(
+    type LocalRow = (
         chrono::DateTime<chrono::Utc>,
         serde_json::Value,
         Option<String>,
         i32,
-    )> = sqlx::query_as(
+        i32,
+    );
+    let local_meta: Option<LocalRow> = sqlx::query_as(
         r#"
-            SELECT updated_at, vector_clock, origin_region, current_version
+            SELECT updated_at, vector_clock, origin_region, current_version, max_versions
             FROM shared.secrets
             WHERE tenant_id = $1::uuid AND path = $2
-            FOR UPDATE
+            FOR NO KEY UPDATE
             "#,
     )
     .bind(tenant_id)
@@ -176,8 +178,11 @@ async fn apply_secret_upsert(
     // checks it is still at version 0, so a local write that created the
     // secret meanwhile fails this event, which is parked and decided again.
     let read_version = local_meta.as_ref().map_or(0, |m| m.3);
+    // The history this region keeps for the secret; 10, the default, for a
+    // new one.
+    let max_versions = local_meta.as_ref().map_or(10, |m| m.4);
 
-    if let Some((local_ts, local_vc_json, origin, _)) = local_meta {
+    if let Some((local_ts, local_vc_json, origin, _, _)) = local_meta {
         // This very write, delivered again (a re-delivered page or a parked
         // retry). Every apply adds a version, so applying it twice would too.
         if local_ts == remote_updated_at && origin.as_deref() == Some(&event.source_region) {
@@ -238,7 +243,7 @@ async fn apply_secret_upsert(
     sqlx::query(
         r#"
         SELECT shared.vault_upsert_secret(
-            $1::uuid, $2, 'kv_v2', $3, $4, $5, 10, false, '{}'::jsonb
+            $1::uuid, $2, 'kv_v2', $3, $4, $5, $6, false, '{}'::jsonb
         )
         "#,
     )
@@ -247,6 +252,7 @@ async fn apply_secret_upsert(
     .bind(ciphertext)
     .bind(dek_id)
     .bind(read_version)
+    .bind(max_versions)
     .execute(&mut *pool)
     .await?;
 
@@ -1212,15 +1218,40 @@ mod tests {
             .bind(tenant)
             .fetch_one(db)
         };
-        // Apply `event` while `local` holds its write open, check the apply
-        // waits for it, then commit the local write.
-        let race = |local: sqlx::Transaction<'static, sqlx::Postgres>, event| {
+        // Apply `event` while `local` holds its write open, wait until the
+        // apply is blocked on it, then commit the local write.
+        let race = |mut local: sqlx::Transaction<'static, sqlx::Postgres>, event| {
             let pool = pool.clone();
             async move {
+                let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+                    .fetch_one(&mut *local)
+                    .await
+                    .unwrap();
+                let db = pool.inner().clone();
                 let apply =
                     tokio::spawn(async move { apply_event(&pool, &event, "lww", "here").await });
-                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-                assert!(!apply.is_finished(), "the apply waits for the local write");
+                let blocked = || {
+                    sqlx::query_scalar::<_, bool>(
+                        "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+                                        WHERE $1 = ANY(pg_blocking_pids(pid)))",
+                    )
+                    .bind(pid)
+                    .fetch_one(&db)
+                };
+                for _ in 0..200 {
+                    if blocked().await.unwrap() {
+                        break;
+                    }
+                    assert!(
+                        !apply.is_finished(),
+                        "the apply did not wait for the local write"
+                    );
+                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                }
+                assert!(
+                    blocked().await.unwrap(),
+                    "the apply never blocked on the local write"
+                );
                 local.commit().await.unwrap();
                 apply.await.unwrap()
             }
@@ -1245,6 +1276,35 @@ mod tests {
         local_write("updated").execute(&mut *local).await.unwrap();
         race(local, peer_write(before_update)).await.unwrap();
         assert_eq!(current().await.unwrap(), (2, "updated".into()));
+
+        // A peer's writes keep as much history as this region keeps for the
+        // secret, not a fixed 10 versions.
+        sqlx::query("UPDATE shared.secrets SET max_versions = 50 WHERE tenant_id = $1")
+            .bind(tenant)
+            .execute(db)
+            .await
+            .unwrap();
+        let start = chrono::Utc::now();
+        for i in 1..=11 {
+            apply_event(
+                &pool,
+                &peer_write(start + chrono::Duration::seconds(i)),
+                "lww",
+                "here",
+            )
+            .await
+            .unwrap();
+        }
+        let kept: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM shared.secret_versions v
+             JOIN shared.secrets s ON s.id = v.secret_id
+             WHERE s.tenant_id = $1 AND s.path = 'app/race'",
+        )
+        .bind(tenant)
+        .fetch_one(db)
+        .await
+        .unwrap();
+        assert_eq!(kept, 13);
     }
 
     /// A peer's writes apply in the order they took effect there, a
