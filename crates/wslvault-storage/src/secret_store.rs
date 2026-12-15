@@ -356,8 +356,7 @@ pub async fn upsert_secret_version(
                  WHEN $5::jsonb IS NULL THEN custom_metadata
                  WHEN $7 THEN $5::jsonb
                  ELSE COALESCE(custom_metadata, '{}'::jsonb) || $5::jsonb
-             END,
-             updated_at = now()
+             END
          WHERE tenant_id = $1 AND path = $2",
     )
     .bind(tenant_id.as_uuid())

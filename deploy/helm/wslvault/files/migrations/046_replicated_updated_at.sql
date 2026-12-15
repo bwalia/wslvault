@@ -25,10 +25,19 @@
 --     leaves updated_at alone in the applier's transactions
 --     (app.replication_agent), where the applier sets the origin's time.
 --   * A secret's updated_at moves only when its current version changes: the
---     time its value last changed.
+--     time its value last changed. Metadata-only edits (tags, environment,
+--     custom metadata) no longer move it.
 --   * Events carry that time in their payload (updated_at; a policy delete's
 --     deleted_at), and peers order by it. secret-engine builds its events from
 --     the written row.
+--
+--   Re-pointing the secrets trigger takes an ACCESS EXCLUSIVE lock on
+--   shared.secrets. It is held briefly, but while it queues behind an open
+--   transaction on the table, every secret read queues behind it.
+
+-- Queue for at most this long, rather than block every secret read behind the
+-- queued lock. The migration job retries.
+SET lock_timeout = '10s';
 
 CREATE OR REPLACE FUNCTION system.update_updated_at()
 RETURNS TRIGGER AS $$

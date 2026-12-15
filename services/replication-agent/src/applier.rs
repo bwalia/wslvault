@@ -83,6 +83,13 @@ async fn apply_event_inner(
     }
 }
 
+/// When the write an event announces took effect at its origin: the time in
+/// its payload (`field`), which is the row's own (046), or, from a peer that
+/// predates 046, when the event was written.
+fn written_at(event: &ReplicationEvent, field: &str) -> chrono::DateTime<chrono::Utc> {
+    serde_json::from_value(event.payload[field].clone()).unwrap_or(event.created_at)
+}
+
 /// Apply a `dek_upsert` event: install a peer region's data-encryption key so
 /// secrets replicated from that region can be decrypted locally.
 ///
@@ -91,13 +98,6 @@ async fn apply_event_inner(
 /// crypto-service unwraps it through its root-key fallback on first use. The
 /// insert is idempotent — a DEK already present (native or previously
 /// replicated) is left untouched, so this never disturbs local key material.
-/// When the write an event announces took effect at its origin: the time in
-/// its payload (`field`), which is the row's own (046), or, from a peer that
-/// predates 046, when the event was written.
-fn written_at(event: &ReplicationEvent, field: &str) -> chrono::DateTime<chrono::Utc> {
-    serde_json::from_value(event.payload[field].clone()).unwrap_or(event.created_at)
-}
-
 async fn apply_dek_upsert(pool: &mut PgConnection, event: &ReplicationEvent) -> anyhow::Result<()> {
     let field = |k: &str| {
         event.payload[k]
@@ -153,24 +153,31 @@ async fn apply_secret_upsert(
     let remote_vc: HashMap<String, i64> =
         serde_json::from_value(event.vector_clock.clone()).unwrap_or_default();
 
-    // Check if the secret already exists locally.
+    // The local row, locked until the event is applied, so a local write
+    // cannot land between the decision and the write and be overwritten.
     let local_meta: Option<(
         chrono::DateTime<chrono::Utc>,
         serde_json::Value,
         Option<String>,
+        i32,
     )> = sqlx::query_as(
         r#"
-            SELECT updated_at, vector_clock, origin_region
+            SELECT updated_at, vector_clock, origin_region, current_version
             FROM shared.secrets
             WHERE tenant_id = $1::uuid AND path = $2
+            FOR UPDATE
             "#,
     )
     .bind(tenant_id)
     .bind(path)
     .fetch_optional(&mut *pool)
     .await?;
+    // There is no row to lock when the secret is new here. The write then
+    // checks it is still at version 0, so a local write that created the
+    // secret meanwhile fails this event, which is parked and decided again.
+    let read_version = local_meta.as_ref().map_or(0, |m| m.3);
 
-    if let Some((local_ts, local_vc_json, origin)) = local_meta {
+    if let Some((local_ts, local_vc_json, origin, _)) = local_meta {
         // This very write, delivered again (a re-delivered page or a parked
         // retry). Every apply adds a version, so applying it twice would too.
         if local_ts == remote_updated_at && origin.as_deref() == Some(&event.source_region) {
@@ -226,12 +233,12 @@ async fn apply_secret_upsert(
         .execute(&mut *pool)
         .await?;
 
-    // Apply the remote secret version using the vault_upsert_secret function.
-    // We bypass CAS here since this is a replicated write.
+    // Apply the remote secret version using the vault_upsert_secret function,
+    // at the version read above.
     sqlx::query(
         r#"
         SELECT shared.vault_upsert_secret(
-            $1::uuid, $2, 'kv_v2', $3, $4, NULL, 10, false, '{}'::jsonb
+            $1::uuid, $2, 'kv_v2', $3, $4, $5, 10, false, '{}'::jsonb
         )
         "#,
     )
@@ -239,6 +246,7 @@ async fn apply_secret_upsert(
     .bind(path)
     .bind(ciphertext)
     .bind(dek_id)
+    .bind(read_version)
     .execute(&mut *pool)
     .await?;
 
@@ -1148,6 +1156,96 @@ async fn apply_region_promote(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A local write that is in flight while a peer's older write is applied
+    /// keeps its value, whether it creates the secret or updates it.
+    #[tokio::test]
+    async fn a_local_write_in_flight_is_not_overwritten() {
+        let Ok(url) = std::env::var("DATABASE_URL") else {
+            return;
+        };
+        let pool = DbPool::connect(&wslvault_core::config::DatabaseConfig {
+            url,
+            ..Default::default()
+        })
+        .await
+        .expect("DATABASE_URL is set but unreachable");
+        let db = pool.inner();
+        let tenant = uuid::Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO system.tenants (id, slug, display_name, tier, root_key_id)
+             VALUES ($1, $2, 'replication test', 'shared', 'test')",
+        )
+        .bind(tenant)
+        .bind(format!("repl-race-{tenant}"))
+        .execute(db)
+        .await
+        .unwrap();
+        let peer_write = |at: chrono::DateTime<chrono::Utc>| ReplicationEvent {
+            id: uuid::Uuid::now_v7(),
+            event_type: "secret_upsert".into(),
+            source_region: "peer".into(),
+            payload: serde_json::json!({
+                "tenant_id": tenant.to_string(), "path": "app/race",
+                "ciphertext": "peer", "dek_id": "dek-test", "updated_at": at,
+            }),
+            vector_clock: serde_json::json!({}),
+            created_at: at,
+            txid: None,
+            seq: None,
+        };
+        let local_write = |ciphertext: &'static str| {
+            sqlx::query(
+                "SELECT shared.vault_upsert_secret($1, 'app/race', 'kv_v2', $2, 'dek-test')",
+            )
+            .bind(tenant)
+            .bind(ciphertext)
+        };
+        let current = || {
+            sqlx::query_as::<_, (i32, String)>(
+                "SELECT s.current_version, v.ciphertext
+                 FROM shared.secrets s
+                 JOIN shared.secret_versions v
+                   ON v.secret_id = s.id AND v.version = s.current_version
+                 WHERE s.tenant_id = $1 AND s.path = 'app/race'",
+            )
+            .bind(tenant)
+            .fetch_one(db)
+        };
+        // Apply `event` while `local` holds its write open, check the apply
+        // waits for it, then commit the local write.
+        let race = |local: sqlx::Transaction<'static, sqlx::Postgres>, event| {
+            let pool = pool.clone();
+            async move {
+                let apply =
+                    tokio::spawn(async move { apply_event(&pool, &event, "lww", "here").await });
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                assert!(!apply.is_finished(), "the apply waits for the local write");
+                local.commit().await.unwrap();
+                apply.await.unwrap()
+            }
+        };
+
+        // A peer's write made before a local write creates the secret here:
+        // it fails rather than land on top, and decided again, loses.
+        let before_create = chrono::Utc::now() - chrono::Duration::seconds(10);
+        let mut local = db.begin().await.unwrap();
+        local_write("created").execute(&mut *local).await.unwrap();
+        assert!(race(local, peer_write(before_create)).await.is_err());
+        apply_event(&pool, &peer_write(before_create), "lww", "here")
+            .await
+            .unwrap();
+        assert_eq!(current().await.unwrap(), (1, "created".into()));
+
+        // A peer's write newer than the row, but older than a local update in
+        // flight: the update wins.
+        let before_update = chrono::Utc::now();
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        let mut local = db.begin().await.unwrap();
+        local_write("updated").execute(&mut *local).await.unwrap();
+        race(local, peer_write(before_update)).await.unwrap();
+        assert_eq!(current().await.unwrap(), (2, "updated".into()));
+    }
 
     /// A peer's writes apply in the order they took effect there, a
     /// re-delivered one adds nothing, and a tenant deletion sticks.

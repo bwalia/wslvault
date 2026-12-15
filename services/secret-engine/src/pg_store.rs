@@ -300,8 +300,10 @@ impl SecretStoreBackend for PgSecretBackend {
         }
 
         let deleted = secret_store::soft_delete_versions(scope.conn(), &meta.id, &targets).await?;
+        // The canonical id, as secret_upsert carries it: peers order one
+        // secret's events by the tenant id and path they name.
         let payload = serde_json::json!({
-            "tenant_id": tenant_id,
+            "tenant_id": tid.to_string(),
             "path": path,
             "versions": targets,
         });
@@ -346,8 +348,10 @@ impl SecretStoreBackend for PgSecretBackend {
         }
 
         let destroyed = secret_store::destroy_versions(scope.conn(), &meta.id, &targets).await?;
+        // The canonical id, as secret_upsert carries it: peers order one
+        // secret's events by the tenant id and path they name.
         let payload = serde_json::json!({
-            "tenant_id": tenant_id,
+            "tenant_id": tid.to_string(),
             "path": path,
             "versions": targets,
         });
