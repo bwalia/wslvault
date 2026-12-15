@@ -278,7 +278,7 @@ pub async fn query_events(
     let rows = sqlx::query(
         "SELECT id, tenant_id, principal_id, action, resource, outcome,
                 COALESCE(outcome_detail, '') AS outcome_detail,
-                details, COALESCE(client_ip::text, '') AS client_ip,
+                details, COALESCE(host(client_ip), '') AS client_ip,
                 COALESCE(signature, '') AS signature, timestamp,
                 COALESCE(seq, 0) AS seq, COALESCE(prev_hash, '') AS prev_hash
          FROM shared.audit_events

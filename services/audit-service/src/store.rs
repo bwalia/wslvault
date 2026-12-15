@@ -7,7 +7,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Timelike, Utc};
 use serde_json::Value as JsonValue;
 use tokio::sync::RwLock;
 use uuid::Uuid;
@@ -48,6 +48,44 @@ pub struct AuditRecord {
     /// append path, and the in-memory backend. Never serialised into the
     /// signature; it is a property of the read, not of the record.
     pub verified: Option<bool>,
+}
+
+impl AuditRecord {
+    /// The record as Postgres will hand it back, so a signature computed now
+    /// still verifies after a round trip.
+    ///
+    /// Every record read back from Postgres failed verification: the column
+    /// types rewrite three signed fields on the way through. A UUID comes back
+    /// lowercase; an `inet` comes back from `::text` as `10.0.0.1/32`; and
+    /// sqlx stores microseconds, so a nanosecond timestamp comes back changed.
+    /// Signing the normalised form makes the signed and stored values agree.
+    pub fn normalized(mut self) -> Self {
+        if let Ok(u) = Uuid::parse_str(&self.tenant_id) {
+            self.tenant_id = u.to_string();
+        }
+        self.client_ip = canonical_ip(&self.client_ip);
+        self.timestamp = self
+            .timestamp
+            .with_nanosecond(self.timestamp.nanosecond() / 1_000 * 1_000)
+            .unwrap_or(self.timestamp);
+        self
+    }
+}
+
+/// An address in the form Postgres prints it (via `host()`), or empty.
+///
+/// Empty is stored as NULL. A value that is not an address used to fail the
+/// `::inet` cast and lose the whole audit event; now only the address is lost.
+fn canonical_ip(raw: &str) -> String {
+    let raw = raw.trim();
+    let host = raw
+        .strip_suffix("/32")
+        .or_else(|| raw.strip_suffix("/128"))
+        .unwrap_or(raw);
+    host.parse::<std::net::IpAddr>()
+        .or_else(|_| host.parse::<std::net::SocketAddr>().map(|s| s.ip()))
+        .map(|ip| ip.to_string())
+        .unwrap_or_default()
 }
 
 /// Abstraction over audit storage so that in-memory and PostgreSQL backends
@@ -175,5 +213,49 @@ impl AuditStoreBackend for InMemoryAuditStore {
             .collect();
 
         Ok((page, total))
+    }
+}
+
+#[cfg(test)]
+mod normalize_tests {
+    use super::*;
+
+    #[test]
+    fn addresses_take_the_form_postgres_prints() {
+        assert_eq!(canonical_ip("10.0.0.1"), "10.0.0.1");
+        assert_eq!(canonical_ip("10.0.0.1/32"), "10.0.0.1");
+        assert_eq!(canonical_ip("10.0.0.1:5432"), "10.0.0.1");
+        assert_eq!(canonical_ip("2001:DB8:0:0::1"), "2001:db8::1");
+        assert_eq!(canonical_ip("2001:db8::1/128"), "2001:db8::1");
+        assert_eq!(canonical_ip(""), "");
+        assert_eq!(
+            canonical_ip("unknown"),
+            "",
+            "not an address: stored as NULL"
+        );
+    }
+
+    #[test]
+    fn normalizing_matches_what_postgres_returns() {
+        let tenant = Uuid::now_v7();
+        let r = AuditRecord {
+            id: Uuid::now_v7(),
+            tenant_id: tenant.to_string().to_uppercase(),
+            principal_id: "p".into(),
+            action: "a".into(),
+            resource: "r".into(),
+            outcome: "success".into(),
+            outcome_detail: String::new(),
+            details: serde_json::json!({}),
+            client_ip: "10.0.0.1".into(),
+            signature: String::new(),
+            timestamp: DateTime::from_timestamp(1_700_000_000, 123_456_789).unwrap(),
+            seq: 0,
+            prev_hash: String::new(),
+            verified: None,
+        }
+        .normalized();
+        assert_eq!(r.tenant_id, tenant.to_string());
+        assert_eq!(r.timestamp.nanosecond(), 123_456_000);
     }
 }
