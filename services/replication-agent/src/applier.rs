@@ -569,8 +569,13 @@ async fn apply_api_key_upsert(
 
     // The name can be taken here by another active key: two regions minted
     // the same name before either heard of the other's key. The key's name is
-    // then kept apart here, rather than the event failing for good.
-    let unique_name = format!("{name}-{}", &id[..8.min(id.len())]);
+    // then kept apart here, rather than the event failing for good. Names are
+    // VARCHAR(255).
+    let unique_name = format!(
+        "{}-{}",
+        name.chars().take(246).collect::<String>(),
+        &id[..8.min(id.len())]
+    );
 
     // A key this region has never held arrives whole.
     let insert = |name: String| {
@@ -636,10 +641,27 @@ async fn apply_api_key_upsert(
         .bind(updated_at)
     };
     if name_clash(pool, fields(Some(name.clone()))).await? {
-        warn!(key_id = %id, name = %name,
-            "a peer renamed this key to the name of another active key here; kept its name here");
-        fields(None).execute(&mut *pool).await?;
+        warn!(key_id = %id, name = %name, renamed = %unique_name,
+            "a peer renamed this key to the name of another active key here; renamed it here");
+        fields(Some(unique_name.clone()))
+            .execute(&mut *pool)
+            .await?;
     }
+
+    // A key renamed here for a clash takes its name back once the name is
+    // free, from an event carrying the key's current fields.
+    name_clash(
+        pool,
+        sqlx::query(
+            "UPDATE shared.api_keys SET name = $2
+             WHERE id = $1::uuid AND name = $3 AND updated_at IS NOT DISTINCT FROM $4",
+        )
+        .bind(&id)
+        .bind(&name)
+        .bind(&unique_name)
+        .bind(updated_at),
+    )
+    .await?;
 
     // What only moves one way. A peer can revoke a key, require its second
     // factor, or mark it superuser; it can never undo any of them. A copy that
@@ -745,22 +767,24 @@ fn decide(
 
 /// Whether a peer's recovery codes for the same authenticator replace this
 /// region's: when they were generated later. A peer that predates 045 sends
-/// no created_at; its announcement is the nearest thing to when its set was
-/// generated, so a late or re-delivered event cannot bring back a set that
-/// was replaced since.
+/// no created_at, so nothing says when its set was generated: it fills an
+/// empty set here, and never replaces one, which may have been regenerated
+/// since.
 fn newer_codes(
     peer: &[PeerRecoveryCode],
     local_newest: Option<chrono::DateTime<chrono::Utc>>,
-    announced_at: chrono::DateTime<chrono::Utc>,
 ) -> bool {
-    let Some(peer_newest) = peer
-        .iter()
-        .map(|c| c.created_at.unwrap_or(announced_at))
-        .max()
-    else {
+    if peer.is_empty() {
         return false;
-    };
-    local_newest.is_none_or(|here| peer_newest > here)
+    }
+    match peer
+        .iter()
+        .map(|c| c.created_at)
+        .collect::<Option<Vec<_>>>()
+    {
+        None => local_newest.is_none(),
+        Some(at) => local_newest.is_none_or(|here| at.into_iter().any(|t| t > here)),
+    }
 }
 
 /// Bring this key's enrolment and recovery codes in line with a peer's, as
@@ -851,7 +875,7 @@ async fn apply_api_key_mfa(
         .bind(key_id)
         .fetch_one(&mut *pool)
         .await?;
-        newer_codes(&peer.recovery_codes, local_newest, announced_at)
+        newer_codes(&peer.recovery_codes, local_newest)
     } else {
         true
     };
@@ -892,9 +916,10 @@ async fn apply_api_key_mfa(
     .bind(tenant_id)
     .bind(&mfa)
     .bind(take_codes)
-    // A peer that predates 045 sends no created_at: its announcement is the
-    // nearest thing to when the set was generated.
-    .bind(announced_at)
+    // A peer that predates 045 sends no created_at. Its set is dated when the
+    // authenticator was confirmed, the earliest it can have been generated,
+    // so it never counts as newer than a set generated since.
+    .bind(peer.confirmed_at.unwrap_or(announced_at))
     .execute(&mut *pool)
     .await?;
 
@@ -1457,22 +1482,29 @@ mod api_key_mfa_tests {
             .unwrap();
         assert_eq!(codes_now().await.unwrap(), "ef");
 
-        // Nor does a set from a peer that predates 045, announced before it.
+        // Nor does a set from a peer that predates 045, even announced after
+        // it: nothing says when that set was generated.
         let mut legacy_set = first.clone();
         legacy_set["mfa"]["recovery_codes"] =
             serde_json::json!([{ "code_hash": "h".repeat(64), "used_at": null }]);
-        apply_event(&pool, &event_at(legacy_set, earlier), "lww", "local")
-            .await
-            .unwrap();
+        apply_event(
+            &pool,
+            &event_at(legacy_set, later + chrono::Duration::minutes(5)),
+            "lww",
+            "local",
+        )
+        .await
+        .unwrap();
         assert_eq!(codes_now().await.unwrap(), "ef");
 
-        // A rename to a name another active key holds here keeps this
-        // region's name, and the rest of the event still applies.
+        // A rename to a name another active key holds here is kept apart, and
+        // the rest of the event still applies.
+        let holder = uuid::Uuid::now_v7();
         sqlx::query(
             "INSERT INTO shared.api_keys (id, tenant_id, name, key_hash, key_prefix, created_by)
              VALUES ($1, $2, 'taken', $3, 'wslv_tkn', 'test')",
         )
-        .bind(uuid::Uuid::now_v7())
+        .bind(holder)
         .bind(tenant)
         .bind(uuid::Uuid::now_v7().as_bytes().to_vec())
         .execute(db)
@@ -1485,36 +1517,68 @@ mod api_key_mfa_tests {
         apply_event(&pool, &event(clash.clone()), "lww", "local")
             .await
             .unwrap();
-        let (name, policies): (String, Vec<String>) =
-            sqlx::query_as("SELECT name, policies FROM shared.api_keys WHERE id = $1")
-                .bind(peer_key)
-                .fetch_one(db)
-                .await
-                .unwrap();
+        let named = |id: uuid::Uuid| {
+            sqlx::query_as::<_, (String, Vec<String>)>(
+                "SELECT name, policies FROM shared.api_keys WHERE id = $1",
+            )
+            .bind(id)
+            .fetch_one(db)
+        };
+        let kept_apart = format!("taken-{}", &peer_key.to_string()[..8]);
         assert_eq!(
-            (name.as_str(), policies),
-            ("legacy", vec!["clashed".into()])
+            named(peer_key).await.unwrap(),
+            (kept_apart.clone(), vec!["clashed".into()])
         );
+
+        // It takes the name back with the next event for the key once the
+        // name is free.
+        apply_event(&pool, &event(clash.clone()), "lww", "local")
+            .await
+            .unwrap();
+        assert_eq!(named(peer_key).await.unwrap().0, kept_apart, "still taken");
+        sqlx::query("UPDATE shared.api_keys SET revoked_at = now() WHERE id = $1")
+            .bind(holder)
+            .execute(db)
+            .await
+            .unwrap();
+        apply_event(&pool, &event(clash.clone()), "lww", "local")
+            .await
+            .unwrap();
+        assert_eq!(named(peer_key).await.unwrap().0, "taken");
 
         // A key the peer minted under a name an active key holds here arrives
         // under a name kept apart, rather than failing for good.
         let newcomer = uuid::Uuid::now_v7();
-        let mut minted = clash;
-        minted["id"] = newcomer.to_string().into();
-        minted["key_hash_b64"] = {
-            use base64::Engine as _;
-            base64::engine::general_purpose::STANDARD.encode(newcomer.as_bytes())
+        let mint = |id: uuid::Uuid, name: &str| {
+            let mut minted = clash.clone();
+            minted["id"] = id.to_string().into();
+            minted["name"] = name.into();
+            minted["key_hash_b64"] = {
+                use base64::Engine as _;
+                base64::engine::general_purpose::STANDARD.encode(id.as_bytes())
+            }
+            .into();
+            event(minted)
+        };
+        apply_event(&pool, &mint(newcomer, "taken"), "lww", "local")
+            .await
+            .unwrap();
+        assert_eq!(
+            named(newcomer).await.unwrap().0,
+            format!("taken-{}", &newcomer.to_string()[..8])
+        );
+        // A name already as long as a name can be still fits once kept apart.
+        let long = "n".repeat(255);
+        let (first_long, second_long) = (uuid::Uuid::now_v7(), uuid::Uuid::now_v7());
+        for id in [first_long, second_long] {
+            apply_event(&pool, &mint(id, &long), "lww", "local")
+                .await
+                .unwrap();
         }
-        .into();
-        apply_event(&pool, &event(minted), "lww", "local")
-            .await
-            .unwrap();
-        let name: String = sqlx::query_scalar("SELECT name FROM shared.api_keys WHERE id = $1")
-            .bind(newcomer)
-            .fetch_one(db)
-            .await
-            .unwrap();
-        assert_eq!(name, format!("taken-{}", &newcomer.to_string()[..8]));
+        assert_eq!(
+            named(second_long).await.unwrap().0,
+            format!("{}-{}", &long[..246], &second_long.to_string()[..8])
+        );
 
         // A key with only a pending enrolment announces none.
         let half = uuid::Uuid::now_v7();
@@ -1601,17 +1665,13 @@ mod enrolment_tests {
                 created_at: created.map(at),
             }]
         };
-        let announced = at(150);
-        assert!(newer_codes(&set(Some(200)), Some(at(100)), announced));
-        assert!(!newer_codes(&set(Some(100)), Some(at(100)), announced));
-        assert!(newer_codes(&set(Some(100)), None, announced));
-        assert!(
-            !newer_codes(&[], None, announced),
-            "an empty set replaces nothing"
-        );
-        // A peer that predates 045 sends no created_at: its set counts as
-        // generated when it was announced.
-        assert!(newer_codes(&set(None), Some(at(100)), announced));
-        assert!(!newer_codes(&set(None), Some(at(200)), announced));
+        assert!(newer_codes(&set(Some(200)), Some(at(100))));
+        assert!(!newer_codes(&set(Some(100)), Some(at(100))));
+        assert!(newer_codes(&set(Some(100)), None));
+        assert!(!newer_codes(&[], None), "an empty set replaces nothing");
+        // A peer that predates 045 sends no created_at: its set only fills an
+        // empty one.
+        assert!(newer_codes(&set(None), None));
+        assert!(!newer_codes(&set(None), Some(at(100))));
     }
 }

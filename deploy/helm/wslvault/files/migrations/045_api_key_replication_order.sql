@@ -35,6 +35,12 @@
 --   sent over its own, so a pending one would replace a confirmed one there.
 --   A pending enrolment is confirmed where it was started.
 --
+--   These guarantees hold between regions that run 045. An event from a peer
+--   still on 042 has no updated_at, and is ordered by when it was written: it
+--   can still undo an edit made here that it never saw. Its recovery codes
+--   carry no created_at, so they fill an empty set and never replace one:
+--   don't regenerate recovery codes until every region runs 045.
+--
 --   Re-announcing existing keys to bring peers up to date is left to a later
 --   migration, to run once every region applies these rules: a peer still on
 --   042's applier would overwrite an enrolment, or undo a rotation it has
@@ -43,11 +49,11 @@
 --   Statements here only change the schema and functions, and no row is
 --   rewritten, so the ACCESS EXCLUSIVE lock on api_keys is brief.
 
+-- No default: a key is NULL until it is edited. The applier from before 045,
+-- still running while this migration lands, inserts a peer's key without
+-- updated_at; a default would date that copy as an edit made here then.
 ALTER TABLE shared.api_keys
     ADD COLUMN IF NOT EXISTS updated_at timestamptz;
-
-ALTER TABLE shared.api_keys
-    ALTER COLUMN updated_at SET DEFAULT now();
 
 CREATE OR REPLACE FUNCTION system.trg_api_key_touch()
 RETURNS TRIGGER
