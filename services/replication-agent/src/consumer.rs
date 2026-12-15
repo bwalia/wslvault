@@ -112,7 +112,7 @@ impl Cursor {
 }
 
 /// What an event writes. Events that write the same thing apply in the order
-/// the peer wrote them: one is never applied while an earlier one waits.
+/// the peer serves them: one is never applied while an earlier one waits.
 fn entity(event: &ReplicationEvent) -> String {
     let field = |k: &str| event.payload[k].as_str().unwrap_or_default();
     match event.event_type.as_str() {
@@ -139,10 +139,12 @@ async fn fetch_and_apply_events(
 ) -> anyhow::Result<usize> {
     // One agent at a time works a peer's stream: a deposed leader finishing a
     // page must not interleave with the new one. The lock belongs to this
-    // transaction, which writes nothing, and goes with it however this ends.
+    // transaction and goes with it however this ends; the cursor is saved in
+    // it, so if its connection dies the page is not marked read. (Two keys:
+    // the one-key form shares its key space with other advisory locks.)
     let mut lock = pool.inner().begin().await?;
     let ours: bool = sqlx::query_scalar(
-        "SELECT pg_try_advisory_xact_lock(hashtext('wslvault:replication:' || $1))",
+        "SELECT pg_try_advisory_xact_lock(hashtext('wslvault:replication'), hashtext($1))",
     )
     .bind(&peer.region_id)
     .fetch_one(&mut *lock)
@@ -151,9 +153,18 @@ async fn fetch_and_apply_events(
         debug!(peer = %peer.region_id, "another agent is replicating from this peer");
         return Ok(0);
     }
-    let result = poll_peer(client, pool, peer, config).await;
-    lock.rollback().await?;
-    result
+    match poll_peer(client, pool, peer, config, &mut lock).await {
+        Ok(applied) => {
+            lock.commit().await?;
+            Ok(applied)
+        }
+        Err(e) => {
+            if let Err(rb) = lock.rollback().await {
+                warn!(peer_region = %peer.region_id, error = %rb, "could not release the replication lock");
+            }
+            Err(e)
+        }
+    }
 }
 
 async fn poll_peer(
@@ -161,6 +172,7 @@ async fn poll_peer(
     pool: &DbPool,
     peer: &crate::config::PeerEndpoint,
     config: &ReplicationAgentConfig,
+    lock: &mut sqlx::PgConnection,
 ) -> anyhow::Result<usize> {
     let (cursor, halted) = get_cursor(pool, &peer.region_id).await?;
     let halted_gauge = crate::metrics::PEER_HALTED.with_label_values(&[peer.region_id.as_str()]);
@@ -207,9 +219,9 @@ async fn poll_peer(
         error!(
             peer_region = %peer.region_id,
             reason,
-            "halted replication from this peer. To replay its outbox, set sequence to 0, \
-             and cursor_txid, cursor_seq, cursor_event_id and halted_reason to NULL, in \
-             its row of system.region_sequences"
+            "halted replication from this peer. To replay its outbox, delete its rows in \
+             system.replication_parked, then set sequence to 0, and cursor_txid, cursor_seq, \
+             cursor_event_id and halted_reason to NULL, in its row of system.region_sequences"
         );
         return Ok(0);
     }
@@ -284,7 +296,7 @@ async fn poll_peer(
     debug!(peer = %peer.region_id, events = events.len(), "replication poll complete");
 
     if !events.is_empty() {
-        save_cursor(pool, &peer.region_id, cursor.advance(&events)).await?;
+        save_cursor(lock, &peer.region_id, cursor.advance(&events)).await?;
     }
 
     let parked: i64 =
@@ -314,6 +326,8 @@ async fn park(
             (peer_region, event_id, entity, txid, seq, event, error, attempts)
         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
         ON CONFLICT (peer_region, event_id) DO UPDATE SET
+            txid            = COALESCE(system.replication_parked.txid, EXCLUDED.txid),
+            seq             = COALESCE(system.replication_parked.seq, EXCLUDED.seq),
             attempts        = system.replication_parked.attempts + EXCLUDED.attempts,
             error           = CASE WHEN EXCLUDED.attempts > 0 THEN EXCLUDED.error
                                    ELSE system.replication_parked.error END,
@@ -354,7 +368,7 @@ async fn retry_parked(
                 last_attempt_at < now() - LEAST(attempts, 120) * interval '30 seconds'
          FROM system.replication_parked
          WHERE peer_region = $1
-         ORDER BY entity, txid, seq, parked_at",
+         ORDER BY entity, txid NULLS FIRST, seq NULLS FIRST, parked_at",
     )
     .bind(&peer.region_id)
     .fetch_all(pool.inner())
@@ -372,7 +386,7 @@ async fn retry_parked(
             let next: Option<(uuid::Uuid, serde_json::Value)> = sqlx::query_as(
                 "SELECT event_id, event FROM system.replication_parked
                  WHERE peer_region = $1 AND entity = $2
-                 ORDER BY txid, seq, parked_at
+                 ORDER BY txid NULLS FIRST, seq NULLS FIRST, parked_at
                  LIMIT 1",
             )
             .bind(&peer.region_id)
@@ -460,7 +474,11 @@ async fn get_cursor(pool: &DbPool, region_id: &str) -> anyhow::Result<(Cursor, O
     })
 }
 
-async fn save_cursor(pool: &DbPool, region_id: &str, cursor: Cursor) -> anyhow::Result<()> {
+async fn save_cursor(
+    conn: &mut sqlx::PgConnection,
+    region_id: &str,
+    cursor: Cursor,
+) -> anyhow::Result<()> {
     sqlx::query(
         r#"
         INSERT INTO system.region_sequences
@@ -479,7 +497,7 @@ async fn save_cursor(pool: &DbPool, region_id: &str, cursor: Cursor) -> anyhow::
     .bind(cursor.position.map(|p| p.0))
     .bind(cursor.position.map(|p| p.1))
     .bind(cursor.position.map(|p| p.2))
-    .execute(pool.inner())
+    .execute(conn)
     .await?;
 
     Ok(())

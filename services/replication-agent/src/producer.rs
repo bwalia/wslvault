@@ -86,6 +86,17 @@ pub async fn get_events_handler(
         }
     }
 
+    let foreign = foreign_txids(db)
+        .await
+        .map_err(|e| internal("check the outbox's transaction ids", e))?;
+    if foreign {
+        let msg = "this outbox holds transaction ids from another cluster (a logical \
+                   restore?): run UPDATE system.replication_events SET txid = '1' on it"
+            .to_string();
+        error!(peer = region, "{msg}");
+        return Err((StatusCode::SERVICE_UNAVAILABLE, msg));
+    }
+
     let rows: Result<Vec<Row>, sqlx::Error> = match (q.after_txid, q.after_event_seq) {
         (Some(txid), Some(seq)) => {
             sqlx::query_as(&format!(
@@ -183,6 +194,18 @@ pub async fn get_events_handler(
             )
             .collect(),
     ))
+}
+
+/// Events carrying transaction ids this cluster has not reached came from
+/// another one: a logical restore (pg_dump) that was not rebaselined. They
+/// would be held back, and newer events served ahead of them.
+async fn foreign_txids<'e>(db: impl sqlx::PgExecutor<'e>) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT COALESCE(max(txid) >= pg_snapshot_xmax(pg_current_snapshot()), false)
+         FROM system.replication_events",
+    )
+    .fetch_one(db)
+    .await
 }
 
 fn internal(what: &str, e: sqlx::Error) -> (StatusCode, String) {
@@ -308,5 +331,31 @@ mod tests {
         assert!(ask(id).await.is_ok());
         let refused = ask(uuid::Uuid::now_v7()).await.unwrap_err();
         assert_eq!(refused.0, StatusCode::CONFLICT);
+    }
+
+    /// Events restored from another cluster, ahead of this one's transaction
+    /// ids, are noticed; rebaselining them clears it.
+    #[tokio::test]
+    async fn a_restored_outbox_is_noticed() {
+        let Some(pool) = pool().await else {
+            return;
+        };
+        let mut tx = pool.inner().begin().await.unwrap();
+        assert!(!foreign_txids(&mut *tx).await.unwrap());
+        sqlx::query(
+            "INSERT INTO system.replication_events (event_type, source_region, payload, txid)
+             VALUES ('region_failover', 'elsewhere', '{}', '999999999999')",
+        )
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        assert!(foreign_txids(&mut *tx).await.unwrap());
+        sqlx::query(
+            "UPDATE system.replication_events SET txid = '1' WHERE source_region = 'elsewhere'",
+        )
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        assert!(!foreign_txids(&mut *tx).await.unwrap());
     }
 }

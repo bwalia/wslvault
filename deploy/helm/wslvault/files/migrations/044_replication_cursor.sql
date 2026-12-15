@@ -106,7 +106,8 @@ CREATE TABLE IF NOT EXISTS system.replication_parked (
     peer_region     text        NOT NULL,
     event_id        uuid        NOT NULL,
     -- What the event writes (a secret, policy, key, tenant, DEK); one
-    -- entity's events apply in the order the peer wrote them.
+    -- entity's events apply in the order the peer serves them; a peer that
+    -- predates 044 sends no position, and its events come first.
     entity          text        NOT NULL,
     txid            bigint,
     seq             bigint,
@@ -118,4 +119,5 @@ CREATE TABLE IF NOT EXISTS system.replication_parked (
     PRIMARY KEY (peer_region, event_id)
 );
 CREATE INDEX IF NOT EXISTS idx_replication_parked_entity
-    ON system.replication_parked (peer_region, entity, txid, seq, parked_at);
+    ON system.replication_parked
+       (peer_region, entity, txid NULLS FIRST, seq NULLS FIRST, parked_at);
