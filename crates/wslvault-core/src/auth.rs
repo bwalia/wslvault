@@ -154,9 +154,11 @@ pub fn extract_token(headers: &HeaderMap) -> Option<String> {
 /// A miss re-fetches at most once every [`JWKS_MIN_REFETCH`], so an
 /// unrecognised `kid` — which is what a forged token looks like — cannot be
 /// used to hammer the identity-service.
+/// A JWKS entry as cached: the public key and its `wslv_owner`.
+type PublishedKey = (Vec<u8>, Option<String>);
+
 struct JwksCache {
-    /// kid → (public key, owner as published in `wslv_owner`).
-    keys: tokio::sync::RwLock<std::collections::HashMap<String, (Vec<u8>, Option<String>)>>,
+    keys: tokio::sync::RwLock<std::collections::HashMap<String, PublishedKey>>,
     last_fetch: tokio::sync::Mutex<Option<std::time::Instant>>,
 }
 
@@ -214,7 +216,7 @@ pub fn key_may_sign(owner: Option<&str>, tenant_id: &str, superuser: bool) -> bo
 }
 
 impl JwksCache {
-    async fn public_key_for(&self, kid: &str) -> Result<(Vec<u8>, Option<String>), AuthFailure> {
+    async fn public_key_for(&self, kid: &str) -> Result<PublishedKey, AuthFailure> {
         if let Some(k) = self.keys.read().await.get(kid) {
             return Ok(k.clone());
         }

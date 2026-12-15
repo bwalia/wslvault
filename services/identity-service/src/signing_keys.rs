@@ -74,6 +74,9 @@ pub struct Jwk {
     pub owner: String,
 }
 
+/// A public key and its `wslv_owner` label.
+type OwnedKey = (Vec<u8>, String);
+
 /// The `wslv_owner` label for a key owned by `tenant_id` (`None` = system key).
 fn owner_label(tenant_id: Option<Uuid>) -> String {
     tenant_id.map_or_else(
@@ -96,7 +99,7 @@ pub struct SigningKeys {
     /// key per process rather than once per token.
     cache: Arc<RwLock<HashMap<String, Arc<Vec<u8>>>>>,
     /// kid → (public key, owner label), for verifying tokens this service issued.
-    public_cache: Arc<RwLock<HashMap<String, (Vec<u8>, String)>>>,
+    public_cache: Arc<RwLock<HashMap<String, OwnedKey>>>,
 }
 
 impl SigningKeys {
@@ -180,7 +183,7 @@ impl SigningKeys {
 
     /// Public key for a `kid`, cached. Keys are immutable per `kid`, so a hit
     /// never needs invalidating.
-    async fn public_key_for(&self, kid: &str) -> Result<(Vec<u8>, String), String> {
+    async fn public_key_for(&self, kid: &str) -> Result<OwnedKey, String> {
         if let Some(hit) = self.public_cache.read().await.get(kid) {
             return Ok(hit.clone());
         }
