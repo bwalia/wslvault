@@ -2017,6 +2017,47 @@ fn mfa_locked_out(api_key_id: Uuid) -> axum::response::Response {
         .into_response()
 }
 
+/// An enrolment re-read under its row lock, before any code is checked.
+enum Relocked {
+    Ready,
+    LockedOut,
+    /// Replaced, confirmed or removed since it was read: the secret unwrapped
+    /// from that read is not the one to check a code against.
+    Changed,
+}
+
+/// Lock `read`'s row (as the lockout check does, so guesses still queue) and
+/// confirm it is unchanged. The crypto call happens between the read and this,
+/// outside any transaction, so the row can move in between.
+async fn relock(
+    conn: &mut sqlx::PgConnection,
+    read: &wslvault_storage::mfa_store::TotpEnrolment,
+) -> Result<Relocked, wslvault_core::VaultError> {
+    use wslvault_storage::mfa_store;
+    if mfa_store::is_locked_out(conn, read.api_key_id).await? {
+        return Ok(Relocked::LockedOut);
+    }
+    let now = mfa_store::find(conn, read.api_key_id).await?;
+    Ok(match now {
+        Some(n)
+            if n.wrapped_secret == read.wrapped_secret && n.confirmed_at == read.confirmed_at =>
+        {
+            Relocked::Ready
+        }
+        _ => Relocked::Changed,
+    })
+}
+
+fn enrolment_changed() -> axum::response::Response {
+    (
+        StatusCode::CONFLICT,
+        Json(serde_json::json!({
+            "message": "this key's authenticator changed during the request; start again"
+        })),
+    )
+        .into_response()
+}
+
 /// Wrong MFA codes allowed per key before it is locked out.
 const MFA_MAX_FAILURES: i32 = 5;
 /// How long a lockout lasts. Each further wrong code renews it.
@@ -2366,6 +2407,9 @@ pub async fn handle_mfa_confirm(
         )
             .into_response();
     }
+    // Not held across the crypto call: a few slow unwraps took every
+    // connection in identity's pool. Reopened below.
+    drop(scope);
 
     let secret = match crypto
         .unwrap(
@@ -2386,8 +2430,6 @@ pub async fn handle_mfa_confirm(
         }
     };
 
-    // Same lockout as login. Without it this endpoint was an unlimited code
-    // oracle for anyone holding the API key.
     let unavailable = || {
         (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -2395,9 +2437,19 @@ pub async fn handle_mfa_confirm(
         )
             .into_response()
     };
-    match wslvault_storage::mfa_store::is_locked_out(scope.conn(), validated.key_id).await {
-        Ok(false) => {}
-        Ok(true) => return mfa_locked_out(validated.key_id),
+    let mut scope = match mfa_scope(pool, &validated.tenant_id).await {
+        Ok(s) => s,
+        Err(e) => {
+            error!(error = %e, "could not scope the MFA confirmation");
+            return unavailable();
+        }
+    };
+    // Same lockout as login. Without it this endpoint was an unlimited code
+    // oracle for anyone holding the API key.
+    match relock(scope.conn(), &enrolment).await {
+        Ok(Relocked::Ready) => {}
+        Ok(Relocked::LockedOut) => return mfa_locked_out(validated.key_id),
+        Ok(Relocked::Changed) => return enrolment_changed(),
         Err(e) => {
             error!(error = %e, "could not read the MFA lockout");
             return unavailable();
@@ -2651,6 +2703,9 @@ pub async fn handle_mfa_recovery_codes(
                 .into_response();
         }
     };
+    // Not held across the crypto call: a few slow unwraps took every
+    // connection in identity's pool. Reopened below.
+    drop(scope);
 
     let secret = match crypto
         .unwrap(
@@ -2670,6 +2725,30 @@ pub async fn handle_mfa_recovery_codes(
                 .into_response()
         }
     };
+
+    let unavailable = || {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({ "message": "could not verify the code" })),
+        )
+            .into_response()
+    };
+    let mut scope = match mfa_scope(pool, &validated.tenant_id).await {
+        Ok(s) => s,
+        Err(e) => {
+            error!(error = %e, "could not scope the recovery code reissue");
+            return unavailable();
+        }
+    };
+    match relock(scope.conn(), &enrolment).await {
+        Ok(Relocked::Ready) => {}
+        Ok(Relocked::LockedOut) => return mfa_locked_out(validated.key_id),
+        Ok(Relocked::Changed) => return enrolment_changed(),
+        Err(e) => {
+            error!(error = %e, "could not read the MFA lockout");
+            return unavailable();
+        }
+    }
 
     // Prove the second factor. TOTP first, then a recovery code, exactly as at
     // sign-in — and consuming whichever was used, so neither can be replayed.
@@ -3723,6 +3802,95 @@ mod tests {
         assert!(matches!(
             auth.authenticate(&headers).await,
             Err(AdminRejection::Unauthenticated)
+        ));
+    }
+}
+
+#[cfg(test)]
+mod relock_tests {
+    use super::{relock, Relocked};
+    use wslvault_storage::mfa_store;
+
+    /// Confirmation and recovery-code reissue read the enrolment, unwrap its
+    /// secret outside any transaction, then relock. A row that moved in that
+    /// gap must be refused, and the lockout must still be seen. Needs Postgres.
+    #[tokio::test]
+    async fn an_enrolment_that_moved_during_the_unwrap_is_refused() {
+        let Ok(url) = std::env::var("DATABASE_URL") else {
+            return;
+        };
+        let config = wslvault_core::config::DatabaseConfig {
+            url,
+            ..Default::default()
+        };
+        let pool = wslvault_storage::pool::DbPool::connect(&config)
+            .await
+            .expect("connect");
+        let (tenant, key) = (uuid::Uuid::now_v7(), uuid::Uuid::now_v7());
+        sqlx::query(
+            "INSERT INTO system.tenants (id, slug, display_name, tier, root_key_id)
+             VALUES ($1, $2, 'relock test', 'shared', 'test')",
+        )
+        .bind(tenant)
+        .bind(format!("relock-{tenant}"))
+        .execute(pool.inner())
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO shared.api_keys (id, tenant_id, name, key_hash, key_prefix, created_by)
+             VALUES ($1, $2, 'k', $3, 'wslv_rel', 'test')",
+        )
+        .bind(key)
+        .bind(tenant)
+        .bind(key.as_bytes().to_vec())
+        .execute(pool.inner())
+        .await
+        .unwrap();
+        let mut conn = pool.inner().acquire().await.unwrap();
+
+        mfa_store::upsert_pending(&mut conn, key, tenant, "dek:first")
+            .await
+            .unwrap();
+        let read = mfa_store::find(&mut conn, key).await.unwrap().unwrap();
+        assert!(matches!(
+            relock(&mut conn, &read).await.unwrap(),
+            Relocked::Ready
+        ));
+
+        // Re-enrolled with a new secret in between.
+        mfa_store::upsert_pending(&mut conn, key, tenant, "dek:second")
+            .await
+            .unwrap();
+        assert!(matches!(
+            relock(&mut conn, &read).await.unwrap(),
+            Relocked::Changed
+        ));
+
+        // Confirmed in between.
+        let read = mfa_store::find(&mut conn, key).await.unwrap().unwrap();
+        mfa_store::confirm(&mut conn, key, "dek:second", 1)
+            .await
+            .unwrap();
+        assert!(matches!(
+            relock(&mut conn, &read).await.unwrap(),
+            Relocked::Changed
+        ));
+
+        // Locked out wins over everything else.
+        let read = mfa_store::find(&mut conn, key).await.unwrap().unwrap();
+        for _ in 0..super::MFA_MAX_FAILURES {
+            mfa_store::record_failed_code(
+                &mut conn,
+                key,
+                super::MFA_MAX_FAILURES,
+                super::MFA_LOCKOUT_SECS,
+            )
+            .await
+            .unwrap();
+        }
+        assert!(matches!(
+            relock(&mut conn, &read).await.unwrap(),
+            Relocked::LockedOut
         ));
     }
 }
