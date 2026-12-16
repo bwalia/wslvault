@@ -232,5 +232,17 @@ mod tests {
         assert!(rotating_out.unwrap().is_some());
         let retired = by_kid(&pool, &format!("retired-{tenant}")).await;
         assert!(retired.unwrap().is_none());
+
+        // The rotating_out row would otherwise be published in a dev DB's JWKS.
+        for sql in [
+            "DELETE FROM system.tenant_signing_keys WHERE tenant_id = $1",
+            "DELETE FROM system.tenants WHERE id = $1",
+        ] {
+            sqlx::query(sql)
+                .bind(tenant)
+                .execute(pool.inner())
+                .await
+                .expect("clean up");
+        }
     }
 }

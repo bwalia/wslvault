@@ -157,8 +157,9 @@ type PublishedKey = (Vec<u8>, Option<String>);
 /// replaced, so a key the identity-service stops publishing (retired after a
 /// compromise) stops verifying within that time. Keys used to be cached
 /// forever, so retiring one changed nothing until every pod restarted. If the
-/// re-fetch fails, the keys already known keep verifying: an unreachable
-/// identity-service must not reject every token.
+/// re-fetch fails, the keys already known keep verifying for up to
+/// [`JWKS_MAX_STALE`]: an unreachable identity-service must not reject every
+/// token at once.
 ///
 /// A miss re-fetches at most once every [`JWKS_MIN_REFETCH`], so an
 /// unrecognised `kid` — which is what a forged token looks like — cannot be
@@ -181,6 +182,13 @@ const JWKS_MIN_REFETCH: std::time::Duration = std::time::Duration::from_secs(10)
 
 /// How long a fetched key set is trusted before it is fetched again.
 pub const JWKS_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// How long a key set may keep serving while it cannot be re-fetched. Past
+/// this, verification fails closed: otherwise an outage (which a flood of
+/// requests at the identity-service can cause) would keep a retired key
+/// verifying until restart. One hour is the API-key token lifetime, so by
+/// then the tokens issued before the outage have mostly expired anyway.
+const JWKS_MAX_STALE: std::time::Duration = std::time::Duration::from_secs(3600);
 
 static JWKS: once_cell::sync::Lazy<JwksCache> = once_cell::sync::Lazy::new(|| JwksCache::new(None));
 
@@ -249,21 +257,28 @@ impl JwksCache {
             }
         }
 
-        if let Err(e) = self.refresh().await {
-            if let Some(k) = self.published.read().await.keys.get(kid) {
-                tracing::warn!(error = %e.0, "JWKS re-fetch failed; verifying with the keys already known");
-                return Ok(k.clone());
-            }
-            return Err(e);
+        // A failed or rate-limited re-fetch leaves the old set in place.
+        let refreshed = self.refresh().await;
+        let published = self.published.read().await;
+        let Some(k) = published.keys.get(kid) else {
+            refreshed?;
+            return Err(AuthFailure(format!(
+                "token signed by an unknown key {kid:?}"
+            )));
+        };
+        if !published
+            .fetched_at
+            .is_some_and(|t| t.elapsed() < JWKS_MAX_STALE)
+        {
+            return Err(AuthFailure(format!(
+                "the JWKS has not been fetched for over {}s; refusing keys that old",
+                JWKS_MAX_STALE.as_secs()
+            )));
         }
-
-        self.published
-            .read()
-            .await
-            .keys
-            .get(kid)
-            .cloned()
-            .ok_or_else(|| AuthFailure(format!("token signed by an unknown key {kid:?}")))
+        if let Err(e) = refreshed {
+            tracing::warn!(error = %e.0, "JWKS re-fetch failed; verifying with the keys already known");
+        }
+        Ok(k.clone())
     }
 
     async fn refresh(&self) -> Result<(), AuthFailure> {
@@ -1057,22 +1072,38 @@ mod tests {
         );
     }
 
-    /// Serve `doc` as a JWKS until the returned sender is dropped or changed.
+    /// Serve `doc` at `/jwks`, and at `/gone` with a 404 status, for the life
+    /// of the test. The sender changes the document; the counter counts hits.
     async fn jwks_server(
         doc: serde_json::Value,
-    ) -> (String, tokio::sync::watch::Sender<serde_json::Value>) {
+    ) -> (
+        String,
+        tokio::sync::watch::Sender<serde_json::Value>,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) {
         let (tx, rx) = tokio::sync::watch::channel(doc);
-        let app = axum::Router::new().route(
-            "/jwks",
-            axum::routing::get(move || {
-                let rx = rx.clone();
-                async move { axum::Json(rx.borrow().clone()) }
-            }),
-        );
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (rx404, counter) = (rx.clone(), hits.clone());
+        let app = axum::Router::new()
+            .route(
+                "/jwks",
+                axum::routing::get(move || {
+                    counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let doc = rx.borrow().clone();
+                    async move { axum::Json(doc) }
+                }),
+            )
+            .route(
+                "/gone",
+                axum::routing::get(move || {
+                    let doc = rx404.borrow().clone();
+                    async move { (axum::http::StatusCode::NOT_FOUND, axum::Json(doc)) }
+                }),
+            );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/jwks", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, app).await });
-        (url, tx)
+        (url, tx, hits)
     }
 
     fn jwk(kid: &str, owner: Option<&str>) -> serde_json::Value {
@@ -1101,7 +1132,7 @@ mod tests {
     #[tokio::test]
     async fn the_key_set_is_replaced_when_it_expires() {
         let t = "0190c0de-0000-7000-8000-000000000001";
-        let (url, server) = jwks_server(serde_json::json!({
+        let (url, server, _) = jwks_server(serde_json::json!({
             "keys": [jwk("old", Some(t)), jwk("legacy", None)]
         }))
         .await;
@@ -1126,20 +1157,20 @@ mod tests {
         );
     }
 
-    /// An unreachable identity-service must not reject every token: the keys
-    /// already known keep verifying, and an unknown one still fails.
+    /// An unreachable identity-service must not reject every token at once:
+    /// the keys already known keep verifying, and an unknown one still fails.
+    /// Only up to `JWKS_MAX_STALE`, though: then verification fails closed.
     #[tokio::test]
     async fn known_keys_keep_verifying_while_the_jwks_is_unreachable() {
-        let (url, server) = jwks_server(serde_json::json!({ "keys": [jwk("k", None)] })).await;
-        let cache = JwksCache::new(Some(url.replace("/jwks", "/missing")));
+        let (url, _server, _) = jwks_server(serde_json::json!({ "keys": [jwk("k", None)] })).await;
+        let cache = JwksCache::new(Some(url.replace("/jwks", "/gone")));
         assert!(
             cache.public_key_for("k").await.is_err(),
-            "a 404 is not a key set"
+            "a 404 is not a key set, whatever its body"
         );
 
         let cache = JwksCache::new(Some(url));
         assert!(cache.public_key_for("k").await.is_ok());
-        drop(server);
         let cache = JwksCache {
             url: Some("http://127.0.0.1:1/jwks".into()),
             ..cache
@@ -1147,5 +1178,63 @@ mod tests {
         expire(&cache).await;
         assert!(cache.public_key_for("k").await.is_ok());
         assert!(cache.public_key_for("other").await.is_err());
+
+        let too_old = std::time::Instant::now()
+            .checked_sub(JWKS_MAX_STALE + std::time::Duration::from_secs(1))
+            .unwrap();
+        cache.published.write().await.fetched_at = Some(too_old);
+        *cache.last_fetch.lock().await = None;
+        assert!(
+            cache.public_key_for("k").await.is_err(),
+            "past the stale limit a known key must stop verifying"
+        );
+        assert!(
+            cache.public_key_for("k").await.is_err(),
+            "also while the refetch floor holds"
+        );
+    }
+
+    /// Requests on an expired set make one fetch between them, and forged kids
+    /// inside the refetch floor make none: neither can hammer the
+    /// identity-service.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn fetches_are_rate_limited() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let (url, _server, hits) =
+            jwks_server(serde_json::json!({ "keys": [jwk("k", None)] })).await;
+        let cache = std::sync::Arc::new(JwksCache::new(Some(url)));
+        assert!(cache.public_key_for("k").await.is_ok());
+        assert_eq!(hits.load(SeqCst), 1);
+
+        expire(&cache).await;
+        let calls: Vec<_> = (0..20)
+            .map(|i| {
+                let cache = cache.clone();
+                tokio::spawn(async move {
+                    let kid = if i % 2 == 0 {
+                        "k".to_string()
+                    } else {
+                        format!("forged-{i}")
+                    };
+                    cache.public_key_for(&kid).await
+                })
+            })
+            .collect();
+        for call in calls {
+            call.await.unwrap().ok();
+        }
+        assert_eq!(hits.load(SeqCst), 2, "an expired set is fetched once");
+
+        for i in 0..20 {
+            assert!(cache
+                .public_key_for(&format!("forged-again-{i}"))
+                .await
+                .is_err());
+        }
+        assert_eq!(
+            hits.load(SeqCst),
+            2,
+            "forged kids inside the floor fetch nothing"
+        );
     }
 }
