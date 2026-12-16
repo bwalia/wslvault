@@ -901,10 +901,14 @@ mod tests {
         use wslvault_core::error::VaultError;
         let r = || "x".to_string();
         let status = |e| store_error(e).status();
-        assert_eq!(
-            status(VaultError::Database { reason: r() }),
-            StatusCode::SERVICE_UNAVAILABLE
-        );
+        for outage in [
+            VaultError::Database { reason: r() },
+            VaultError::Storage { reason: r() },
+            VaultError::ServiceUnavailable { service: r() },
+        ] {
+            let shown = outage.to_string();
+            assert_eq!(status(outage), StatusCode::SERVICE_UNAVAILABLE, "{shown}");
+        }
         assert_eq!(
             status(VaultError::Internal { reason: r() }),
             StatusCode::INTERNAL_SERVER_ERROR

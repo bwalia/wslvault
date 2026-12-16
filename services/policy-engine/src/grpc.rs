@@ -412,10 +412,14 @@ mod tests {
     #[test]
     fn only_an_outage_is_unavailable() {
         let r = || "x".to_string();
-        assert_eq!(
-            store_status(VaultError::Database { reason: r() }).code(),
-            Code::Unavailable
-        );
+        for outage in [
+            VaultError::Database { reason: r() },
+            VaultError::Storage { reason: r() },
+            VaultError::ServiceUnavailable { service: r() },
+        ] {
+            let shown = outage.to_string();
+            assert_eq!(store_status(outage).code(), Code::Unavailable, "{shown}");
+        }
         assert_eq!(
             store_status(VaultError::Internal { reason: r() }).code(),
             Code::Internal

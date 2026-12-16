@@ -25,7 +25,13 @@ impl std::fmt::Debug for DbPool {
 /// they emit (`system.current_region_id()`), which otherwise read 'unknown'.
 /// Unset or empty, nothing is set. The value is a bind parameter, never SQL.
 pub fn options() -> PgPoolOptions {
-    let region = std::env::var("REGION_ID").ok().filter(|r| !r.is_empty());
+    options_for(std::env::var("REGION_ID").ok())
+}
+
+/// [`options`] for a given region. An empty one is unset: the triggers'
+/// COALESCE replaces only NULL, so '' would be stamped as the region.
+fn options_for(region: Option<String>) -> PgPoolOptions {
+    let region = region.filter(|r| !r.is_empty());
     PgPoolOptions::new().after_connect(move |conn, _meta| {
         let region = region.clone();
         Box::pin(async move {
@@ -100,35 +106,33 @@ impl DbPool {
 mod tests {
     use super::*;
 
-    /// A pooled connection carries the region the triggers stamp on their
-    /// events, passed verbatim, and nothing when `REGION_ID` is unset. The only
-    /// test that touches `REGION_ID`, so it cannot race another.
+    /// The region a pooled connection stamps on trigger events. `None` when
+    /// no database is configured.
+    async fn stamped(region: Option<&str>) -> Option<String> {
+        let url = std::env::var("DATABASE_URL").ok()?;
+        let pool = options_for(region.map(str::to_string))
+            .max_connections(1)
+            .connect(&url)
+            .await
+            .expect("connect to DATABASE_URL");
+        Some(
+            sqlx::query_scalar("SELECT system.current_region_id()")
+                .fetch_one(&pool)
+                .await
+                .unwrap(),
+        )
+    }
+
+    /// A pooled connection carries the region verbatim (it is bound, never
+    /// SQL), and nothing when it is unset or empty.
     #[tokio::test]
     async fn a_pooled_connection_carries_the_region() {
-        let Ok(url) = std::env::var("DATABASE_URL") else {
+        let odd = "eu-west-2'; SELECT 1; --";
+        let Some(set) = stamped(Some(odd)).await else {
             return;
         };
-        let config = DatabaseConfig {
-            url,
-            ..Default::default()
-        };
-        let region = |pool: DbPool| async move {
-            sqlx::query_scalar::<_, String>("SELECT system.current_region_id()")
-                .fetch_one(pool.inner())
-                .await
-                .unwrap()
-        };
-
-        std::env::set_var("REGION_ID", "eu-west-2'; SELECT 1; --");
-        let pool = DbPool::connect(&config)
-            .await
-            .expect("connect to DATABASE_URL");
-        std::env::remove_var("REGION_ID");
-        assert_eq!(region(pool).await, "eu-west-2'; SELECT 1; --");
-
-        let pool = DbPool::connect(&config)
-            .await
-            .expect("connect to DATABASE_URL");
-        assert_eq!(region(pool).await, "unknown");
+        assert_eq!(set, odd);
+        assert_eq!(stamped(None).await.unwrap(), "unknown");
+        assert_eq!(stamped(Some("")).await.unwrap(), "unknown");
     }
 }
