@@ -119,6 +119,8 @@ Helm's `HTTP_PORT`/`GRPC_PORT` env vars are **ignored** by the binaries. Each bi
    - `validate_aud=false`.
    - Then the revocation list (`system.revoked_tokens`, SHA-256 of the token) is checked, fail-closed, **but only if** the service called `revocation_store::install_auth_revocation_checker`. Every service with a database installs it (region-health once its pool connects); a new service must too.
 
+**Audit client address** (secret-engine, transit-engine): `wslvault_core::client_ip::set_client_ip` overwrites `X-Client-Ip` with the TCP peer, or, when the peer is in `VAULT_TRUSTED_PROXIES` (addresses/CIDRs), with the right-most `X-Forwarded-For` entry that isn't. Serve with `into_make_service_with_connect_info::<SocketAddr>()` or the address is blank. Helm renders the var from `global.trustedProxyCidrs`, empty by default (trusts no proxy).
+
 ### Internal gRPC (`crates/wslvault-core/src/grpc_auth.rs`)
 
 - Every gRPC server wraps its service with `with_interceptor(.., grpc_auth::check)`. Every client wraps its channel with `grpc_auth::authed(channel)` (or uses `grpc_auth::connect`).
@@ -136,7 +138,7 @@ Helm's `HTTP_PORT`/`GRPC_PORT` env vars are **ignored** by the binaries. Each bi
   - JWT admins are pinned to their own tenant for key management.
 - **Superuser**:
   - Granted only by the signed `superuser` claim, which comes from the `is_superuser` column. A DB CHECK forces MFA on such keys.
-  - Only a superuser can mint a superuser key.
+  - Only a superuser can mint, rotate or revoke a superuser key.
   - It crosses tenants with the `X-Vault-Act-Tenant` header (`act_as_tenant`). The crossing is meant to be audited; secret-engine only `warn!`s it.
 - `GatewayAuth` (header `x-gateway-auth` vs `VAULT_GATEWAY_SECRET`) **does nothing when the env var is unset**, and it is unset in Helm. Do not count it as a security layer.
 

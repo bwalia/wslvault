@@ -1,6 +1,6 @@
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     tonic_build::configure()
-        // Servers only for the tests' stand-in crypto-service.
+        // Servers only for the tests' stand-in audit-service and crypto-service.
         .build_server(true)
         .build_client(true)
         .compile_protos(

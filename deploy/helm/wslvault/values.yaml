@@ -81,6 +81,16 @@ global:
   # -- Flannel host /31 of the pinned node (see the placement notes above)
   edgeHostCidrs: &wslvaultEdgeHostCidrs
     - 10.42.16.0/31  # cloud001
+  # -- Proxies whose X-Forwarded-For names the client in audit records
+  # (secret-engine and transit-engine, as VAULT_TRUSTED_PROXIES). Empty trusts
+  # none: every request is recorded as coming from its TCP peer.
+  # Set it to the edge host CIDRs (global.edgeHostCidrs) only once every proxy
+  # that can reach the pods from those addresses — traefik-edge AND wslproxy —
+  # is confirmed to append the address it got the request from to
+  # X-Forwarded-For. A proxy that passes the client's header through (plain
+  # nginx proxy_pass does) lets any client write any address into the audit
+  # log. wslproxy's config is not in this repo.
+  trustedProxyCidrs: []
 
 # -- Service account creation and RBAC configuration
 serviceAccount:
