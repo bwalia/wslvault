@@ -361,7 +361,8 @@ fn header_values<'a>(headers: &'a HashMap<String, String>, name: &str) -> Vec<&'
 }
 
 /// Whether the request is STS `GetCallerIdentity` and nothing else: a form
-/// whose only parameters are that action and STS's one API version.
+/// whose only parameters are that action and STS's one API version, framed
+/// as the body it carries.
 fn is_get_caller_identity(body: &[u8], headers: &HashMap<String, String>) -> bool {
     let is_form = match header_values(headers, "content-type")[..] {
         [content_type] => content_type.split(';').next().is_some_and(|media| {
@@ -371,9 +372,20 @@ fn is_get_caller_identity(body: &[u8], headers: &HashMap<String, String>) -> boo
         }),
         _ => false,
     };
+    // The headers are forwarded as given: a length longer than the body, or
+    // a transfer encoding, left STS waiting for bytes that never came, and
+    // the timeout read as an STS outage anyone could cause. A length that
+    // matches stays (the Go SDK v1 signs it).
+    let is_framed_as_sent = header_values(headers, "transfer-encoding").is_empty()
+        && match header_values(headers, "content-length")[..] {
+            [] => true,
+            [length] => length == body.len().to_string(),
+            _ => false,
+        };
     let mut params: Vec<&[u8]> = body.split(|b| *b == b'&').collect();
     params.sort_unstable();
     is_form
+        && is_framed_as_sent
         && params
             == [
                 b"Action=GetCallerIdentity".as_slice(),
@@ -442,10 +454,11 @@ fn transport_error(e: reqwest::Error) -> AwsIamError {
 }
 
 /// STS's answer other than 200: an outage when STS is failing (5xx) or
-/// throttling, otherwise a refusal of the caller's request.
+/// throttling (429, or a 400 `Throttling`), otherwise a refusal of the
+/// caller's request.
 fn sts_refusal(status: u16, body: String) -> AwsIamError {
-    let throttled =
-        status == 400 && extract_xml_tag(&body, "Code").as_deref() == Some("Throttling");
+    let throttled = status == 429
+        || (status == 400 && extract_xml_tag(&body, "Code").as_deref() == Some("Throttling"));
     if status >= 500 || throttled {
         AwsIamError::StsUnavailable(format!("{status}: {body}"))
     } else {
@@ -540,10 +553,30 @@ mod tests {
                 "{body}: {err}"
             );
         }
+        // A length that matches the body is forwarded: the Go SDK v1 signs it.
+        let length = GET_CALLER_IDENTITY.len().to_string();
+        let err = refusal(
+            &m,
+            url,
+            GET_CALLER_IDENTITY,
+            &[("Content-Type", FORM), ("Content-Length", &length)],
+        )
+        .await;
+        assert!(accepted(&err), "{err}");
+
+        // Any other framing would leave STS waiting for bytes that never come.
         for headers in [
             &[][..],
             &[("Content-Type", "application/x-amz-json-1.1")][..],
             &[("Content-Type", FORM), ("content-type", FORM)][..],
+            &[("Content-Type", FORM), ("Content-Length", "1000")][..],
+            &[("Content-Type", FORM), ("content-length", "42")][..],
+            &[
+                ("Content-Type", FORM),
+                ("Content-Length", "43"),
+                ("content-length", "43"),
+            ][..],
+            &[("Content-Type", FORM), ("Transfer-Encoding", "chunked")][..],
         ] {
             let err = refusal(&m, url, GET_CALLER_IDENTITY, headers).await;
             assert!(
@@ -689,6 +722,10 @@ mod tests {
             "AWS4-HMAC-SHA256 Credential=c, SignedHeaders=host, Signature=s,",
             "AWS4-HMAC-SHA256 Credential=c, SignedHeaders=host\u{0}, Signature=s",
             "AWS4-HMAC-SHA256 Credential=c, SignedHeaders=host, Signature",
+            // A space inside a parameter: read loosely, the list would run on.
+            "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20261216/us-east-1/sts/aws4_request, \
+             SignedHeaders=content-type;host;x-amz-date SignedHeaders=x;x-vault-aws-iam-server-id, \
+             Signature=abc",
         ] {
             assert_eq!(
                 sigv4_signed_headers(authorization),
@@ -703,6 +740,7 @@ mod tests {
         for (status, body) in [
             (500, "<Error><Code>InternalFailure</Code></Error>"),
             (503, ""),
+            (429, ""),
             (
                 400,
                 "<ErrorResponse><Error><Type>Sender</Type><Code>Throttling</Code>\
