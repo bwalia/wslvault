@@ -21,9 +21,13 @@
 //! endpoint is always unauthenticated.
 //!
 //! **stdio transport:** Authentication is not enforced at the protocol level.
-//! The vault token is read from `VAULT_TOKEN` (or `WSLVAULT_TOKEN` as a
-//! fallback) and forwarded as `X-Vault-Token` on every outbound backend
-//! request.
+//! The vault token is read from `VAULT_MCP_TOKEN`, `VAULT_TOKEN` or
+//! `WSLVAULT_TOKEN` (first set wins) and forwarded as `X-Vault-Token` on every
+//! outbound backend request.
+//!
+//! Either way the token is the caller's only identity: no tenant, principal or
+//! policy header is ever sent to a backend, so a tool argument or an inbound
+//! header cannot choose the tenant.
 
 mod health;
 mod jsonrpc;
@@ -32,6 +36,7 @@ mod tools;
 use tools::{caller_context_from_headers, CallerContext};
 
 use std::net::SocketAddr;
+use std::time::Duration;
 
 use axum::{
     body::Bytes,
@@ -57,9 +62,26 @@ pub struct AppState {
     pub audit_engine_url: String,
     /// Endpoint for the lease-manager HTTP API.
     pub lease_manager_url: String,
+    /// The one client every backend call goes through. See [`http_client`].
+    pub http: reqwest::Client,
     /// Whether Bearer token authentication is required on MCP endpoints.
     /// Only meaningful for the HTTP transport.
     pub auth_required: bool,
+}
+
+/// Longest a backend may take to accept a connection.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Longest a whole backend call may take, response body included. A hung
+/// upstream fails the tool call instead of holding it open forever.
+pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Build the client shared by every tool call (and its connection pool).
+/// Tests pass a short `request_timeout`; production uses [`REQUEST_TIMEOUT`].
+pub fn http_client(request_timeout: Duration) -> reqwest::Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .connect_timeout(CONNECT_TIMEOUT)
+        .timeout(request_timeout)
+        .build()
 }
 
 /// Error body returned for authentication failures.
@@ -143,15 +165,12 @@ async fn bearer_auth_middleware(
 /// object.  Notifications (requests without an `id`) receive an HTTP 204 No
 /// Content because no JSON-RPC response is defined for them.
 ///
-/// `X-Policies` and `X-Principal-Id` from the incoming request are extracted
-/// and forwarded to backend services via [`CallerContext`] (pass-through from
-/// gateway / UI middleware after JWT validation).
+/// Only the caller's token is taken from the request (see [`CallerContext`]).
 async fn jsonrpc_handler(
     State(state): State<AppState>,
     headers: axum::http::HeaderMap,
     body: Bytes,
 ) -> Response {
-    // Build caller context from gateway-injected headers.
     let ctx = caller_context_from_headers(&headers);
 
     // Step 1: parse the raw bytes as a JSON-RPC envelope.
@@ -188,44 +207,15 @@ async fn jsonrpc_handler(
 /// corresponding JSON-RPC responses to stdout — one response per line.  All
 /// tracing output goes to stderr so it does not pollute the stdout stream.
 ///
-/// The vault token is sourced from `VAULT_TOKEN` (or `WSLVAULT_TOKEN` as a
-/// legacy fallback) and forwarded to backend services as `X-Vault-Token`
-/// without any transport-level auth enforcement.
-///
-/// ## Caller context in stdio mode (dev/local use)
-///
-/// Because there is no gateway to inject `X-Policies` / `X-Principal-Id`
-/// headers in stdio mode, the caller context is sourced from environment
-/// variables:
-///
-/// | Env var                    | Forwarded as      |
-/// |----------------------------|-------------------|
-/// | `VAULT_MCP_POLICIES`       | `X-Policies`      |
-/// | `VAULT_MCP_PRINCIPAL_ID`   | `X-Principal-Id`  |
-///
-/// In production the HTTP transport behind the gateway is authoritative and
-/// these environment variables are not consulted.
-async fn run_stdio(state: AppState) -> anyhow::Result<()> {
+/// `token` (from the environment, see `main`) is forwarded to backend
+/// services as `X-Vault-Token` for every request in the session, without any
+/// transport-level auth enforcement.
+async fn run_stdio(state: AppState, token: Option<String>) -> anyhow::Result<()> {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
     info!("MCP stdio transport started — reading JSON-RPC from stdin");
 
-    // Build a single CallerContext for all requests in this stdio session from
-    // environment variables (dev/local use; see doc comment above).
-    let stdio_ctx = CallerContext {
-        policies: std::env::var("VAULT_MCP_POLICIES")
-            .ok()
-            .filter(|s| !s.is_empty()),
-        principal_id: std::env::var("VAULT_MCP_PRINCIPAL_ID")
-            .ok()
-            .filter(|s| !s.is_empty()),
-        // stdio transport is a local/dev path with no HTTP request to carry a
-        // bearer token. Backends therefore fall back to whatever the headers
-        // above allow, which they only honour when explicitly configured to.
-        token: std::env::var("VAULT_MCP_TOKEN")
-            .ok()
-            .filter(|s| !s.is_empty()),
-    };
+    let stdio_ctx = CallerContext { token };
 
     let stdin = tokio::io::stdin();
     let stdout = tokio::io::stdout();
@@ -333,25 +323,26 @@ async fn main() -> anyhow::Result<()> {
             .unwrap_or_else(|_| "http://audit-service:8085".into()),
         lease_manager_url: std::env::var("VAULT_LEASE_MANAGER_ADDR")
             .unwrap_or_else(|_| "http://lease-manager:8084".into()),
+        http: http_client(REQUEST_TIMEOUT)?,
         auth_required,
     };
 
     match transport.as_str() {
         "stdio" => {
             // In stdio mode the vault token is read from the environment and
-            // forwarded as X-Vault-Token by the existing tool handlers.  No
+            // forwarded as X-Vault-Token by the tool handlers. No
             // transport-level auth middleware is applied.
-            let token = std::env::var("VAULT_TOKEN")
-                .or_else(|_| std::env::var("WSLVAULT_TOKEN"))
-                .unwrap_or_default();
-            if token.is_empty() {
+            let token = ["VAULT_MCP_TOKEN", "VAULT_TOKEN", "WSLVAULT_TOKEN"]
+                .iter()
+                .find_map(|k| std::env::var(k).ok().filter(|s| !s.is_empty()));
+            if token.is_none() {
                 error!(
-                    "VAULT_TOKEN / WSLVAULT_TOKEN not set — backend calls will lack credentials"
+                    "VAULT_MCP_TOKEN / VAULT_TOKEN / WSLVAULT_TOKEN not set — backend calls will lack credentials"
                 );
             } else {
                 info!("stdio transport: vault token loaded from environment");
             }
-            run_stdio(state).await?;
+            run_stdio(state, token).await?;
         }
 
         _ => {

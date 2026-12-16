@@ -41,7 +41,8 @@ export WSLVAULT_TENANT_ID="my-tenant"
 The tenant a command reads and writes is taken from the token itself (its
 `tenant_id` claim), so use a token issued for the tenant you want.
 `--tenant-id` / `WSLVAULT_TENANT_ID` are only honoured when the server runs
-with `VAULT_TRUST_GATEWAY_HEADERS` enabled, which is off by default.
+with `VAULT_TRUST_GATEWAY_HEADERS` enabled, which is off by default, and never
+by `wslvault mcp` commands: the MCP server acts on the token alone.
 
 Save a token after `wslvault init` (or let `init` prompt for one):
 

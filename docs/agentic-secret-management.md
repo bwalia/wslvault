@@ -28,7 +28,7 @@ client, no SDK.
 | `read_secret` | read a secret at a path |
 | `write_secret` | create or update one |
 | `list_secrets` | list under a prefix |
-| `delete_secret` | soft-delete a version |
+| `delete_secret` | soft-delete versions (the current one by default) |
 | `destroy_secret_version` | irreversibly destroy one |
 | `encrypt_data` / `decrypt_data` | encryption-as-a-service; the agent never handles a key |
 | `rotate_transit_key` | rotate a transit key |
@@ -69,9 +69,10 @@ and **does not** make trust decisions of its own — deliberately, because it si
 on the public Ingress and is the least trustworthy hop in the chain.
 
 **The tenant comes from the verified token claim, never from the tool
-arguments.** `tenant_id` appears in the tool schema for routing and audit, but
-it does not grant anything: a token for tenant A cannot read tenant B by asking
-for it.
+arguments.** No tool takes a tenant, and `mcp-server` sends backends the token
+alone: no `X-Tenant-Id`, `X-Policies`, `X-Principal-Id` or their `X-Vault-*`
+forms, from arguments or from the inbound request. A token for tenant A cannot
+reach tenant B by asking for it.
 
 ---
 
@@ -142,9 +143,6 @@ Be aware of these before pointing production agents at this:
   present. Verification happens at `secret-engine`, which is the component that
   can do it properly. The consequence is that an invalid token produces a
   backend 403 rather than a clean 401 from the MCP layer.
-- **`X-Policies` is forwarded from the inbound request.** It is advisory:
-  `secret-engine` re-derives policies from the verified token, so a caller
-  inflating this header gains nothing. It is still worth stripping at the edge.
 - **Header-asserted identity is disabled by default.**
   `VAULT_TRUST_GATEWAY_HEADERS` exists for deployments that genuinely front
   every listener with an authenticating, header-scrubbing proxy. Turning it on
