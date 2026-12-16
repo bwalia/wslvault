@@ -64,3 +64,24 @@ class VaultInvalidPathError(VaultError, ValueError):
     def __init__(self, path: str) -> None:
         super().__init__(f"{path!r} must not contain empty, '.' or '..' segments")
         self.path = path
+
+
+class VaultMfaRequiredError(VaultError):
+    """The API key requires MFA: the server sent a challenge instead of a token.
+
+    Finish the login with :meth:`WslVaultClient.login_with_mfa`, passing
+    :attr:`challenge` and a code from the key's authenticator app within
+    :attr:`expires_in_seconds`.
+
+    Attributes:
+        challenge: Identifies the pending login. Single-use.
+        expires_in_seconds: How long the challenge stays valid.
+    """
+
+    def __init__(self, challenge: str, expires_in_seconds: int) -> None:
+        super().__init__(
+            "this API key requires MFA; complete the login with an authenticator "
+            f"code within {expires_in_seconds} s"
+        )
+        self.challenge = challenge
+        self.expires_in_seconds = expires_in_seconds

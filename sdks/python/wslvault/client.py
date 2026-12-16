@@ -25,9 +25,19 @@ The client can also be used without an async context manager by calling
 
 Retry behaviour
 ---------------
-Every request is retried up to ``max_retries`` times on transient HTTP errors
-(408, 429, 500, 502, 503, 504) using exponential backoff starting at 100 ms,
-doubling each attempt and capped at 10 s.
+A request is retried up to ``max_retries`` times, and only when repeating it
+cannot apply it twice:
+
+* GET and DELETE: on connection errors, timeouts and 408, 429, 500, 502, 503,
+  504.
+* POST: only when it was never sent (the connection could not be made), or
+  when it was answered 429.
+
+A POST that timed out or got a 5xx is not retried: the server may have applied
+it, and a second secret write adds a second version. Retries use exponential
+backoff starting at 100 ms, doubling each attempt and capped at 10 s. A 429's
+``Retry-After`` (in seconds) replaces the backoff; one longer than 10 s is not
+waited out, and the 429 is raised.
 """
 
 from __future__ import annotations
@@ -47,6 +57,7 @@ from .exceptions import (
     VaultAuthError,
     VaultConnectionError,
     VaultInvalidPathError,
+    VaultMfaRequiredError,
     VaultNotFoundError,
     VaultPermissionError,
 )
@@ -82,8 +93,11 @@ logger = logging.getLogger(__name__)
 _T = TypeVar("_T")
 
 # HTTP status codes that indicate a transient server-side condition that may
-# resolve on retry.
+# resolve on retry. Only a GET or DELETE is retried on them, except 429, which
+# refused the request without applying it.
 _RETRYABLE_STATUSES = frozenset({408, 429, 500, 502, 503, 504})
+_IDEMPOTENT_METHODS = frozenset({"GET", "DELETE"})
+_MAX_BACKOFF = 10.0  # seconds
 
 # RFC 3986 path characters that need no encoding, so names that work today
 # (e.g. "wslvault:platform-admin") keep their wire form.
@@ -118,13 +132,16 @@ def _safe_path(path: str) -> bool:
     return True
 
 
-def _is_retryable(exc: Exception) -> bool:
-    """Return True when *exc* represents an error worth retrying."""
-    if isinstance(exc, VaultApiError):
-        return exc.status_code in _RETRYABLE_STATUSES
-    if isinstance(exc, (httpx.ConnectError, httpx.TimeoutException)):
-        return True
-    return False
+def _retry_after(value: Optional[str]) -> Optional[float]:
+    """A ``Retry-After`` header given in seconds, else None (the backoff applies).
+
+    ponytail: the HTTP-date form is ignored; no WSLVault service sends one.
+    """
+    try:
+        secs = int(value or "")
+    except ValueError:
+        return None
+    return float(secs) if secs >= 0 else None
 
 
 class _BaseSection:
@@ -280,8 +297,15 @@ class _ApiKeysSection(_BaseSection):
 
         The returned token can be passed to :class:`WslVaultClient` as the
         ``token`` parameter on subsequent calls.
+
+        Raises:
+            VaultMfaRequiredError: the key requires MFA, and the server sent a
+                challenge instead of a token. Finish the login with
+                :meth:`WslVaultClient.login_with_mfa`.
         """
         data = await self._post("/v1/auth/api-key", json={"api_key": api_key})
+        if data.get("mfa_required"):
+            raise VaultMfaRequiredError(data["challenge"], data["expires_in_seconds"])
         return ApiKeyAuthResponse.model_validate(data)
 
 
@@ -434,8 +458,32 @@ class WslVaultClient:
         The returned :class:`ApiKeyAuthResponse` contains the token and its
         expiry; the token is also set on the client automatically so subsequent
         calls are authenticated.
+
+        Raises:
+            VaultMfaRequiredError: the key requires MFA; finish the login with
+                :meth:`login_with_mfa`.
         """
         resp = await self.api_keys.authenticate(api_key)
+        await self.login_with_token(resp.token)
+        return resp
+
+    async def login_with_mfa(self, challenge: str, code: str) -> ApiKeyAuthResponse:
+        """Complete a login that raised :class:`VaultMfaRequiredError`.
+
+        Sends the error's ``challenge`` with a code from the key's authenticator
+        app (or a recovery code), and installs the returned JWT on the client.
+
+        It is sent once, whatever ``max_retries`` says: the server spends the
+        challenge on arrival, so a wrong code, or a 429 for a key locked out
+        after repeated wrong codes, needs a fresh :meth:`login_with_api_key`.
+        """
+        data = await self._request(
+            "POST",
+            "/v1/auth/mfa/totp",
+            json={"challenge": challenge, "code": code},
+            retry=False,
+        )
+        resp = ApiKeyAuthResponse.model_validate(data)
         await self.login_with_token(resp.token)
         return resp
 
@@ -451,27 +499,33 @@ class WslVaultClient:
         json: Any = None,
         params: Optional[dict[str, str]] = None,
         expect_body: bool = True,
+        retry: bool = True,
     ) -> Any:
         """Execute an HTTP request with exponential backoff retry.
 
-        Retries on :data:`_RETRYABLE_STATUSES` and network-level errors.
+        See "Retry behaviour" in the module docstring. ``retry=False`` sends
+        the request once.
         """
         if not _safe_path(path):
             raise VaultInvalidPathError(path)
 
-        delay_ms = 0.1  # seconds; doubles each retry, capped at 10 s
+        idempotent = method in _IDEMPOTENT_METHODS
+        retries = self._max_retries if retry else 0
+        delay = 0.1  # seconds; doubles each retry, capped at _MAX_BACKOFF
+        wait = delay
         last_exc: Optional[Exception] = None
 
-        for attempt in range(1 + self._max_retries):
+        for attempt in range(1 + retries):
             if attempt > 0:
-                await asyncio.sleep(delay_ms)
-                delay_ms = min(delay_ms * 2, 10.0)
+                await asyncio.sleep(wait)
+                delay = min(delay * 2, _MAX_BACKOFF)
+                wait = delay
                 logger.warning(
                     "retrying request %s %s (attempt %d/%d)",
                     method,
                     path,
                     attempt + 1,
-                    1 + self._max_retries,
+                    1 + retries,
                 )
 
             try:
@@ -482,11 +536,16 @@ class WslVaultClient:
                     params=params,
                 )
             except httpx.ConnectError as exc:
+                # Nothing was sent: safe to repeat whatever the method.
                 last_exc = VaultConnectionError(str(exc))
                 continue
             except httpx.TimeoutException as exc:
                 last_exc = VaultApiError(408, str(exc))
-                continue
+                # A timeout after connecting may come after the server applied
+                # the request.
+                if idempotent or isinstance(exc, httpx.ConnectTimeout):
+                    continue
+                raise last_exc from exc
 
             if response.is_success:
                 if not expect_body:
@@ -512,7 +571,16 @@ class WslVaultClient:
             else:
                 exc_obj = VaultApiError(status, text)
 
-            if _is_retryable(exc_obj) and attempt < self._max_retries:
+            if attempt < retries and status == 429:
+                # Refused, not applied: safe to repeat whatever the method.
+                retry_after = _retry_after(response.headers.get("retry-after"))
+                if retry_after is not None:
+                    if retry_after > _MAX_BACKOFF:
+                        raise exc_obj
+                    wait = retry_after
+                last_exc = exc_obj
+                continue
+            if attempt < retries and idempotent and status in _RETRYABLE_STATUSES:
                 last_exc = exc_obj
                 continue
 

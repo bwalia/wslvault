@@ -51,11 +51,22 @@ func (a *APIKeysClient) Rotate(ctx context.Context, keyID string) (*ApiKeyCreate
 // Authenticate exchanges a raw API key (wslv_...) for a short-lived JWT. The
 // returned token can be passed to [Client.SetToken] or used with
 // [Client.LoginWithAPIKey] to authenticate subsequent requests.
+//
+// A key that requires MFA gets a challenge instead of a token, returned as a
+// [*VaultMFARequiredError]; finish the login with [Client.LoginWithMFA].
 func (a *APIKeysClient) Authenticate(ctx context.Context, apiKey string) (*ApiKeyAuthResponse, error) {
 	body := map[string]string{"api_key": apiKey}
-	var out ApiKeyAuthResponse
+	var out struct {
+		ApiKeyAuthResponse
+		MFARequired      bool   `json:"mfa_required"`
+		Challenge        string `json:"challenge"`
+		ExpiresInSeconds int    `json:"expires_in_seconds"`
+	}
 	if err := a.c.do(ctx, "POST", "/v1/auth/api-key", requestOptions{body: body, expectBody: true}, &out); err != nil {
 		return nil, err
 	}
-	return &out, nil
+	if out.MFARequired {
+		return nil, &VaultMFARequiredError{Challenge: out.Challenge, ExpiresInSeconds: out.ExpiresInSeconds}
+	}
+	return &out.ApiKeyAuthResponse, nil
 }

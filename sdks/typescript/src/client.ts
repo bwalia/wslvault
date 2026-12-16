@@ -30,9 +30,18 @@
  * ```
  *
  * ### Retry behaviour
- * All requests are automatically retried up to `maxRetries` times on transient
- * HTTP errors (408, 429, 500, 502, 503, 504) and network failures, using
- * exponential backoff starting at 100 ms and capped at 10 s.
+ * A request is retried up to `maxRetries` times, and only when repeating it
+ * cannot apply it twice:
+ * - GET and DELETE: on network failures, timeouts and 408, 429, 500, 502, 503,
+ *   504.
+ * - POST: only when it was never sent (Node reported that the connection could
+ *   not be made), or when it was answered 429.
+ *
+ * A POST that timed out or got a 5xx is not retried: the server may have
+ * applied it, and a second secret write adds a second version. Retries use
+ * exponential backoff starting at 100 ms and capped at 10 s. A 429's
+ * `Retry-After` (in seconds) replaces the backoff; one longer than 10 s is not
+ * waited out, and the 429 is thrown.
  */
 
 import {
@@ -40,6 +49,7 @@ import {
   VaultAuthError,
   VaultConnectionError,
   VaultInvalidPathError,
+  VaultMfaRequiredError,
   VaultNotFoundError,
   VaultPermissionError,
 } from "./errors";
@@ -74,8 +84,27 @@ import type {
 // Internal constants
 // ---------------------------------------------------------------------------
 
-/** HTTP status codes that represent transient server-side failures. */
+/**
+ * HTTP status codes that represent transient server-side failures. Only a GET
+ * or DELETE is retried on them, except 429, which refused the request without
+ * applying it.
+ */
 const RETRYABLE_STATUSES = new Set([408, 429, 500, 502, 503, 504]);
+const IDEMPOTENT_METHODS = new Set(["GET", "DELETE"]);
+
+/**
+ * Codes Node's fetch puts on its error's `cause` when the connection could not
+ * be made, so no byte of the request was sent. A browser's fetch gives none,
+ * so there a failed POST is not retried.
+ */
+const NEVER_SENT_CODES = new Set([
+  "ECONNREFUSED",
+  "ENOTFOUND",
+  "EAI_AGAIN",
+  "EHOSTUNREACH",
+  "ENETUNREACH",
+  "UND_ERR_CONNECT_TIMEOUT",
+]);
 
 const DEFAULT_TIMEOUT_MS = 30_000;
 const DEFAULT_MAX_RETRIES = 3;
@@ -88,6 +117,20 @@ const MAX_BACKOFF_MS = 10_000;
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function neverSent(err: unknown): boolean {
+  const code = (err as { cause?: { code?: unknown } } | null)?.cause?.code;
+  return typeof code === "string" && NEVER_SENT_CODES.has(code);
+}
+
+/**
+ * A `Retry-After` header given in seconds, as milliseconds; else undefined
+ * (the backoff applies).
+ * ponytail: the HTTP-date form is ignored; no WSLVault service sends one.
+ */
+function retryAfterMs(value: string | null): number | undefined {
+  return value !== null && /^\s*\d+\s*$/.test(value) ? Number(value) * 1000 : undefined;
 }
 
 // The server stores secret `data` as base64 of the bytes, and every client
@@ -299,9 +342,19 @@ class ApiKeysSection extends BaseSection {
    *
    * Pass the returned token to the client constructor as `token` or call
    * {@link WslVaultClient.loginWithApiKey} to update the token in-place.
+   *
+   * @throws {@link VaultMfaRequiredError} when the key requires MFA: the server
+   * sent a challenge instead of a token. Finish the login with
+   * {@link WslVaultClient.loginWithMfa}.
    */
   async authenticate(apiKey: string): Promise<ApiKeyAuthResponse> {
-    return this.post<ApiKeyAuthResponse>("/v1/auth/api-key", { api_key: apiKey });
+    const resp = await this.post<ApiKeyAuthResponse | MfaChallenge>("/v1/auth/api-key", {
+      api_key: apiKey,
+    });
+    if ("mfa_required" in resp && resp.mfa_required) {
+      throw new VaultMfaRequiredError(resp.challenge, resp.expires_in_seconds);
+    }
+    return resp as ApiKeyAuthResponse;
   }
 }
 
@@ -387,6 +440,15 @@ interface RequestOptions {
   params?: Record<string, string>;
   body?: unknown;
   expectBody?: boolean;
+  /** Send the request a single time, whatever `maxRetries` says. */
+  once?: boolean;
+}
+
+/** What `POST /v1/auth/api-key` answers, instead of a token, for a key that requires MFA. */
+interface MfaChallenge {
+  mfa_required: true;
+  challenge: string;
+  expires_in_seconds: number;
 }
 
 // ---------------------------------------------------------------------------
@@ -464,9 +526,30 @@ export class WslVaultClient {
   /**
    * Exchange a raw API key (`wslv_...`) for a short-lived JWT and install
    * the returned token on the client automatically.
+   *
+   * @throws {@link VaultMfaRequiredError} when the key requires MFA; finish
+   * the login with {@link loginWithMfa}.
    */
   async loginWithApiKey(apiKey: string): Promise<ApiKeyAuthResponse> {
     const resp = await this.apiKeys.authenticate(apiKey);
+    this.setToken(resp.token);
+    return resp;
+  }
+
+  /**
+   * Complete a login that threw {@link VaultMfaRequiredError}: send its
+   * `challenge` with a code from the key's authenticator app (or a recovery
+   * code), and install the returned token on the client.
+   *
+   * Sent once, whatever `maxRetries` says: the server spends the challenge on
+   * arrival, so a wrong code, or a 429 for a key locked out after repeated
+   * wrong codes, needs a fresh {@link loginWithApiKey}.
+   */
+  async loginWithMfa(challenge: string, code: string): Promise<ApiKeyAuthResponse> {
+    const resp = await this._request<ApiKeyAuthResponse>("POST", "/v1/auth/mfa/totp", {
+      body: { challenge, code },
+      once: true,
+    });
     this.setToken(resp.token);
     return resp;
   }
@@ -481,7 +564,7 @@ export class WslVaultClient {
     path: string,
     options: RequestOptions = {},
   ): Promise<T> {
-    const { params, body, expectBody = true } = options;
+    const { params, body, expectBody = true, once = false } = options;
 
     if (!safePath(path)) {
       throw new VaultInvalidPathError(path);
@@ -504,13 +587,19 @@ export class WslVaultClient {
       headers["X-Tenant-Id"] = this.tenantId;
     }
 
+    // A request that is not safe to repeat is retried only when the server
+    // cannot have applied it.
+    const idempotent = IDEMPOTENT_METHODS.has(method);
+    const maxRetries = once ? 0 : this.maxRetries;
     let delayMs = INITIAL_BACKOFF_MS;
+    let waitMs = delayMs;
     let lastError: unknown;
 
-    for (let attempt = 0; attempt <= this.maxRetries; attempt++) {
+    for (let attempt = 0; attempt <= maxRetries; attempt++) {
       if (attempt > 0) {
-        await sleep(delayMs);
+        await sleep(waitMs);
         delayMs = Math.min(delayMs * 2, MAX_BACKOFF_MS);
+        waitMs = delayMs;
       }
 
       let response: Response;
@@ -536,7 +625,9 @@ export class WslVaultClient {
           fetchErr,
         );
         lastError = connErr;
-        if (attempt < this.maxRetries) {
+        // A failure after the connection was made, a timeout included, may
+        // come after the server applied the request.
+        if (attempt < maxRetries && (idempotent || neverSent(fetchErr))) {
           continue;
         }
         throw connErr;
@@ -558,7 +649,19 @@ export class WslVaultClient {
           err = new VaultApiError(status, body);
         }
 
-        if (RETRYABLE_STATUSES.has(status) && attempt < this.maxRetries) {
+        if (attempt < maxRetries && status === 429) {
+          // Refused, not applied: safe to repeat whatever the method.
+          const retryAfter = retryAfterMs(response.headers.get("Retry-After"));
+          if (retryAfter !== undefined) {
+            if (retryAfter > MAX_BACKOFF_MS) {
+              throw err;
+            }
+            waitMs = retryAfter;
+          }
+          lastError = err;
+          continue;
+        }
+        if (attempt < maxRetries && idempotent && RETRYABLE_STATUSES.has(status)) {
           lastError = err;
           continue;
         }
