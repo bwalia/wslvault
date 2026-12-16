@@ -179,6 +179,7 @@ pub async fn list_tenants(pool: &DbPool) -> Result<Vec<Tenant>, VaultError> {
 
 /// A tenant's slug and whether it is deleted, erased or not, for an
 /// erasure's checks. `None` when there is no such tenant.
+/// `ServiceUnavailable` when it gave up on a lock, as [`erase_tenant`] does.
 pub async fn erasure_target(
     conn: &mut PgConnection,
     tenant_id: &TenantId,
@@ -189,10 +190,33 @@ pub async fn erasure_target(
     .bind(tenant_id.as_uuid())
     .fetch_optional(conn)
     .await
-    .map_err(|e| VaultError::Database {
-        reason: e.to_string(),
-    })?;
+    .map_err(|e| erasure_error(&e, tenant_id))?;
     Ok(row.map(|r| (r.get("slug"), r.get("deleted"))))
+}
+
+/// An erasure's database error as the error it fails with.
+fn erasure_error(e: &sqlx::Error, tenant_id: &TenantId) -> VaultError {
+    let code = e.as_database_error().and_then(|d| d.code());
+    erasure_error_for(code.as_deref(), tenant_id).unwrap_or_else(|| VaultError::Database {
+        reason: e.to_string(),
+    })
+}
+
+/// What an erasure's SQLSTATE means, when it means more than a failure.
+fn erasure_error_for(code: Option<&str>, tenant_id: &TenantId) -> Option<VaultError> {
+    Some(match code? {
+        "P0002" => VaultError::TenantNotFound {
+            tenant_id: tenant_id.to_string(),
+        },
+        "55000" => VaultError::InvalidOperation {
+            reason: "the tenant is not deleted: delete it before erasing it".into(),
+        },
+        // The caller's lock_timeout, or a deadlock: nothing was erased.
+        "55P03" | "40P01" => VaultError::ServiceUnavailable {
+            service: "the tenant's rows are locked by another transaction; retry".into(),
+        },
+        _ => return None,
+    })
 }
 
 /// What `system.erase_tenant` did (migration 051).
@@ -226,24 +250,7 @@ pub async fn erase_tenant(
         .bind(erased_at)
         .fetch_one(conn)
         .await
-        .map_err(|e| {
-            let code = e.as_database_error().and_then(|d| d.code());
-            match code.as_deref() {
-                Some("P0002") => VaultError::TenantNotFound {
-                    tenant_id: tenant_id.to_string(),
-                },
-                Some("55000") => VaultError::InvalidOperation {
-                    reason: "the tenant is not deleted: delete it before erasing it".into(),
-                },
-                // The caller's lock_timeout, or a deadlock: nothing was erased.
-                Some("55P03" | "40P01") => VaultError::ServiceUnavailable {
-                    service: "the tenant's rows are locked by another transaction; retry".into(),
-                },
-                _ => VaultError::Database {
-                    reason: e.to_string(),
-                },
-            }
-        })?;
+        .map_err(|e| erasure_error(&e, tenant_id))?;
     serde_json::from_value(done).map_err(|e| VaultError::Internal {
         reason: format!("unexpected result from system.erase_tenant: {e}"),
     })
@@ -375,17 +382,27 @@ mod tests {
          VALUES ($2, $1, 'p', 'secret.write', 'app/db', 'success')",
         "INSERT INTO system.revoked_tokens (token_hash, tenant_id, expires_at)
          VALUES (md5($2::text) || md5($3::text), $1::text, now() + interval '1 hour')",
-        // The third id upper-cased: early payloads may hold non-canonical ids.
+        // The tenant id in every spelling Uuid::parse_str accepts: early
+        // emitters wrote the caller's string as given.
         "INSERT INTO system.replication_events (event_type, source_region, payload)
          VALUES ('secret_upsert', 'test', jsonb_build_object('tenant_id', $1, 'ciphertext', 'ct')),
                 ('dek_upsert', 'test', jsonb_build_object('tenant_id', $1, 'wrapped', 'w')),
                 ('secret_upsert', 'test',
-                 jsonb_build_object('tenant_id', upper($1::text), 'ciphertext', 'ct'))",
+                 jsonb_build_object('tenant_id', upper($1::text), 'ciphertext', 'ct')),
+                ('dek_upsert', 'test',
+                 jsonb_build_object('tenant_id', replace($1::text, '-', ''), 'wrapped', 'w')),
+                ('dek_upsert', 'test',
+                 jsonb_build_object('tenant_id', '{' || $1::text || '}', 'wrapped', 'w')),
+                ('secret_upsert', 'test',
+                 jsonb_build_object('tenant_id', 'urn:uuid:' || $1::text, 'ciphertext', 'ct')),
+                ('tenant_update', 'test',
+                 jsonb_build_object('id', upper(replace($1::text, '-', '')), 'slug', 's'))",
         "INSERT INTO system.replication_parked (peer_region, event_id, entity, event, error)
-         VALUES ('peer', $2, 'secret:' || upper($1::text) || ':app/db',
-                 jsonb_build_object('payload', jsonb_build_object('tenant_id', upper($1::text))),
+         VALUES ('peer', $2, 'secret:' || upper(replace($1::text, '-', '')) || ':app/db',
+                 jsonb_build_object('payload',
+                     jsonb_build_object('tenant_id', upper(replace($1::text, '-', '')))),
                  'x'),
-                ('peer', $3, 'tenant:' || $1::text, '{}', 'x')",
+                ('peer', $3, 'tenant:{' || upper($1::text) || '}', '{}', 'x')",
         "SELECT system.provision_tenant_schema($1)",
     ];
 
@@ -510,16 +527,31 @@ mod tests {
             ),
             (
                 "unredacted events",
-                "SELECT count(*) FROM system.replication_events
+                "SELECT count(*) FROM system.replication_events,
+                     LATERAL (SELECT ARRAY[$1::text, replace($1::text, '-', ''),
+                                           '{' || $1::text || '}', 'urn:uuid:' || $1::text]) a(s)
                  WHERE event_type <> 'tenant_erase' AND NOT payload ? 'redacted'
-                   AND (lower(payload->>'tenant_id') = $1::text
-                        OR lower(payload->>'id') = $1::text)",
+                   AND (lower(payload->>'tenant_id') = ANY (a.s)
+                        OR lower(payload->>'id') = ANY (a.s))",
+            ),
+            // Each spelling, named, matched as written.
+            (
+                "unredacted spellings",
+                "SELECT count(DISTINCT coalesce(payload->>'tenant_id', payload->>'id'))
+                 FROM system.replication_events
+                 WHERE event_type <> 'tenant_erase' AND NOT payload ? 'redacted'
+                   AND coalesce(payload->>'tenant_id', payload->>'id') IN
+                       ($1::text, upper($1::text), replace($1::text, '-', ''),
+                        '{' || $1::text || '}', 'urn:uuid:' || $1::text,
+                        upper(replace($1::text, '-', '')))",
             ),
             (
                 "parked events",
-                "SELECT count(*) FROM system.replication_parked
-                 WHERE lower(event->'payload'->>'tenant_id') = $1::text
-                    OR lower(entity) = 'tenant:' || $1::text",
+                "SELECT count(*) FROM system.replication_parked,
+                     LATERAL (SELECT ARRAY[$1::text, replace($1::text, '-', ''),
+                                           '{' || $1::text || '}', 'urn:uuid:' || $1::text]) a(s)
+                 WHERE lower(event->'payload'->>'tenant_id') = ANY (a.s)
+                    OR (starts_with(entity, 'tenant:') AND lower(substr(entity, 8)) = ANY (a.s))",
             ),
             (
                 "kept: audit events",
@@ -554,8 +586,8 @@ mod tests {
     }
 
     /// An erasure empties every table of the tenant's rows, drops its
-    /// dedicated schema, redacts its replication events (an upper-cased id
-    /// too) and drops its parked ones, keeps its audit record and revoked
+    /// dedicated schema, redacts its replication events (its id in every
+    /// spelling) and drops its parked ones, keeps its audit record and revoked
     /// tokens, scrubs its row down to a tombstone, and announces itself once.
     /// Another tenant keeps everything. Running it again changes nothing but
     /// announces it again.
@@ -572,6 +604,7 @@ mod tests {
             let seeded = !k.contains("tenant_erase") && (pki || !k.starts_with("pki."));
             assert_eq!(*n >= 1, seeded, "the fixture misses {k}: {before:?}");
         }
+        assert_eq!(before["unredacted spellings"], 6, "{before:?}");
 
         let done = erase(&pool, a).await.unwrap();
         assert!(!done.already_erased);
@@ -649,6 +682,11 @@ mod tests {
         );
         assert_eq!(resent["tenant"]["slug"], done.slug);
         assert_eq!(rows(&pool, a).await["tenant_erase events"], 3);
+        assert_eq!(
+            rows(&pool, b).await["tenant_erase events"],
+            0,
+            "b is deleted, not erased: nothing may announce its erasure"
+        );
     }
 
     /// Every table that holds a tenant's rows, by a column naming a tenant or
@@ -836,5 +874,51 @@ mod tests {
         drop(scope);
         holder.rollback().await.unwrap();
         assert_eq!(rows(&pool, gone).await["shared.secrets"], 1);
+
+        // The check before it too: a plain read waits only behind a table
+        // lock, such as a migration's ALTER of system.tenants.
+        let mut holder = pool.begin_tenant(&tid).await.unwrap();
+        sqlx::query("LOCK TABLE system.tenants IN ACCESS EXCLUSIVE MODE")
+            .execute(holder.conn())
+            .await
+            .unwrap();
+        let mut scope = pool.begin_tenant(&tid).await.unwrap();
+        sqlx::query("SET LOCAL lock_timeout = '100ms'")
+            .execute(scope.conn())
+            .await
+            .unwrap();
+        let target = erasure_target(scope.conn(), &tid).await;
+        drop(scope);
+        holder.rollback().await.unwrap();
+        assert!(
+            matches!(target, Err(VaultError::ServiceUnavailable { .. })),
+            "{target:?}"
+        );
+    }
+
+    /// What each SQLSTATE an erasure can meet means. A deadlock (40P01) is
+    /// hard to provoke on purpose, so it is checked here.
+    #[test]
+    fn erasure_errors_are_told_apart() {
+        let t = TenantId(Uuid::now_v7());
+        for busy in ["55P03", "40P01"] {
+            assert!(
+                matches!(
+                    erasure_error_for(Some(busy), &t),
+                    Some(VaultError::ServiceUnavailable { .. })
+                ),
+                "{busy}"
+            );
+        }
+        assert!(matches!(
+            erasure_error_for(Some("P0002"), &t),
+            Some(VaultError::TenantNotFound { .. })
+        ));
+        assert!(matches!(
+            erasure_error_for(Some("55000"), &t),
+            Some(VaultError::InvalidOperation { .. })
+        ));
+        assert!(erasure_error_for(Some("23505"), &t).is_none());
+        assert!(erasure_error_for(None, &t).is_none());
     }
 }

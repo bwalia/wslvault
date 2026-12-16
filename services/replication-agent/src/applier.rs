@@ -159,13 +159,15 @@ async fn apply_tenant_erase(
         .execute(&mut *pool)
         .await?;
     // erase_tenant erases only a deleted tenant, as at the origin. If another
-    // tenant here holds the slug, the tombstone is named
-    // `<slug>-<first 8 chars of its id>`, as a clashing API key is (045).
+    // tenant here holds the slug, the tombstone is named `<slug>-<its id>`.
+    // Not the first 8 characters of the id, as a clashing API key's name is
+    // (045): tenant ids are v7, so those are a ~65 s creation-time bucket,
+    // and a taken suffix would park this event for good.
     sqlx::query(
         "INSERT INTO system.tenants (id, slug, display_name, tier, root_key_id, deleted_at)
          SELECT $1, s, s, $3, '', $4
          FROM (SELECT CASE WHEN EXISTS (SELECT 1 FROM system.tenants WHERE slug = $2 AND id <> $1)
-                           THEN $2 || '-' || left($1::text, 8) ELSE $2 END AS s) n
+                           THEN $2 || '-' || $1::text ELSE $2 END AS s) n
          ON CONFLICT (id) DO UPDATE
          SET deleted_at = COALESCE(system.tenants.deleted_at, EXCLUDED.deleted_at)",
     )
@@ -2218,22 +2220,32 @@ mod tests {
 
     /// A peer's erasure of a tenant this region never held, whose slug
     /// another tenant here has, still erases: the tombstone takes a
-    /// suffixed slug, and the tenant's parked events go with it.
+    /// suffixed slug, and the tenant's parked events go with it. Even when
+    /// `<slug>-<first 8 chars of its id>` is taken too, as it is by a tenant
+    /// of the same slug created within the same ~65 s.
     #[tokio::test]
     async fn a_peers_erasure_takes_a_slug_held_here() {
         let Some(pool) = db().await else { return };
         let (held, gone) = (uuid::Uuid::now_v7(), uuid::Uuid::now_v7());
         let slug = format!("repl-clash-{held}");
         let mut scope = pool.begin_cross_tenant("test: seed").await.unwrap();
-        sqlx::query(
-            "INSERT INTO system.tenants (id, slug, display_name, tier, root_key_id)
-             VALUES ($1, $2, 'Holder', 'shared', 'rk')",
-        )
-        .bind(held)
-        .bind(&slug)
-        .execute(scope.conn())
-        .await
-        .unwrap();
+        for (id, taken) in [
+            (held, slug.clone()),
+            (
+                uuid::Uuid::now_v7(),
+                format!("{slug}-{}", &gone.to_string()[..8]),
+            ),
+        ] {
+            sqlx::query(
+                "INSERT INTO system.tenants (id, slug, display_name, tier, root_key_id)
+                 VALUES ($1, $2, 'Holder', 'shared', 'rk')",
+            )
+            .bind(id)
+            .bind(taken)
+            .execute(scope.conn())
+            .await
+            .unwrap();
+        }
         sqlx::query(
             "INSERT INTO system.replication_parked (peer_region, event_id, entity, event, error)
              VALUES ('peer', $2, 'secret:' || $1::text || ':app/db',
@@ -2269,10 +2281,7 @@ mod tests {
                 .fetch_one(scope.conn())
                 .await
                 .unwrap();
-        assert_eq!(
-            tombstone,
-            (format!("{slug}-{}", &gone.to_string()[..8]), true)
-        );
+        assert_eq!(tombstone, (format!("{slug}-{gone}"), true));
         let holder: (String, String, bool) = sqlx::query_as(
             "SELECT slug, display_name, erased_at IS NULL AND deleted_at IS NULL
              FROM system.tenants WHERE id = $1",

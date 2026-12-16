@@ -1823,7 +1823,9 @@ mod tests {
     }
 
     /// An erased tenant's keys leave the cache, so ciphertext it left behind
-    /// no longer decrypts here; another tenant's keys stay. Tenants are made
+    /// no longer decrypts here; another tenant's keys stay. Also on a pod whose
+    /// cache holds an erased tenant's DEK but no current DEK for it, as one
+    /// that only decrypts (or only served GenerateDek) does. Tenants are made
     /// cross-tenant, so this runs as the app role too.
     #[tokio::test]
     async fn an_erased_tenants_cached_keys_are_dropped() {
@@ -1837,9 +1839,9 @@ mod tests {
         let pool = DbPool::connect(&config)
             .await
             .expect("connect DATABASE_URL");
-        let (gone, kept) = (Uuid::now_v7(), Uuid::now_v7());
+        let (gone, kept, minted) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
         let mut scope = pool.begin_cross_tenant("test: seed").await.unwrap();
-        for t in [gone, kept] {
+        for t in [gone, kept, minted] {
             sqlx::query(
                 "INSERT INTO system.tenants (id, slug, display_name, tier, root_key_id)
                  VALUES ($1, 'kek-erase-' || $1::text, 'x', 'shared', 'x')",
@@ -1853,32 +1855,52 @@ mod tests {
         let store = KekStore::with_db(&BASE64.encode([7u8; 32]), pool.clone())
             .await
             .expect("KekStore::with_db");
-        let (gone_s, kept_s) = (gone.to_string(), kept.to_string());
+        let (gone_s, kept_s, minted_s) = (gone.to_string(), kept.to_string(), minted.to_string());
         let gone_dek = store.current_dek_for_encrypt(&gone_s).await.unwrap();
         let kept_dek = store.current_dek_for_encrypt(&kept_s).await.unwrap();
-
-        let tid = TenantId(gone);
-        let mut scope = pool.begin_tenant(&tid).await.unwrap();
-        sqlx::query("UPDATE system.tenants SET deleted_at = now() WHERE id = $1")
-            .bind(gone)
-            .execute(scope.conn())
+        // Another pod, whose only DEK for `minted` is not its current one.
+        let other = KekStore::with_db(&BASE64.encode([7u8; 32]), pool.clone())
+            .await
+            .expect("KekStore::with_db");
+        let minted_dek = other
+            .generate_and_store_dek(&minted_s, "test")
             .await
             .unwrap();
-        wslvault_storage::tenant_store::erase_tenant(scope.conn(), &tid, "su", chrono::Utc::now())
+        assert!(other.inner.current_dek.read().await.is_empty());
+
+        for t in [gone, minted] {
+            let tid = TenantId(t);
+            let mut scope = pool.begin_tenant(&tid).await.unwrap();
+            sqlx::query("UPDATE system.tenants SET deleted_at = now() WHERE id = $1")
+                .bind(t)
+                .execute(scope.conn())
+                .await
+                .unwrap();
+            wslvault_storage::tenant_store::erase_tenant(
+                scope.conn(),
+                &tid,
+                "su",
+                chrono::Utc::now(),
+            )
             .await
             .unwrap();
-        scope.commit().await.unwrap();
-        assert!(
-            store.get_dek(&gone_dek, &gone_s).await.is_ok(),
-            "sanity: the cache outlives the rows"
-        );
-
-        store.forget_erased_tenants().await.unwrap();
-        assert!(matches!(
-            store.get_dek(&gone_dek, &gone_s).await,
-            Err(VaultError::KeyNotFound { .. })
-        ));
-        assert!(!store.inner.tenant_keks.read().await.contains_key(&gone_s));
+            scope.commit().await.unwrap();
+        }
+        for (s, dek, t) in [
+            (&store, &gone_dek, &gone_s),
+            (&other, &minted_dek, &minted_s),
+        ] {
+            assert!(
+                s.get_dek(dek, t).await.is_ok(),
+                "sanity: the cache outlives the rows"
+            );
+            s.forget_erased_tenants().await.unwrap();
+            assert!(matches!(
+                s.get_dek(dek, t).await,
+                Err(VaultError::KeyNotFound { .. })
+            ));
+            assert!(!s.inner.tenant_keks.read().await.contains_key(t));
+        }
         assert!(!store.inner.current_dek.read().await.contains_key(&gone_s));
         assert!(store.get_dek(&kept_dek, &kept_s).await.is_ok());
         assert!(store.inner.tenant_keks.read().await.contains_key(&kept_s));

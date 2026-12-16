@@ -833,7 +833,7 @@ fn refuse(status: StatusCode, code: &str, message: impl Into<String>) -> axum::r
         (status = 409, description = "The tenant is not deleted"),
         (status = 422, description = "`confirm` is not the tenant's slug"),
         (status = 501, description = "No database"),
-        (status = 503, description = "The audit record could not be stored: nothing was erased"),
+        (status = 503, description = "Nothing was erased: `audit_unavailable`, the audit record could not be stored; `busy`, another transaction held the tenant's rows for over 5 s (`Retry-After: 5`)"),
         (status = 500, description = "Store error: nothing was erased"),
     ),
     tag = "tenants"
@@ -911,6 +911,19 @@ async fn erase_core(
 ) -> axum::response::Response {
     use wslvault_storage::tenant_store;
     let failed = |e: VaultError| {
+        if matches!(e, VaultError::ServiceUnavailable { .. }) {
+            tracing::warn!(error = %e, tenant_id = %tenant, "tenant erasure gave up on a lock: nothing was erased");
+            let mut r = refuse(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "busy",
+                "another transaction holds the tenant's rows, so nothing was erased; retry",
+            );
+            r.headers_mut().insert(
+                axum::http::header::RETRY_AFTER,
+                axum::http::HeaderValue::from_static("5"),
+            );
+            return r;
+        }
         error!(error = %e, tenant_id = %tenant, "tenant erasure failed: nothing was erased");
         refuse(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -959,19 +972,6 @@ async fn erase_core(
     }
     let done = match tenant_store::erase_tenant(scope.conn(), &tenant, &by.sub, Utc::now()).await {
         Ok(d) => d,
-        Err(e @ VaultError::ServiceUnavailable { .. }) => {
-            tracing::warn!(error = %e, tenant_id = %tenant, "tenant erasure gave up on a lock: nothing was erased");
-            let mut r = refuse(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "busy",
-                "another transaction holds the tenant's rows, so nothing was erased; retry",
-            );
-            r.headers_mut().insert(
-                axum::http::header::RETRY_AFTER,
-                axum::http::HeaderValue::from_static("5"),
-            );
-            return r;
-        }
         Err(e) => return failed(e),
     };
 

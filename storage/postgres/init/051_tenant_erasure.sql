@@ -30,9 +30,12 @@
 --   - redacts the tenant's outbox events in place to {tenant_id, redacted}.
 --     The rows stay: a peer resumes from the id of the last event it read,
 --     and a missing one halts it (044). tenant_erase events are kept whole.
---     Tenant ids are matched case-insensitively: early payloads may hold
---     non-canonical ones;
---   - deletes the tenant's events parked here;
+--     Tenant ids are matched in every spelling Uuid::parse_str accepts
+--     (hyphenated, simple, braced, urn:uuid:, any case): early emitters
+--     (secret-engine's events, crypto-service's first dek_upsert) checked
+--     the caller's string with it and then wrote it as given. Only a spelling
+--     of this tenant's id matches;
+--   - deletes the tenant's events parked here, matched the same way;
 --   - keeps the tenant row as a tombstone, so its id and slug are never
 --     reused and audit records still name it, and scrubs what describes it:
 --     display_name becomes the slug, tags are emptied, root_key_id (free
@@ -79,6 +82,17 @@
 -- of the outbox come last: their ACCESS EXCLUSIVE locks stop every insert
 -- naming a tenant, or emitting an event, so they are not held while the
 -- triggers below queue for their tables.
+--
+-- So this file MUST be applied as one transaction (Helm's migration job runs
+-- psql --single-transaction; by hand, use psql -1). The insert guard is
+-- created before the erased_at column it reads. Run statement by statement
+-- (autocommit), a failure between the two, such as the ALTER of
+-- system.tenants hitting the lock timeout, leaves the guard live on every
+-- erasable table with no column to read: every insert into those tables
+-- (secrets, API keys, policies, leases, keys, and tenant creation, which
+-- writes a quota row) fails with "column t.erased_at does not exist" until
+-- the file is run again to the end. A fresh database, where nothing holds a
+-- lock, is not at risk.
 SET lock_timeout = '10s';
 
 -- The tables an erasure empties by their uuid tenant_id, children before
@@ -165,6 +179,11 @@ DECLARE
     n         BIGINT;
     counts    JSONB := '{}'::jsonb;
     tbl       TEXT;
+    -- Every spelling Uuid::parse_str accepts, lower-cased (see the header).
+    -- A list, so the outbox scan costs one lower() per event, as before;
+    -- normalising each event's id instead (translate, replace) doubled it.
+    spellings TEXT[] := ARRAY[p_tenant::text, replace(p_tenant::text, '-', ''),
+                              '{' || p_tenant::text || '}', 'urn:uuid:' || p_tenant::text];
 BEGIN
     IF p_tenant = '00000000-0000-0000-0000-000000000000'::uuid THEN
         RAISE EXCEPTION 'the system tenant cannot be erased' USING ERRCODE = '42501';
@@ -214,14 +233,16 @@ BEGIN
     SET payload = jsonb_build_object('tenant_id', p_tenant, 'redacted', true)
     WHERE event_type <> 'tenant_erase'
       AND NOT payload ? 'redacted'
-      AND (lower(payload->>'tenant_id') = p_tenant::text
-           OR (event_type = 'tenant_update' AND lower(payload->>'id') = p_tenant::text));
+      AND (lower(payload->>'tenant_id') = ANY (spellings)
+           OR (event_type = 'tenant_update' AND lower(payload->>'id') = ANY (spellings)));
     GET DIAGNOSTICS n = ROW_COUNT;
     counts := counts || jsonb_build_object('system.replication_events', n);
 
+    -- A parked tenant_update names its tenant only in its entity, 'tenant:<id>'
+    -- with the id as the event spelled it.
     DELETE FROM system.replication_parked
-    WHERE lower(event->'payload'->>'tenant_id') = p_tenant::text
-       OR lower(entity) = 'tenant:' || p_tenant::text;
+    WHERE lower(event->'payload'->>'tenant_id') = ANY (spellings)
+       OR (starts_with(entity, 'tenant:') AND lower(substr(entity, 8)) = ANY (spellings));
     GET DIAGNOSTICS n = ROW_COUNT;
     counts := counts || jsonb_build_object('system.replication_parked', n);
 
