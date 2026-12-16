@@ -1117,7 +1117,7 @@ pub struct AdminIdentity {
     /// its own claims; `None` for the bootstrap token, which is not tenant
     /// scoped and must therefore name its tenant explicitly on each request.
     pub tenant_id: Option<String>,
-    /// Whether this caller may mint *superuser* keys.
+    /// Whether this caller may mint, rotate or revoke *superuser* keys.
     ///
     /// True only for an existing superuser (from the signed claim) and for the
     /// bootstrap token, which is how the first superuser comes into existence.
@@ -1540,31 +1540,74 @@ fn superuser_denied(message: &str) -> axum::response::Response {
 /// one. Rotation hands the caller the new raw key, and the enrolment routes
 /// are authorised by that key alone: a platform administrator in the key's
 /// tenant could rotate a superuser key, enrol an authenticator of their own on
-/// the replacement and sign in as a superuser. Revoking is gated too: it is
-/// how a tenant administrator would cut off the platform's superusers.
+/// the replacement and sign in as a superuser. Revoking is gated too, so a
+/// tenant administrator cannot revoke the platform's superuser keys one by one.
+/// It does not stop a platform administrator deleting the whole tenant
+/// (`DELETE /v1/tenants/:id`), which disables its keys; #150 refuses that
+/// while the tenant holds a live superuser key.
+///
+/// Fails closed: a failed lookup refuses the request. Returns whether the key
+/// is a superuser key, for the caller's log line.
 async fn superuser_key_gate(
     state: &ApiKeyState,
     identity: &AdminIdentity,
     key_id: Uuid,
     tenant_id: &str,
     action: &str,
-) -> Result<(), axum::response::Response> {
-    if identity.superuser {
-        return Ok(());
-    }
-    match state.manager.is_superuser_key(key_id, tenant_id).await {
-        Ok(false) => Ok(()),
-        Ok(true) => {
-            warn!(
-                principal = %identity.principal_id,
+) -> Result<bool, axum::response::Response> {
+    let superuser_key = match state.manager.is_superuser_key(key_id, tenant_id).await {
+        Ok(found) => found,
+        Err(ApiKeyError::KeyNotFound) => return Err(ApiKeyError::KeyNotFound.into_response()),
+        Err(err) => {
+            error!(
+                error = %err,
                 key_id = %key_id,
-                "refused an attempt to {action} a superuser key without superuser authority"
+                "could not tell whether the key is a superuser key; refusing to {action} it"
             );
-            Err(superuser_denied(&format!(
-                "only a superuser can {action} a superuser key"
-            )))
+            return Err(err.into_response());
         }
-        Err(err) => Err(err.into_response()),
+    };
+    if superuser_key && !identity.superuser {
+        warn!(
+            principal = %identity.principal_id,
+            key_id = %key_id,
+            "refused an attempt to {action} a superuser key without superuser authority"
+        );
+        return Err(superuser_denied(&format!(
+            "only a superuser can {action} a superuser key"
+        )));
+    }
+    Ok(superuser_key)
+}
+
+/// Records who changed a key. Nothing else does: identity-service emits no
+/// audit events, and a rotated key keeps its predecessor's `created_by`.
+fn log_key_change(
+    identity: &AdminIdentity,
+    action: &str,
+    key_id: Uuid,
+    new_key_id: Option<Uuid>,
+    tenant_id: &str,
+    superuser_key: bool,
+) {
+    if superuser_key {
+        warn!(
+            principal = %identity.principal_id,
+            principal_tenant = ?identity.tenant_id,
+            key_id = %key_id,
+            new_key_id = ?new_key_id,
+            tenant_id = %tenant_id,
+            "superuser api key {action}"
+        );
+    } else {
+        info!(
+            principal = %identity.principal_id,
+            principal_tenant = ?identity.tenant_id,
+            key_id = %key_id,
+            new_key_id = ?new_key_id,
+            tenant_id = %tenant_id,
+            "api key {action}"
+        );
     }
 }
 
@@ -1651,13 +1694,24 @@ pub async fn handle_revoke_api_key(
         Err(err) => return err.into_response(),
     };
 
-    if let Err(refused) = superuser_key_gate(&state, &identity, key_id, &tenant_id, "revoke").await
-    {
-        return refused;
-    }
+    let superuser_key =
+        match superuser_key_gate(&state, &identity, key_id, &tenant_id, "revoke").await {
+            Ok(superuser_key) => superuser_key,
+            Err(refused) => return refused,
+        };
 
     match state.manager.revoke_key(key_id, &tenant_id).await {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Ok(()) => {
+            log_key_change(
+                &identity,
+                "revoked",
+                key_id,
+                None,
+                &tenant_id,
+                superuser_key,
+            );
+            StatusCode::NO_CONTENT.into_response()
+        }
         Err(err) => {
             warn!(error = %err, key_id = %key_id, "failed to revoke api key");
             err.into_response()
@@ -1710,13 +1764,24 @@ pub async fn handle_rotate_api_key(
         Err(err) => return err.into_response(),
     };
 
-    if let Err(refused) = superuser_key_gate(&state, &identity, key_id, &tenant_id, "rotate").await
-    {
-        return refused;
-    }
+    let superuser_key =
+        match superuser_key_gate(&state, &identity, key_id, &tenant_id, "rotate").await {
+            Ok(superuser_key) => superuser_key,
+            Err(refused) => return refused,
+        };
 
     match state.manager.rotate_key(key_id, &tenant_id).await {
-        Ok(response) => (StatusCode::OK, Json(response)).into_response(),
+        Ok(response) => {
+            log_key_change(
+                &identity,
+                "rotated",
+                key_id,
+                Some(response.id),
+                &tenant_id,
+                superuser_key,
+            );
+            (StatusCode::OK, Json(response)).into_response()
+        }
         Err(err) => {
             warn!(error = %err, key_id = %key_id, "failed to rotate api key");
             err.into_response()
@@ -3647,6 +3712,27 @@ mod tests {
             .unwrap();
         let resp = app.clone().oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    }
+
+    /// A lookup that fails refuses the request: the gate fails closed.
+    #[tokio::test]
+    async fn the_superuser_gate_fails_closed() {
+        let unreachable = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(std::time::Duration::from_secs(2))
+            .connect_lazy("postgres://nobody:nothing@127.0.0.1:1/none")
+            .unwrap();
+        let mut state = make_state();
+        state.manager = ApiKeyManager::with_pool(DbPool::from_pool(unreachable));
+        let admin = AdminIdentity {
+            principal_id: "admin-1".into(),
+            tenant_id: None,
+            superuser: false,
+        };
+        let tenant = Uuid::now_v7().to_string();
+        let refused = superuser_key_gate(&state, &admin, Uuid::now_v7(), &tenant, "rotate")
+            .await
+            .expect_err("a failed lookup refuses");
+        assert_eq!(refused.status(), StatusCode::INTERNAL_SERVER_ERROR);
     }
 
     /// The gate's lookup against Postgres. A revoked superuser key still

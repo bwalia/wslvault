@@ -136,7 +136,7 @@ Helm's `HTTP_PORT`/`GRPC_PORT` env vars are **ignored** by the binaries. Each bi
   - JWT admins are pinned to their own tenant for key management.
 - **Superuser**:
   - Granted only by the signed `superuser` claim, which comes from the `is_superuser` column. A DB CHECK forces MFA on such keys.
-  - Only a superuser can mint a superuser key.
+  - Only a superuser can mint, rotate or revoke a superuser key.
   - It crosses tenants with the `X-Vault-Act-Tenant` header (`act_as_tenant`). The crossing is meant to be audited; secret-engine only `warn!`s it.
 - `GatewayAuth` (header `x-gateway-auth` vs `VAULT_GATEWAY_SECRET`) **does nothing when the env var is unset**, and it is unset in Helm. Do not count it as a security layer.
 
