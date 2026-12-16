@@ -122,10 +122,37 @@ pub trait AuditStoreBackend: Send + Sync {
         offset: usize,
     ) -> Result<(Vec<AuditRecord>, usize), String>;
 
-    /// Structural breaks in a tenant's chain: sequence gaps, or a record whose
-    /// `prev_hash` does not match its predecessor. Empty means intact.
+    /// Structural breaks in a tenant's chain: sequence gaps, a record whose
+    /// `prev_hash` does not match its predecessor, or a chain whose oldest
+    /// records are missing. Empty means intact.
     async fn chain_breaks(&self, _tenant_id: &str) -> Result<Vec<(i64, String)>, String> {
         Ok(Vec::new())
+    }
+}
+
+/// Check `tenant_id`'s chain for structural damage and log any break.
+///
+/// Per-record signature verification catches edits; this is what catches
+/// deletions and reordering. The result is logged rather than returned because
+/// neither read surface has a field for it: the gRPC response is a
+/// HashiCorp-compatible shape, and the HTTP view reports per-record `verified`.
+pub async fn report_chain_breaks(store: &dyn AuditStoreBackend, tenant_id: &str) {
+    match store.chain_breaks(tenant_id).await {
+        Ok(breaks) => {
+            for (at_seq, reason) in &breaks {
+                tracing::error!(
+                    tenant_id = %tenant_id,
+                    at_seq,
+                    reason = %reason,
+                    "AUDIT CHAIN BROKEN — records have been removed or reordered"
+                );
+            }
+        }
+        Err(e) => tracing::error!(
+            tenant_id = %tenant_id,
+            error = %e,
+            "could not verify the audit chain"
+        ),
     }
 }
 

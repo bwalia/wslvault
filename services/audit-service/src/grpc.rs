@@ -158,32 +158,9 @@ impl AuditService for AuditServiceImpl {
                 Status::internal(format!("audit query failed: {e}"))
             })?;
 
-        // Check the tenant's chain for structural damage — sequence gaps, or a
-        // record whose prev_hash does not match its predecessor — every time
-        // the log is read. Per-record signature verification catches edits;
-        // this is what catches deletions and reordering.
-        //
-        // The result is logged rather than returned because the proto response
-        // is a HashiCorp-compatible surface with nowhere to put it. An operator
-        // reading the audit log gets a loud signal in the service log.
-        match self.store.chain_breaks(&req.tenant_id).await {
-            Ok(breaks) if !breaks.is_empty() => {
-                for (at_seq, reason) in &breaks {
-                    error!(
-                        tenant_id = %req.tenant_id,
-                        at_seq,
-                        reason = %reason,
-                        "AUDIT CHAIN BROKEN — records have been removed or reordered"
-                    );
-                }
-            }
-            Ok(_) => {}
-            Err(e) => error!(
-                tenant_id = %req.tenant_id,
-                error = %e,
-                "could not verify the audit chain"
-            ),
-        }
+        // Every time the log is read. An operator reading it gets a loud
+        // signal in the service log.
+        crate::store::report_chain_breaks(self.store.as_ref(), &req.tenant_id).await;
 
         let events: Vec<AuditEventInfo> = records
             .into_iter()

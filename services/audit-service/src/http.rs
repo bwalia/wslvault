@@ -189,11 +189,21 @@ async fn list_events(
         )
         .await
     {
-        Ok((records, total)) => Json(EventsResponse {
-            events: records.into_iter().map(AuditEventView::from).collect(),
-            total,
-        })
-        .into_response(),
+        Ok((records, total)) => {
+            // The structural check reads the tenant's whole chain, so it runs
+            // once per read of the log (its first page), not per page. Logged
+            // only; the response shape is unchanged.
+            // ponytail: a full scan per first page; check from a verified
+            // checkpoint if a tenant's chain grows large enough to notice.
+            if q.offset.unwrap_or(0) == 0 {
+                crate::store::report_chain_breaks(store.as_ref(), &identity.tenant_id).await;
+            }
+            Json(EventsResponse {
+                events: records.into_iter().map(AuditEventView::from).collect(),
+                total,
+            })
+            .into_response()
+        }
         Err(e) => {
             // The detail goes to the log, not the caller: query errors can echo
             // filter values back, and this endpoint is reachable by any
