@@ -53,7 +53,14 @@ pub fn spawn_expiration_task(
                 }
             }
 
-            let due = store.list_stale_active_leases().await;
+            let due = match store.list_stale_active_leases().await {
+                Ok(due) => due,
+                Err(e) => {
+                    // Nothing is marked expired, so the next tick retries.
+                    error!(error = %e, "lease expiration sweep could not read due leases");
+                    continue;
+                }
+            };
             let mut expired_count = 0usize;
 
             for record in due {
