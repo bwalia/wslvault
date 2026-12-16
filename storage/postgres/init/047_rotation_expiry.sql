@@ -22,6 +22,9 @@
 --   (current_version never pointed at it). A write or rollback while a rotation
 --   is still live fails with SQLSTATE 55000 (object_not_in_prerequisite_state),
 --   which secret-engine answers with 409; a replicated write parks and retries.
+--   A rotation's confirmation window is now bounded to a minute .. a week
+--   (timeout_secs was unbounded: 2^31 s locked a secret until 2095), and
+--   rotations already pending are capped at a week from when they started.
 --   p_grace_secs now defaults to NULL: a new secret gets 3600, an existing one
 --   keeps its own.
 --
@@ -179,7 +182,14 @@ BEGIN
 END;
 $$ LANGUAGE plpgsql;
 
--- 010's initiate, settling expired rotations before refusing a second one.
+-- Rotations started before this migration had no upper bound.
+UPDATE shared.secret_rotations
+SET expires_at = created_at + INTERVAL '7 days'
+WHERE status = 'pending_activation'
+  AND expires_at > created_at + INTERVAL '7 days';
+
+-- 010's initiate, settling expired rotations before refusing a second one,
+-- with a bounded confirmation window.
 CREATE OR REPLACE FUNCTION shared.vault_initiate_rotation(
     p_tenant_id     UUID,
     p_path          TEXT,
@@ -233,7 +243,10 @@ BEGIN
          v_old_version, v_new_version, p_initiated_by, p_webhook_url,
          -- COALESCE: callers may pass an explicit NULL, which would bypass the
          -- parameter default and violate the NOT NULL constraint on expires_at.
-         now() + (COALESCE(p_timeout_secs, 86400) * INTERVAL '1 second'));
+         -- Bounded to a minute .. a week, as secret-engine checks: a pending
+         -- rotation refuses every write to the secret until it expires.
+         now() + (LEAST(GREATEST(COALESCE(p_timeout_secs, 86400), 60), 604800)
+                  * INTERVAL '1 second'));
 
     -- Update secrets table rotation_status
     UPDATE shared.secrets

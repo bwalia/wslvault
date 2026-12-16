@@ -1508,9 +1508,31 @@ pub struct InitiateRotationBody {
     pub data: String,
     #[serde(default)]
     pub webhook_url: Option<String>,
-    /// Rotation confirmation timeout in seconds (default 86400 = 24 h).
+    /// Rotation confirmation timeout in seconds (default 86400 = 24 h), within
+    /// [`ROTATION_TIMEOUT_SECS`].
     #[serde(default)]
     pub timeout_secs: Option<i32>,
+}
+
+/// How long a rotation may wait for its confirmation. A pending rotation
+/// refuses every write to its secret, in every region, until it is confirmed
+/// or expires, so the window is bounded: a minute at least, a week at most
+/// (long enough for a manual confirmation over a weekend). Migration 047
+/// clamps to the same range.
+pub const ROTATION_TIMEOUT_SECS: std::ops::RangeInclusive<i32> = 60..=7 * 86_400;
+
+fn check_rotation_timeout(timeout_secs: Option<i32>) -> Result<(), VaultError> {
+    match timeout_secs {
+        Some(t) if !ROTATION_TIMEOUT_SECS.contains(&t) => Err(VaultError::ValidationError {
+            field: "timeout_secs".into(),
+            reason: format!(
+                "must be between {} and {} seconds",
+                ROTATION_TIMEOUT_SECS.start(),
+                ROTATION_TIMEOUT_SECS.end()
+            ),
+        }),
+        _ => Ok(()),
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -1612,6 +1634,10 @@ pub async fn initiate_rotation(
     tracing::Span::current().record("path", &normalized_path.as_str());
     tracing::Span::current().record("tenant_id", &tenant_id.as_str());
     info!("http initiate_rotation");
+
+    if let Err(e) = check_rotation_timeout(body.timeout_secs) {
+        return vault_err_to_response(e);
+    }
 
     let resource = format!("secret/data/{}", normalized_path);
     if let Err(e) = state
@@ -2382,6 +2408,17 @@ mod auth_tests {
 
 #[cfg(test)]
 mod label_tests {
+    #[test]
+    fn rotation_timeout_is_bounded() {
+        assert!(super::check_rotation_timeout(None).is_ok());
+        assert!(super::check_rotation_timeout(Some(60)).is_ok());
+        assert!(super::check_rotation_timeout(Some(7 * 86_400)).is_ok());
+        for bad in [i32::MIN, -1, 0, 59, 7 * 86_400 + 1, i32::MAX] {
+            let err = super::check_rotation_timeout(Some(bad)).unwrap_err();
+            assert_eq!(err.http_status(), 400, "{bad}");
+        }
+    }
+
     use super::write_labels;
     use std::collections::HashMap;
     use wslvault_core::SecretEnvironment;

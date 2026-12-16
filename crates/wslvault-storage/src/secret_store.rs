@@ -133,9 +133,12 @@ pub async fn get_secret_metadata(
     })
 }
 
-/// Retrieve a specific version of a secret.
-/// Highest version of a secret that is neither soft-deleted nor destroyed.
-/// Returns 0 when no live version remains.
+/// Highest version of a secret that is neither soft-deleted, destroyed nor
+/// pending. Returns 0 when no live version remains.
+///
+/// Pending is a rotation's unconfirmed value (version `current_version + 1`):
+/// a plain read must not serve it before the rotation is confirmed, and 047
+/// removes it if the rotation expires. A read naming its version still gets it.
 ///
 /// This exists because `shared.secrets.current_version` is a *write* pointer:
 /// `vault_upsert_secret` advances it, but `vault_soft_delete_versions` does not
@@ -152,7 +155,8 @@ pub async fn latest_live_version(
          FROM shared.secret_versions
          WHERE secret_id = $1
            AND deleted_at IS NULL
-           AND destroyed = false",
+           AND destroyed = false
+           AND status <> 'pending'",
     )
     .bind(secret_id.0)
     .fetch_one(&mut *conn)
@@ -164,6 +168,7 @@ pub async fn latest_live_version(
     Ok(row.get::<i32, _>("version") as u32)
 }
 
+/// Retrieve a specific version of a secret.
 pub async fn get_secret_version(
     conn: &mut PgConnection,
     secret_id: &wslvault_core::SecretId,
@@ -312,6 +317,9 @@ pub async fn upsert_secret_version(
             .fetch_one(&mut *conn)
             .await
             .map_err(|e| {
+                if let Some(conflict) = rotation_pending(&e, path) {
+                    return conflict;
+                }
                 let msg = e.to_string();
                 if msg.contains("CAS conflict") {
                     VaultError::CasConflict {
@@ -319,7 +327,7 @@ pub async fn upsert_secret_version(
                         actual: 0,
                     }
                 } else {
-                    rotation_pending(&e, path).unwrap_or(VaultError::Database { reason: msg })
+                    VaultError::Database { reason: msg }
                 }
             })?;
 
@@ -552,6 +560,9 @@ pub async fn rollback_secret(
         .fetch_one(&mut *conn)
         .await
         .map_err(|e| {
+            if let Some(conflict) = rotation_pending(&e, path) {
+                return conflict;
+            }
             let msg = e.to_string();
             if msg.contains("secret not found") {
                 VaultError::SecretNotFound {
@@ -564,16 +575,17 @@ pub async fn rollback_secret(
                     version: Some(target_version),
                 }
             } else {
-                rotation_pending(&e, path).unwrap_or(VaultError::Database { reason: msg })
+                VaultError::Database { reason: msg }
             }
         })?;
 
     Ok(row.get::<i32, _>("new_version") as u32)
 }
 
-/// The write was refused because a rotation of the secret is still pending:
-/// SQLSTATE 55000 from `shared.vault_settle_rotations` (migration 047). It used
-/// to surface as a duplicate-key database error.
+/// The write or rollback was refused because a rotation of the secret is still
+/// pending: SQLSTATE 55000, raised by `shared.vault_upsert_secret` and
+/// `shared.vault_rollback_secret` (migration 047). It used to surface as a
+/// duplicate-key database error.
 fn rotation_pending(e: &sqlx::Error, path: &str) -> Option<VaultError> {
     let code = e.as_database_error()?.code()?;
     (code == "55000").then(|| VaultError::Conflict {
@@ -789,6 +801,7 @@ mod tests {
         async fn rotate(
             pool: &crate::pool::DbPool,
             tid: &TenantId,
+            timeout_secs: Option<i32>,
         ) -> Result<(String, u32), VaultError> {
             let mut scope = pool.begin_tenant(tid).await.unwrap();
             let r = initiate_rotation(
@@ -799,7 +812,7 @@ mod tests {
                 "dek",
                 "test",
                 None,
-                None,
+                timeout_secs,
             )
             .await?;
             scope.commit().await.unwrap();
@@ -815,6 +828,23 @@ mod tests {
                 .unwrap_or_default();
             scope.commit().await.unwrap();
             out
+        }
+        async fn read(
+            pool: &crate::pool::DbPool,
+            tid: &TenantId,
+            version: Option<u32>,
+        ) -> (u32, String) {
+            let mut scope = pool.begin_tenant(tid).await.unwrap();
+            let meta = get_secret_metadata(scope.conn(), tid, "app/rotated")
+                .await
+                .unwrap();
+            let v = match version {
+                Some(v) => v,
+                None => latest_live_version(scope.conn(), &meta.id).await.unwrap(),
+            };
+            let sv = get_secret_version(scope.conn(), &meta.id, v).await.unwrap();
+            scope.commit().await.unwrap();
+            (sv.version, sv.ciphertext)
         }
         let expire = "UPDATE shared.secret_rotations SET expires_at = now() - interval '1 second'
                       WHERE tenant_id = $1 AND status = 'pending_activation' RETURNING 'x'";
@@ -832,7 +862,11 @@ mod tests {
         assert_eq!(sql(&pool, &tid, grace).await, "120");
 
         // A live rotation refuses writes, rollbacks and a second rotation.
-        assert_eq!(rotate(&pool, &tid).await.unwrap().1, 3);
+        // A plain read still serves the confirmed value; naming the pending
+        // version reads it.
+        assert_eq!(rotate(&pool, &tid, None).await.unwrap().1, 3);
+        assert_eq!(read(&pool, &tid, None).await, (2, "ciphertext".into()));
+        assert_eq!(read(&pool, &tid, Some(3)).await, (3, "next".into()));
         let err = write(&pool, &tid).await.unwrap_err();
         assert!(matches!(err, VaultError::Conflict { .. }), "{err:?}");
         assert_eq!(err.http_status(), 409);
@@ -842,7 +876,7 @@ mod tests {
             .unwrap_err();
         drop(scope);
         assert!(matches!(err, VaultError::Conflict { .. }), "{err:?}");
-        let err = rotate(&pool, &tid).await.unwrap_err();
+        let err = rotate(&pool, &tid, None).await.unwrap_err();
         assert!(
             matches!(err, VaultError::InvalidOperation { .. }),
             "{err:?}"
@@ -859,17 +893,24 @@ mod tests {
         assert_eq!(sql(&pool, &tid, state).await, "expired/none/0");
 
         // A rotation can start again after one expired, settle on its own
-        // expiry, and still be confirmed normally.
-        rotate(&pool, &tid).await.unwrap();
+        // expiry, and still be confirmed normally. Its window is clamped to a
+        // minute .. a week.
+        let window = "SELECT round(extract(epoch FROM expires_at - created_at))::text
+                      FROM shared.secret_rotations
+                      WHERE tenant_id = $1 AND status = 'pending_activation'";
+        rotate(&pool, &tid, Some(1)).await.unwrap();
+        assert_eq!(sql(&pool, &tid, window).await, "60");
         assert_eq!(sql(&pool, &tid, expire).await, "x");
-        let (rotation, pending) = rotate(&pool, &tid).await.unwrap();
+        let (rotation, pending) = rotate(&pool, &tid, Some(i32::MAX)).await.unwrap();
         assert_eq!(pending, 4);
+        assert_eq!(sql(&pool, &tid, window).await, "604800");
         let mut scope = pool.begin_tenant(&tid).await.unwrap();
         let (old, new, _) = confirm_rotation(scope.conn(), &tid, path, &rotation, "test")
             .await
             .unwrap();
         scope.commit().await.unwrap();
         assert_eq!((old, new), (3, 4));
+        assert_eq!(read(&pool, &tid, None).await, (4, "next".into()));
         assert_eq!(write(&pool, &tid).await.unwrap(), 5);
         assert_eq!(sql(&pool, &tid, grace).await, "120");
     }
