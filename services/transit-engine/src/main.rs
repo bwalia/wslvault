@@ -341,4 +341,25 @@ mod tests {
         assert_eq!(untrusted, "127.0.0.1");
         assert_eq!(trusted, "198.51.100.9");
     }
+
+    /// `router` serves `/ready` from the flag the readiness gate sets.
+    #[tokio::test]
+    async fn the_router_answers_ready_from_the_gate() {
+        use tower::ServiceExt as _;
+        for (ready, status) in [(false, 503), (true, 200)] {
+            let app = router(
+                AppState {
+                    key_store: Arc::new(InMemoryTransitKeyStore::new()),
+                    policy_client: PolicyClient::new("http://127.0.0.1:1".into()),
+                    audit_client: AuditClient::new("http://127.0.0.1:1".into()),
+                },
+                Arc::new(AtomicBool::new(ready)),
+            );
+            let req = axum::http::Request::get("/ready")
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let res = app.oneshot(req).await.unwrap();
+            assert_eq!(res.status().as_u16(), status, "ready = {ready}");
+        }
+    }
 }
