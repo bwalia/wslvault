@@ -287,6 +287,10 @@ impl KekStore {
     ///   entry is skipped with a warning rather than aborting the entire load.  This
     ///   allows the service to start even if a small number of persisted keys are
     ///   damaged, though operators should investigate any warnings.
+    /// - If tenant KEKs are stored but **none** unwraps, the root key is wrong (a
+    ///   bad `VAULT_ROOT_KEY`, say) and the load fails. Serving anyway would mint
+    ///   KEKs under the wrong key for every tenant touched meanwhile, and those
+    ///   tenants would stay unusable once the right key came back.
     pub async fn load_from_db(&self) -> Result<(), VaultError> {
         let pool = match &self.inner.db_pool {
             Some(p) => p,
@@ -308,6 +312,9 @@ impl KekStore {
 
         {
             let mut writer = self.inner.tenant_keks.write().await;
+            // `forget_keys` takes this lock after a seal: check under it, so a
+            // seal racing this load either stops it or clears what it cached.
+            self.ensure_unsealed().await?;
 
             for row in &tenant_kek_rows {
                 let tenant_id = match &row.tenant_id {
@@ -360,6 +367,19 @@ impl KekStore {
             }
         }
 
+        let stored = tenant_kek_rows
+            .iter()
+            .filter(|r| r.tenant_id.is_some())
+            .count();
+        if stored > 0 && kek_count == 0 {
+            return Err(VaultError::Internal {
+                reason: format!(
+                    "none of the {stored} stored tenant KEKs unwraps under this root key; \
+                     the root key (VAULT_ROOT_KEY or the unsealed key) is wrong"
+                ),
+            });
+        }
+
         info!(loaded = kek_count, "Tenant KEKs loaded from database");
 
         // ---- 2. Load DEKs -------------------------------------------------------
@@ -376,6 +396,7 @@ impl KekStore {
             // Take a read lock on the tenant KEK cache so we can unwrap DEKs.
             let kek_reader = self.inner.tenant_keks.read().await;
             let mut dek_writer = self.inner.deks.write().await;
+            self.ensure_unsealed().await?;
 
             for row in &dek_rows {
                 let tenant_id = match &row.tenant_id {
@@ -517,6 +538,9 @@ impl KekStore {
         // ponytail: one lock for every tenant's first touch; it runs once per
         // tenant per process. Per-tenant locks if onboarding bursts ever queue.
         let mut writer = self.inner.tenant_keks.write().await;
+        // `forget_keys` takes this lock after a seal, so a KEK cached below is
+        // either refused here or cleared afterwards.
+        self.ensure_unsealed().await?;
 
         // Re-check after acquiring the write lock to avoid a double-insert race.
         if let Some(entry) = writer.get(tenant_id) {
@@ -638,6 +662,16 @@ impl KekStore {
         info!("cached key material dropped after seal");
     }
 
+    /// Cache a DEK unless the vault was sealed meanwhile. `forget_keys` takes
+    /// this lock after `seal()`, so a DEK cached here is either refused or
+    /// cleared afterwards; an in-flight call can't put key material back.
+    async fn cache_dek(&self, key_id: String, entry: DekEntry) -> Result<(), VaultError> {
+        let mut deks = self.inner.deks.write().await;
+        self.ensure_unsealed().await?;
+        deks.insert(key_id, entry);
+        Ok(())
+    }
+
     /// The DEK new encryptions for this tenant should use.
     ///
     /// Reuses the tenant's current DEK until it has served
@@ -737,7 +771,7 @@ impl KekStore {
 
         debug!(tenant_id, key_id, context, "Generated and stored new DEK");
 
-        self.inner.deks.write().await.insert(key_id.clone(), entry);
+        self.cache_dek(key_id.clone(), entry).await?;
 
         // Persist the wrapped DEK to PostgreSQL if a DB pool is available.
         if let Some(pool) = &self.inner.db_pool {
@@ -892,7 +926,7 @@ impl KekStore {
         let (version, raw_dek, wrapped_dek_b64) = versions.pop().expect("non-empty");
         let superseded = versions.into_iter().map(|(_, k, _)| k).collect();
 
-        self.inner.deks.write().await.insert(
+        self.cache_dek(
             key_id.to_string(),
             DekEntry {
                 raw_dek,
@@ -902,7 +936,8 @@ impl KekStore {
                 version,
                 key_id: key_id.to_string(),
             },
-        );
+        )
+        .await?;
         Ok(true)
     }
 
@@ -1145,6 +1180,7 @@ impl KekStore {
 
         {
             let mut writer = self.inner.deks.write().await;
+            self.ensure_unsealed().await?;
             let entry = writer
                 .get_mut(key_id)
                 .ok_or_else(|| VaultError::KeyNotFound {
@@ -1699,14 +1735,17 @@ mod tests {
     }
 
     /// A store backed by the CI database, with a fresh tenant row, or `None`
-    /// when no database is configured.
+    /// when no database is configured. Once `DATABASE_URL` is set, a setup
+    /// failure fails the test instead of passing it silently.
     async fn db_store() -> Option<(KekStore, DbPool, String)> {
         let url = std::env::var("DATABASE_URL").ok()?;
         let config = wslvault_core::config::DatabaseConfig {
             url,
             ..Default::default()
         };
-        let pool = DbPool::connect(&config).await.ok()?;
+        let pool = DbPool::connect(&config)
+            .await
+            .expect("connect DATABASE_URL");
         let tenant = Uuid::now_v7();
         sqlx::query(
             "INSERT INTO system.tenants (id, slug, display_name, tier, root_key_id)
@@ -1716,10 +1755,10 @@ mod tests {
         .bind(format!("kek-test-{tenant}"))
         .execute(pool.inner())
         .await
-        .ok()?;
+        .expect("insert test tenant");
         let store = KekStore::with_db(&BASE64.encode([7u8; 32]), pool.clone())
             .await
-            .ok()?;
+            .expect("KekStore::with_db");
         Some((store, pool, tenant.to_string()))
     }
 
@@ -1741,6 +1780,33 @@ mod tests {
         assert_eq!(reloaded.len(), 2);
         assert_eq!(&*reloaded[0], &*chain[0], "current version must match");
         assert_eq!(&*reloaded[1], &*chain[1], "superseded version must match");
+    }
+
+    /// A wrong root key must stop the warm load. It used to skip every KEK
+    /// with a warning and serve, minting KEKs under the wrong key for each
+    /// tenant touched meanwhile.
+    #[tokio::test]
+    async fn a_root_key_that_unwraps_no_stored_kek_fails_the_load() {
+        let Some((store, pool, tenant)) = db_store().await else {
+            return;
+        };
+        store.get_or_create_tenant_kek(&tenant).await.unwrap();
+
+        // Every KEK the test suites store is wrapped under [7; 32].
+        let wrong = KekStore::with_db(&BASE64.encode([8u8; 32]), pool.clone())
+            .await
+            .unwrap();
+        let err = wrong
+            .load_from_db()
+            .await
+            .expect_err("wrong root key must fail");
+        assert!(err.to_string().contains("root key"), "{err}");
+        assert!(wrong.inner.tenant_keks.read().await.is_empty());
+
+        let right = KekStore::with_db(&BASE64.encode([7u8; 32]), pool)
+            .await
+            .unwrap();
+        right.load_from_db().await.expect("right root key loads");
     }
 
     /// A process that has not cached a tenant's KEK must adopt the persisted
