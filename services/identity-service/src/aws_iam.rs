@@ -130,6 +130,11 @@ pub enum AwsIamError {
 
     #[error("the signed request does not sign this server's {SERVER_ID_HEADER}")]
     ServerIdNotSigned,
+
+    /// STS could not decide: unreachable, timed out, failing (5xx) or
+    /// throttling. Nothing about the caller was established.
+    #[error("STS unavailable: {0}")]
+    StsUnavailable(String),
 }
 
 impl AwsIamManager {
@@ -200,22 +205,13 @@ impl AwsIamManager {
             request_builder = request_builder.header(key.as_str(), value.as_str());
         }
 
-        let sts_response = request_builder
-            .send()
-            .await
-            .map_err(|e| AwsIamError::StsRequestFailed(e.to_string()))?;
+        let sts_response = request_builder.send().await.map_err(transport_error)?;
 
         let status = sts_response.status().as_u16();
-        let response_text = sts_response
-            .text()
-            .await
-            .map_err(|e| AwsIamError::StsRequestFailed(format!("read response body: {e}")))?;
+        let response_text = sts_response.text().await.map_err(transport_error)?;
 
         if status != 200 {
-            return Err(AwsIamError::StsNonSuccess {
-                status,
-                body: response_text,
-            });
+            return Err(sts_refusal(status, response_text));
         }
 
         // Parse the STS XML response.
@@ -396,17 +392,65 @@ fn signs_server_id(headers: &HashMap<String, String>, expected: &str) -> bool {
     let ([value], [authorization]) = (&values[..], &authorization[..]) else {
         return false;
     };
-    // `AWS4-HMAC-SHA256 Credential=…, SignedHeaders=content-type;host;…, Signature=…`
-    let mut signed = authorization
-        .split([',', ' '])
-        .filter_map(|part| part.strip_prefix("SignedHeaders="));
     *value == expected
-        && match (signed.next(), signed.next()) {
-            (Some(names), None) => names
+        && sigv4_signed_headers(authorization).is_some_and(|names| {
+            names
                 .split(';')
-                .any(|name| name.eq_ignore_ascii_case(SERVER_ID_HEADER)),
-            _ => false,
+                .any(|name| name.eq_ignore_ascii_case(SERVER_ID_HEADER))
+        })
+}
+
+/// The `SignedHeaders` list of a SigV4 `Authorization` header:
+/// `AWS4-HMAC-SHA256 Credential=…, SignedHeaders=a;b;…, Signature=…`.
+///
+/// `None` unless the header is exactly that: the algorithm, then the three
+/// parameters, each once, separated by commas and spaces only. The header
+/// is not itself signed, so a replayer can rewrite it; read loosely (another
+/// separator, a second list, a key in another case), the list checked here
+/// could differ from the one STS verifies the signature with.
+fn sigv4_signed_headers(authorization: &str) -> Option<&str> {
+    let params = authorization.strip_prefix("AWS4-HMAC-SHA256 ")?;
+    let (mut credential, mut signed_headers, mut signature) = (None, None, None);
+    for param in params.split(',') {
+        let param = param.trim_matches(' ');
+        if param.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            return None;
         }
+        let (key, value) = param.split_once('=')?;
+        let slot = match key {
+            "Credential" => &mut credential,
+            "SignedHeaders" => &mut signed_headers,
+            "Signature" => &mut signature,
+            _ => return None,
+        };
+        if slot.replace(value).is_some() {
+            return None;
+        }
+    }
+    credential.and(signature).and(signed_headers)
+}
+
+/// A failed exchange with STS: an outage when STS could not be reached or
+/// did not answer in time; otherwise the caller's request is at fault (a
+/// header reqwest cannot send, say).
+fn transport_error(e: reqwest::Error) -> AwsIamError {
+    if e.is_connect() || e.is_timeout() {
+        AwsIamError::StsUnavailable(e.to_string())
+    } else {
+        AwsIamError::StsRequestFailed(e.to_string())
+    }
+}
+
+/// STS's answer other than 200: an outage when STS is failing (5xx) or
+/// throttling, otherwise a refusal of the caller's request.
+fn sts_refusal(status: u16, body: String) -> AwsIamError {
+    let throttled =
+        status == 400 && extract_xml_tag(&body, "Code").as_deref() == Some("Throttling");
+    if status >= 500 || throttled {
+        AwsIamError::StsUnavailable(format!("{status}: {body}"))
+    } else {
+        AwsIamError::StsNonSuccess { status, body }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -418,7 +462,7 @@ mod tests {
     use super::*;
 
     /// Nothing listens here, so a request that passes every check fails to
-    /// reach STS: `StsRequestFailed` means "accepted", and no test calls AWS.
+    /// reach STS: `StsUnavailable` means "accepted", and no test calls AWS.
     const NO_STS: &str = "https://127.0.0.1:1";
     const GET_CALLER_IDENTITY: &str = "Action=GetCallerIdentity&Version=2011-06-15";
     const FORM: &str = "application/x-www-form-urlencoded; charset=utf-8";
@@ -455,7 +499,7 @@ mod tests {
     }
 
     fn accepted(err: &AwsIamError) -> bool {
-        matches!(err, AwsIamError::StsRequestFailed(_))
+        matches!(err, AwsIamError::StsUnavailable(_))
     }
 
     #[tokio::test]
@@ -578,11 +622,169 @@ mod tests {
             ("given twice", duplicated),
             ("two SignedHeaders", two_lists),
             ("no Authorization", vec![("Content-Type", FORM), server_id]),
+            (
+                "tab, then a list after junk",
+                request(ours, LOOSE_SEPARATOR),
+            ),
+            (
+                "the real list's key in lowercase",
+                request(ours, LOWERCASE_KEY),
+            ),
+            ("a list after an unknown key", request(ours, JUNK_KEY)),
         ] {
             let err = refusal(&m, url, GET_CALLER_IDENTITY, &headers).await;
             assert!(
                 matches!(err, AwsIamError::ServerIdNotSigned),
                 "{why}: {err}"
+            );
+        }
+    }
+
+    // Each would pass a reader that looks for any `SignedHeaders=` naming the
+    // server ID, while the list STS verifies the signature with omits it.
+    const LOOSE_SEPARATOR: &str = "AWS4-HMAC-SHA256 \
+        Credential=AKIDEXAMPLE/20261216/us-east-1/sts/aws4_request,\tSignedHeaders=content-type;host;x-amz-date, \
+        Signature=abc, X SignedHeaders=x-vault-aws-iam-server-id";
+    const LOWERCASE_KEY: &str = "AWS4-HMAC-SHA256 \
+        Credential=AKIDEXAMPLE/20261216/us-east-1/sts/aws4_request, \
+        signedheaders=content-type;host;x-amz-date, \
+        SignedHeaders=x-vault-aws-iam-server-id, Signature=abc";
+    const JUNK_KEY: &str = "AWS4-HMAC-SHA256 \
+        Credential=AKIDEXAMPLE/20261216/us-east-1/sts/aws4_request, \
+        SignedHeaders=content-type;host;x-amz-date, \
+        Junk=x SignedHeaders=x-vault-aws-iam-server-id, Signature=abc";
+
+    #[test]
+    fn the_signed_headers_list_is_read_as_strictly_as_sts_reads_it() {
+        assert_eq!(
+            sigv4_signed_headers(SIGNED_WITH_SERVER_ID),
+            Some("content-type;host;x-amz-date;x-vault-aws-iam-server-id")
+        );
+        assert_eq!(
+            sigv4_signed_headers("AWS4-HMAC-SHA256 Signature=s,SignedHeaders=host,Credential=c"),
+            Some("host"),
+            "order and the space after a comma are the signer's"
+        );
+        // The list is the `SignedHeaders` value, not wherever the name appears.
+        let elsewhere = "AWS4-HMAC-SHA256 Credential=x-vault-aws-iam-server-id, \
+            SignedHeaders=content-type;host, Signature=x-vault-aws-iam-server-id";
+        assert_eq!(sigv4_signed_headers(elsewhere), Some("content-type;host"));
+        let headers = HashMap::from([
+            ("Authorization".to_string(), elsewhere.to_string()),
+            (
+                SERVER_ID_HEADER.to_string(),
+                "vault.example.com".to_string(),
+            ),
+        ]);
+        assert!(!signs_server_id(&headers, "vault.example.com"));
+
+        for authorization in [
+            LOOSE_SEPARATOR,
+            LOWERCASE_KEY,
+            JUNK_KEY,
+            "aws4-hmac-sha256 Credential=c, SignedHeaders=host, Signature=s",
+            "AWS4-ECDSA-P256-SHA256 Credential=c, SignedHeaders=host, Signature=s",
+            "AWS4-HMAC-SHA256 Credential=c, SignedHeaders=host",
+            "AWS4-HMAC-SHA256 Credential=c, Credential=c, SignedHeaders=host, Signature=s",
+            "AWS4-HMAC-SHA256 Credential=c, SignedHeaders=host, Signature=s,",
+            "AWS4-HMAC-SHA256 Credential=c, SignedHeaders=host\u{0}, Signature=s",
+            "AWS4-HMAC-SHA256 Credential=c, SignedHeaders=host, Signature",
+        ] {
+            assert_eq!(
+                sigv4_signed_headers(authorization),
+                None,
+                "{authorization:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_an_outage_is_reported_as_one() {
+        for (status, body) in [
+            (500, "<Error><Code>InternalFailure</Code></Error>"),
+            (503, ""),
+            (
+                400,
+                "<ErrorResponse><Error><Type>Sender</Type><Code>Throttling</Code>\
+                <Message>Rate exceeded</Message></Error></ErrorResponse>",
+            ),
+        ] {
+            let err = sts_refusal(status, body.into());
+            assert!(
+                matches!(err, AwsIamError::StsUnavailable(_)),
+                "{status}: {err}"
+            );
+        }
+        for (status, body) in [
+            (403, "<Error><Code>SignatureDoesNotMatch</Code></Error>"),
+            (403, "<Error><Code>InvalidClientTokenId</Code></Error>"),
+            (
+                400,
+                "<Error><Code>MissingAuthenticationToken</Code></Error>",
+            ),
+            (400, "<Error><Message>Throttling</Message></Error>"),
+        ] {
+            let err = sts_refusal(status, body.into());
+            assert!(
+                matches!(err, AwsIamError::StsNonSuccess { .. }),
+                "{status}: {err}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn sts_out_of_reach_is_an_outage_but_an_unsendable_header_is_not() {
+        let url = &format!("{NO_STS}/");
+        let err = refusal(
+            &manager(None),
+            url,
+            GET_CALLER_IDENTITY,
+            &[("Content-Type", FORM)],
+        )
+        .await;
+        assert!(
+            matches!(err, AwsIamError::StsUnavailable(_)),
+            "unreachable: {err}"
+        );
+
+        // Accepts the connection and never answers.
+        let hung = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hung_sts = format!("https://{}", hung.local_addr().unwrap());
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((conn, _)) = hung.accept().await {
+                held.push(conn);
+            }
+        });
+        let slow = AwsIamManager::new(AwsIamConfig {
+            sts_endpoint: hung_sts.clone(),
+            sts_timeout_seconds: 1,
+            ..AwsIamConfig::default()
+        })
+        .unwrap();
+        let err = refusal(
+            &slow,
+            &format!("{hung_sts}/"),
+            GET_CALLER_IDENTITY,
+            &[("Content-Type", FORM)],
+        )
+        .await;
+        assert!(
+            matches!(err, AwsIamError::StsUnavailable(_)),
+            "timed out: {err}"
+        );
+
+        for header in [("bad header", "x"), ("X-Amz-Date", "line\nbreak")] {
+            let err = refusal(
+                &manager(None),
+                url,
+                GET_CALLER_IDENTITY,
+                &[("Content-Type", FORM), header],
+            )
+            .await;
+            assert!(
+                matches!(err, AwsIamError::StsRequestFailed(_)),
+                "{header:?}: {err}"
             );
         }
     }

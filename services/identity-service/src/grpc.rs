@@ -43,6 +43,15 @@ const TOKEN_REISSUE_TTL_SECONDS: i64 = 3600;
 /// The whole answer to a refused AWS IAM or Azure login, whatever the cause.
 const AWS_IAM_REFUSED: &str = "AWS IAM authentication failed";
 const AZURE_WORKLOAD_REFUSED: &str = "Azure Workload Identity authentication failed";
+/// The answer when STS could not decide an AWS IAM login.
+const AWS_STS_UNAVAILABLE: &str = "AWS STS unavailable";
+
+/// At most the first 256 characters of `s`, for a log line: enough to
+/// diagnose a refusal, too little for a caller's value to flood the log.
+/// Log it with `?`, which also escapes control characters.
+fn clip(s: &str) -> &str {
+    s.char_indices().nth(256).map_or(s, |(i, _)| &s[..i])
+}
 
 /// Maps a `VaultError` to the closest gRPC `Status`.
 fn vault_err_to_status(err: VaultError) -> Status {
@@ -321,8 +330,9 @@ impl IdentityService for IdentityServiceImpl {
                 (principal_id, result.policies)
             }
             Method::AwsIam(aws_auth) => {
+                // Not retryable: it stays so until the service is reconfigured.
                 let manager = self.aws_iam_manager.as_ref().ok_or_else(|| {
-                    Status::unavailable("AWS IAM authentication is not configured")
+                    Status::failed_precondition("AWS IAM authentication is not configured")
                 })?;
 
                 let result = manager
@@ -335,10 +345,20 @@ impl IdentityService for IdentityServiceImpl {
                     .await
                     // Which check failed is in the log, not the answer: the
                     // detail told a caller which accounts are mapped, and
-                    // passed STS's own error body back.
+                    // passed STS's own error body back. An STS outage is
+                    // not a refusal, so clients retry and it alerts as one;
+                    // it is only reached after every local check, and the
+                    // account and role are checked only once STS answers,
+                    // so saying so tells a caller nothing it can use.
                     .map_err(|e| {
-                        warn!(error = %e, "AWS IAM login refused");
-                        Status::unauthenticated(AWS_IAM_REFUSED)
+                        let detail = e.to_string();
+                        if matches!(e, crate::aws_iam::AwsIamError::StsUnavailable(_)) {
+                            error!(error = ?clip(&detail), "AWS STS unavailable; login not decided");
+                            Status::unavailable(AWS_STS_UNAVAILABLE)
+                        } else {
+                            warn!(error = ?clip(&detail), "AWS IAM login refused");
+                            Status::unauthenticated(AWS_IAM_REFUSED)
+                        }
                     })?;
 
                 // Cross-check tenant.
@@ -386,20 +406,35 @@ impl IdentityService for IdentityServiceImpl {
             }
             Method::AzureWorkload(azure_auth) => {
                 let manager = self.azure_workload_manager.as_ref().ok_or_else(|| {
-                    Status::unavailable("Azure Workload Identity authentication is not configured")
+                    Status::failed_precondition(
+                        "Azure Workload Identity authentication is not configured",
+                    )
                 })?;
 
                 let result = manager
                     .validate(&azure_auth.jwt, &azure_auth.azure_tenant_id)
                     .await
                     // As for AWS: the detail told a caller which Azure AD
-                    // tenants are mapped.
+                    // tenants are mapped. Unlike AWS, Azure AD out of reach
+                    // is answered as a refusal too: keys are fetched only
+                    // for a mapped tenant, so any other answer would say
+                    // which tenants are mapped while Azure AD is down.
                     .map_err(|e| {
-                        warn!(
-                            azure_tenant = %azure_auth.azure_tenant_id,
-                            error = %e,
-                            "Azure Workload Identity login refused"
-                        );
+                        let (tenant, detail) = (&azure_auth.azure_tenant_id, e.to_string());
+                        use crate::azure_workload::AzureWorkloadError as E;
+                        if matches!(e, E::DiscoveryFailed(_) | E::JwksFetchFailed(_)) {
+                            error!(
+                                azure_tenant = ?clip(tenant),
+                                error = ?clip(&detail),
+                                "Azure AD unavailable; Azure Workload Identity login refused"
+                            );
+                        } else {
+                            warn!(
+                                azure_tenant = ?clip(tenant),
+                                error = ?clip(&detail),
+                                "Azure Workload Identity login refused"
+                            );
+                        }
                         Status::unauthenticated(AZURE_WORKLOAD_REFUSED)
                     })?;
 
@@ -948,7 +983,7 @@ mod tests {
             ..AzureWorkloadConfig::default()
         })
         .unwrap();
-        let svc = IdentityServiceImpl::new(
+        let configured = IdentityServiceImpl::new(
             TokenManager::new(SECRET),
             PrincipalStore::new(),
             None,
@@ -958,18 +993,19 @@ mod tests {
             None,
         );
 
-        let aws = |url: &str, body: &str| {
+        let aws_with = |url: &str, body: &str, headers: &str| {
             Method::AwsIam(crate::proto::AwsIamAuth {
                 iam_request_url: url.into(),
                 iam_request_body: base64::Engine::encode(
                     &base64::engine::general_purpose::STANDARD,
                     body,
                 ),
-                iam_request_headers: r#"{"Content-Type":"application/x-www-form-urlencoded"}"#
-                    .into(),
+                iam_request_headers: headers.into(),
                 bound_iam_role_arn: String::new(),
             })
         };
+        let form = r#"{"Content-Type":"application/x-www-form-urlencoded"}"#;
+        let aws = |url: &str, body: &str| aws_with(url, body, form);
         // Malformed, so nothing is fetched from Azure AD for the mapped tenant.
         let azure = |azure_tenant: &str| {
             Method::AzureWorkload(crate::proto::AzureWorkloadAuth {
@@ -980,36 +1016,59 @@ mod tests {
         };
         let get_caller_identity = "Action=GetCallerIdentity&Version=2011-06-15";
 
-        for (method, refused) in [
+        let refused = |message| (tonic::Code::Unauthenticated, message);
+        for (method, answer) in [
             (
                 aws("https://sts.attacker.example/", get_caller_identity),
-                AWS_IAM_REFUSED,
+                refused(AWS_IAM_REFUSED),
             ),
             (
                 aws(
                     "https://127.0.0.1:1/",
                     "Action=AssumeRole&Version=2011-06-15",
                 ),
-                AWS_IAM_REFUSED,
+                refused(AWS_IAM_REFUSED),
             ),
+            // A header that cannot be sent is the caller's fault, not an outage.
+            (
+                aws_with(
+                    "https://127.0.0.1:1/",
+                    get_caller_identity,
+                    r#"{"Content-Type":"application/x-www-form-urlencoded","bad header":"x"}"#,
+                ),
+                refused(AWS_IAM_REFUSED),
+            ),
+            // STS out of reach decided nothing: retryable, and not a refusal.
             (
                 aws("https://127.0.0.1:1/", get_caller_identity),
-                AWS_IAM_REFUSED,
+                (tonic::Code::Unavailable, AWS_STS_UNAVAILABLE),
             ),
-            (azure("unmapped"), AZURE_WORKLOAD_REFUSED),
-            (azure("mapped"), AZURE_WORKLOAD_REFUSED),
+            (azure("unmapped"), refused(AZURE_WORKLOAD_REFUSED)),
+            (azure("mapped"), refused(AZURE_WORKLOAD_REFUSED)),
         ] {
-            let err = svc
+            let err = configured
                 .authenticate(Request::new(AuthenticateRequest {
                     tenant_id: tenant.into(),
                     method: Some(method),
                 }))
                 .await
                 .unwrap_err();
-            assert_eq!(
-                (err.code(), err.message()),
-                (tonic::Code::Unauthenticated, refused)
-            );
+            assert_eq!((err.code(), err.message()), answer);
+        }
+
+        // A method that is off stays off until reconfigured: not retryable.
+        for method in [
+            aws("https://127.0.0.1:1/", get_caller_identity),
+            azure("mapped"),
+        ] {
+            let err = svc()
+                .authenticate(Request::new(AuthenticateRequest {
+                    tenant_id: tenant.into(),
+                    method: Some(method),
+                }))
+                .await
+                .unwrap_err();
+            assert_eq!(err.code(), tonic::Code::FailedPrecondition, "{err:?}");
         }
     }
 
