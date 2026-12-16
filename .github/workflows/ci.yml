@@ -394,7 +394,6 @@ jobs:
         env:
           VERSION: ${{ needs.compute-version.outputs.next_version }}
           SEED: ${{ vars.CI_SEED_RING_PROMOTER }}
-          WWW: ${{ vars.CI_PUBLISH_WWW }}
         run: |
           # Case-insensitive, matching how the job `if:` compares.
           state() { [ "$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')" = "true" ] && echo "ENABLED" || echo "off (variable is '${1:-unset}')"; }
@@ -403,37 +402,10 @@ jobs:
             echo "| Gate | Repository variable | State |"
             echo "|---|---|---|"
             echo "| Seed Ring Promoter (deploys region-a, then region-b) | CI_SEED_RING_PROMOTER | $(state "$SEED") |"
-            echo "| Publish www | CI_PUBLISH_WWW | $(state "$WWW") |"
           } >> "$GITHUB_STEP_SUMMARY"
 
-  # ─── refresh www.wslvault.org footer with the new release tag ───────
-  # pages.yml already runs on every main push (short SHA / describe). After
-  # auto-tag claims vX.Y.Z, re-dispatch so the live footer shows that tag.
-  #
-  # GATED: runs only when repository variable CI_PUBLISH_WWW is "true"
-  # (Actions compares strings case-insensitively). Unset or any other value
-  # skips it, so a release is build-only by default.
-  publish-www:
-    name: Publish www (GitHub Pages)
-    needs: [compute-version, auto-tag]
-    if: needs.auto-tag.outputs.tag_ready == 'true' && vars.CI_PUBLISH_WWW == 'true'
-    runs-on: ubuntu-latest
-    permissions:
-      actions: write
-      contents: read
-    steps:
-      - name: Dispatch pages.yml at release tag
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          TAG="${{ needs.compute-version.outputs.next_version }}"
-          echo "Dispatching pages.yml with DEPLOY_BRANCH=${TAG}"
-          gh workflow run pages.yml \
-            --repo "${{ github.repository }}" \
-            -f ENV=www \
-            -f "DEPLOY_BRANCH=${TAG}" \
-            -f DEPLOY_MODE=full
+  # www.wslvault.org is no longer published from here: www/ is a Node server on
+  # k3s1, built and released by .github/workflows/www-deploy.yml.
 
   # ─── seed Ring Promoter with the tagged version ────────────────────
   # Same pattern as jobshout: CI builds + tags, then seeds int on

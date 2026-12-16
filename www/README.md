@@ -17,41 +17,23 @@ npm run build:static     # static export into www/out
 npm run preview:static   # serve the exported site
 ```
 
-The footer shows `NEXT_PUBLIC_SITE_VERSION` (defaults to `dev` locally). Pages CI
-bakes the git tag / `git describe` / short SHA into that value.
+The footer shows `NEXT_PUBLIC_SITE_VERSION` (defaults to `dev` locally). The
+deploy workflow bakes `git describe` into it at image build time.
 
 ## Product tour
 
 The landing page embeds a silent console walkthrough (`public/feature-tour.mp4`)
 covering multi-tenancy, KV secrets, transit, MFA, regions, audit, and the
-“steal the disk” security story. Rebuild/publish via `pages.yml` on every
-merge to `main`.
-
-**Every merge/push to `main`** runs `.github/workflows/pages.yml`, which builds
-`www/` and publishes to GitHub Pages → **https://www.wslvault.org/**.
-
-The footer version tag is stamped at build time (exact git tag when HEAD is
-tagged, otherwise `git describe`, otherwise the short SHA). The same build
-writes `/version.json` for health checks.
-
-Optional Ring Promoter path: `.github/workflows/seed-www-ring-promoter.yml`
-seeds app `wslvault-www`, which can also `workflow_dispatch` `pages.yml`.
-Pages source must be **GitHub Actions**.
-
-See `deploy/ring-promoter/README.md` and
-https://rp.workstation.co.uk/?app=wslvault-www.
+“steal the disk” security story.
 
 ## Domain
 
-`www/CNAME` holds the custom domain (`www.wslvault.org`) and is copied into the
-build artifact on every deploy. DNS (Cloudflare) is already configured:
-
-- `wslvault.org` — A records to the GitHub Pages addresses (185.199.108–111.153)
-- `www.wslvault.org` — CNAME to `bwalia.github.io`
-
-GitHub Pages serves both and redirects the apex to `www`. Do not orange-cloud
-(proxy) the records through Cloudflare, or the Pages TLS certificate cannot
-issue.
+Target setup (same as daybook.co.uk): `www.wslvault.org` is a Cloudflare CNAME
+(DNS only) to the wslproxy edge (`edge.pop0.uk`), which terminates TLS and sends
+it to the prod pods as `prod-edge.wslvault.org`; the edge redirects the apex
+`wslvault.org` to `www`. Until DNS is switched, both still point at GitHub Pages
+(the old static site, no blog). `www/CNAME` is only used by the manual
+`pages.yml`.
 
 ## Blog and contact form
 
@@ -62,8 +44,35 @@ Both are scoped to one OpsAPI namespace (workspace), `wslvault`.
 
 These routes need a server: `npm run build && npm start`, or the `Dockerfile`
 (standalone output). `npm run build:static` (GitHub Pages) **fails** while they
-exist, because a static export cannot hold route handlers or ISR. Deploy `www`
-as a Node service before merging this to `main`, or `pages.yml` will break.
+exist, because a static export cannot hold route handlers or ISR, so the site
+runs as a Node server on k3s1 (next section) and `pages.yml` is manual only.
+
+### Deploy (k3s1, Ring Promoter)
+
+Same setup as daybook.co.uk. `.github/workflows/www-deploy.yml` builds
+`bwalia/wslvault-www:<sha12>` on every merge to `main` that touches `www/`, and
+seeds Ring Promoter's int ring (https://rp.workstation.co.uk/?app=wslvault-www).
+RP dispatches the workflow per ring, which helm-upgrades
+`deploy/helm/wslvault-www` and smoke-tests `/healthz`, `/`, `/blogs`, `/contact`
+and `/api/health` (`{"status":"ok","version":"<tag>","environment":"<ring>"}`).
+
+| ring | host | namespace |
+|---|---|---|
+| int | int-www.wslvault.org | wslvault-www-int |
+| test | test-www.wslvault.org | wslvault-www-test |
+| acc | acc-www.wslvault.org | wslvault-www-acc |
+| prod | www.wslvault.org (edge → `prod-edge.wslvault.org` on vps005/cloud003) | wslvault-www |
+
+One-time setup: apply `deploy/helm/wslvault-www/rings-rbac.yaml`, put the
+`wslvault-www/deployer` kubeconfig in the repo secret `KUBE_CONFIG_DATA_K3S`,
+install an ARC runner set for this repo (label `k3s-linux`, namespace
+`arc-r-wslvault`), add `deploy/ring-promoter/wslvault-www.yaml` to Ring
+Promoter, add wslproxy edge hosts/rules for each host, and in each namespace:
+
+```bash
+kubectl -n <ns> create secret generic wslvault-www \
+  --from-literal=REVALIDATE_SECRET="$(openssl rand -hex 32)"
+```
 
 Copy `.env.example` to `.env.local` (dev) or set the same variables on the server:
 

@@ -2,7 +2,7 @@
   "name": "wslvault-www",
   "version": "0.1.0",
   "private": true,
-  "description": "Marketing site for WSLVault, served on GitHub Pages at wslvault.org.",
+  "description": "Marketing site for WSLVault (www.wslvault.org), a Next.js server on k3s1.",
   "scripts": {
     "dev": "next dev",
     "build": "next build",

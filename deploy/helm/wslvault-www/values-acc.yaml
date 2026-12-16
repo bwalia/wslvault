@@ -1,0 +1,9 @@
+# acc ring: https://acc-www.wslvault.org, namespace wslvault-www-acc. Promoted by Ring
+# Promoter (app wslvault-www). One pod outside prod, so /api/revalidate clears the
+# whole ISR cache (the cache is per pod).
+replicaCount: 1
+environment: acc
+ingress:
+  hosts: [acc-www.wslvault.org]
+opsapi:
+  url: https://opsapi.workstation.co.uk

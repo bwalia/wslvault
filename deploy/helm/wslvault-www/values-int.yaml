@@ -1,0 +1,9 @@
+# int ring: https://int-www.wslvault.org, namespace wslvault-www-int. Promoted by Ring
+# Promoter (app wslvault-www). One pod outside prod, so /api/revalidate clears the
+# whole ISR cache (the cache is per pod).
+replicaCount: 1
+environment: int
+ingress:
+  hosts: [int-www.wslvault.org]
+opsapi:
+  url: https://int-opsapi.workstation.co.uk
