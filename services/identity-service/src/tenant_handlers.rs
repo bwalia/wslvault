@@ -1127,9 +1127,10 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::NO_CONTENT);
     }
 
-    /// Deleting the tenant that holds a superuser key would lock every
-    /// superuser out, in every region, and nothing restores a deleted tenant.
-    /// Refused with 409 until the key is revoked. Needs DATABASE_URL.
+    /// Deleting the tenant that holds a superuser key would disable that key,
+    /// in every region, and nothing restores a deleted tenant. Refused with 409
+    /// until the key is revoked; an expired one does not count. Needs
+    /// DATABASE_URL.
     #[tokio::test]
     async fn a_tenant_holding_a_superuser_key_is_not_deleted() {
         let Ok(url) = std::env::var("DATABASE_URL") else {
@@ -1164,8 +1165,19 @@ mod tests {
             mfa_required: superuser,
         };
         let root = keys.create_key(key("root", true), "op").await.unwrap();
-        // An ordinary key does not hold the delete back.
+        // An ordinary key does not hold the delete back, nor does an expired
+        // superuser key.
         keys.create_key(key("plain", false), "op").await.unwrap();
+        let expired = keys.create_key(key("expired", true), "op").await.unwrap();
+        let mut expire = pool.begin_cross_tenant("test setup").await.unwrap();
+        sqlx::query(
+            "UPDATE shared.api_keys SET expires_at = now() - interval '1 minute' WHERE id = $1",
+        )
+        .bind(expired.id)
+        .execute(expire.conn())
+        .await
+        .unwrap();
+        expire.commit().await.unwrap();
 
         let store = TenantStoreState {
             inner: TenantStoreInner::Database(pool.clone()),

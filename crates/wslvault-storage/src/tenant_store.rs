@@ -174,7 +174,11 @@ pub async fn soft_delete_tenant(pool: &DbPool, tenant_id: &TenantId) -> Result<(
     // Its superuser keys would stop working with it, in every region, and
     // nothing restores a deleted tenant. If they are the platform's only
     // ones, no one could administer it again. The caller revokes them first.
-    // Checked after the update, which holds the tenant's row.
+    // This sees every key committed before it runs. It does not stop one
+    // created concurrently: the update's row lock (FOR NO KEY UPDATE) does not
+    // conflict with the FOR KEY SHARE an api_keys insert's foreign key takes,
+    // and `create_key` reads the tenant without a lock. Closing that needs a
+    // `FOR SHARE` on the tenant row inside the create's transaction.
     let holds_superuser: bool = sqlx::query_scalar(
         "SELECT EXISTS (
              SELECT 1 FROM shared.api_keys
@@ -189,9 +193,9 @@ pub async fn soft_delete_tenant(pool: &DbPool, tenant_id: &TenantId) -> Result<(
     })?;
     if holds_superuser {
         return Err(VaultError::InvalidOperation {
-            reason: "this tenant holds an active superuser API key; deleting it would lock \
-                     every superuser out, and a deleted tenant cannot be restored. Revoke its \
-                     superuser keys first"
+            reason: "this tenant holds an active superuser API key, which deleting the \
+                     tenant would disable in every region, and a deleted tenant cannot be \
+                     restored. Revoke its superuser keys first"
                 .into(),
         });
     }

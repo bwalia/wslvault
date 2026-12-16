@@ -119,7 +119,7 @@ Helm's `HTTP_PORT`/`GRPC_PORT` env vars are **ignored** by the binaries. Each bi
    - `validate_aud=false`.
    - Then the revocation list (`system.revoked_tokens`, SHA-256 of the token) is checked, fail-closed, **but only if** the service called `revocation_store::install_auth_revocation_checker`. Every service with a database installs it (region-health once its pool connects); a new service must too.
    - The same query refuses a token whose `tenant_id` claim names no live tenant (deleted, missing, or not a UUID), so deleting a tenant cuts off every one of its tokens on the next request, in each region once the deletion reaches it. Header-tier identities (above) skip this check and the revocation list. The deletion (local or replicated) also retires the tenant's signing keys, and the JWKS and `by_kid` never serve a deleted tenant's keys. That reaches agent-proxy, the one token verifier with no database, within the JWKS times above; its broker also keeps brokered secret values for up to 60 s (`VAULT_AGENT_PROXY_SECRET_TTL_SECS`).
-   - Deleting a tenant that holds an active superuser API key is refused (409): it would lock every superuser out, and a deleted tenant cannot be restored.
+   - Deleting a tenant that holds an active superuser API key is refused (409): it would disable those keys in every region (and lock every superuser out if they are the platform's only ones), and a deleted tenant cannot be restored. A superuser key created while the delete runs is not seen.
 
 ### Internal gRPC (`crates/wslvault-core/src/grpc_auth.rs`)
 
