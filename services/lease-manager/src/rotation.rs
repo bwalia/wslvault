@@ -28,7 +28,7 @@
 //!
 //! A webhook is tried once per sweep. One that fails is tried again after
 //! twice the sweep interval, then four times, and so on, up to
-//! `ROTATION_RENOTIFY_SECS` (054). A sweep sends at most
+//! `ROTATION_RENOTIFY_SECS` (053). A sweep sends at most
 //! [`PER_TENANT_PER_SWEEP`] reminders per tenant, every tenant's first before
 //! anyone's second, [`WEBHOOK_CONCURRENCY`] at a time: a tenant whose webhooks
 //! hang delays the others by about one timeout per round, not one per webhook.
@@ -217,7 +217,7 @@ fn spawn_rotation_sweep(
     })
 }
 
-/// Sweep query for secrets due for a rotation reminder (migrations 050, 054).
+/// Sweep query for secrets due for a rotation reminder (migrations 050, 053).
 ///
 /// A deleted tenant's secrets are not reminded, nor a secret whose every
 /// version is deleted or destroyed (a soft-deleted secret: `shared.secrets`
@@ -301,7 +301,7 @@ async fn fetch_due_secrets(
 
 /// Record how a secret's reminder went, in its own short cross-tenant scope:
 /// delivered, so the next sweep does not send it again, or failed, which
-/// backs the next try off (054).
+/// backs the next try off (053).
 ///
 /// Cross-tenant for the same reason the sweep query is: this runs on a timer,
 /// not on behalf of a tenant. Kept as its own transaction so the webhook call
