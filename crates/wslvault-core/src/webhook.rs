@@ -15,8 +15,13 @@ use reqwest::Url;
 /// The longest webhook URL accepted, in bytes.
 pub const MAX_WEBHOOK_URL_LEN: usize = 2048;
 
-/// Check a webhook URL: https, a host, no user name or password, at most
-/// [`MAX_WEBHOOK_URL_LEN`] bytes, and no literal address that is not public.
+/// Check a webhook URL: https, a host, port 443 (stated or not), no user name
+/// or password, at most [`MAX_WEBHOOK_URL_LEN`] bytes, and no literal address
+/// that is not public.
+///
+/// Only 443, because the cluster lets the lease-manager out on 443 alone (the
+/// chart's webhook egress rule): a URL on another port would be accepted and
+/// then fail on every try.
 ///
 /// A host name is not resolved here: what it resolves to can change. The
 /// caller checks the addresses when it connects.
@@ -30,6 +35,10 @@ pub fn check_webhook_url(raw: &str) -> Result<Url, String> {
     }
     if !url.username().is_empty() || url.password().is_some() {
         return Err("must not carry a user name or password".into());
+    }
+    // `port()` is None for https's own, 443, whether stated or not.
+    if let Some(port) = url.port() {
+        return Err(format!("names port {port}: webhooks are sent to 443 only"));
     }
     let Some(host) = url.host_str() else {
         return Err("has no host".into());
@@ -58,6 +67,8 @@ pub fn is_public(ip: IpAddr) -> bool {
     }
 }
 
+// The chart's lease-manager webhook egress rule excepts the same ranges
+// (templates/networkpolicies.yaml): keep the two in step.
 fn is_public_v4(ip: Ipv4Addr) -> bool {
     match ip.octets() {
         [0, ..] => false,             // "this network", 0.0.0.0
@@ -100,10 +111,10 @@ fn is_public_v6(ip: Ipv6Addr) -> bool {
 mod tests {
     use super::*;
 
-    #[test]
-    fn only_public_addresses_are_public() {
-        #[rustfmt::skip]
-        let cases = [
+    /// Addresses and whether they are public: one in each refused range, and
+    /// those at its edges.
+    #[rustfmt::skip]
+    const CASES: &[(&str, bool)] = &[
             // IPv4
             ("8.8.8.8", true), ("1.1.1.1", true), ("100.63.255.255", true),
             ("100.128.0.0", true), ("172.15.255.255", true), ("172.32.0.0", true),
@@ -129,8 +140,11 @@ mod tests {
             ("fd00:ec2::254", false), ("fe80::1", false), ("febf::1", false),
             ("fec0::1", false), ("ff02::1", false), ("100::1", false),
             ("4000::1", false), ("1fff::1", false),
-        ];
-        for (ip, public) in cases {
+    ];
+
+    #[test]
+    fn only_public_addresses_are_public() {
+        for &(ip, public) in CASES {
             assert_eq!(is_public(ip.parse().unwrap()), public, "{ip}");
         }
     }
@@ -139,7 +153,7 @@ mod tests {
     fn only_https_urls_to_a_public_host_are_accepted() {
         let ok = [
             "https://example.com/hooks/rotate",
-            "https://hooks.example.com:8443/x?y=1",
+            "https://hooks.example.com:443/x?y=1",
             "https://8.8.8.8/hook",
             "https://[2606:4700::1111]/hook",
         ];
@@ -163,6 +177,11 @@ mod tests {
             "https://user@example.com/hook",
             "https://user:pw@example.com/hook",
             "https://:pw@example.com/hook",
+            "https://hooks.example.com:8443/x?y=1",
+            "https://example.com:80/hook",
+            "https://example.com:0/hook",
+            "https://8.8.8.8:8443/hook",
+            "https://[2606:4700::1111]:4443/hook",
             "https://127.0.0.1/hook",
             "https://0x7f.1/hook",
             "https://2130706433/hook",
@@ -178,5 +197,43 @@ mod tests {
             assert!(check_webhook_url(url).is_err(), "{url}");
         }
         assert!(check_webhook_url(&format!("{longest}a")).is_err());
+    }
+
+    /// The chart's lease-manager webhook egress rule excepts the IPv4
+    /// addresses `is_public` refuses, and no others: each excepted range's
+    /// edges and the addresses just past them, and every IPv4 address in
+    /// [`CASES`], are excepted exactly when refused.
+    #[test]
+    fn the_egress_rule_excepts_what_is_not_public() {
+        let chart = include_str!("../../../deploy/helm/wslvault/templates/networkpolicies.yaml");
+        let parts: Vec<&str> = chart.split("-lease-manager-webhook-egress").collect();
+        assert_eq!(parts.len(), 2, "the rule is not in the chart");
+        let except: Vec<(u32, u32)> = parts[1]
+            .split("ports:")
+            .next()
+            .unwrap()
+            .lines()
+            .filter_map(|l| l.trim().strip_prefix("- ")?.split_whitespace().next())
+            .filter_map(|cidr| cidr.split_once('/'))
+            .map(|(ip, len)| {
+                let ip: Ipv4Addr = ip.parse().unwrap();
+                let mask = u32::MAX.checked_shl(32 - len.parse::<u32>().unwrap());
+                (u32::from(ip), mask.unwrap_or(0))
+            })
+            .collect();
+        assert!(except.len() > 10, "{except:?}");
+        let mut probes: Vec<u32> = CASES
+            .iter()
+            .filter_map(|(ip, _)| ip.parse::<Ipv4Addr>().ok().map(u32::from))
+            .collect();
+        for &(net, mask) in &except {
+            let last = net | !mask;
+            probes.extend([net, last, net.wrapping_sub(1), last.wrapping_add(1)]);
+        }
+        for ip in probes {
+            let excepted = except.iter().any(|&(net, mask)| ip & mask == net);
+            let ip = Ipv4Addr::from(ip);
+            assert_eq!(excepted, !is_public_v4(ip), "{ip}");
+        }
     }
 }

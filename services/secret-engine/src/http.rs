@@ -1465,6 +1465,7 @@ pub async fn list_secrets(
 pub struct InitiateRotationBody {
     /// Base64-encoded plaintext for the new (pending) version.
     pub data: String,
+    /// Held to the same rules as a rotation schedule's webhook URL.
     #[serde(default)]
     pub webhook_url: Option<String>,
     /// Rotation confirmation timeout in seconds (default 86400 = 24 h), within
@@ -2091,7 +2092,9 @@ pub const ROTATION_INTERVAL_SECS: std::ops::RangeInclusive<i64> = 3600..=10 * 36
 pub struct RotationScheduleBody {
     /// How often the secret must be rotated, within [`ROTATION_INTERVAL_SECS`].
     pub interval_seconds: i64,
-    /// Where the lease-manager POSTs the reminder once the secret is due.
+    /// Where the lease-manager POSTs the reminder once the secret is due:
+    /// https on port 443 to a public host, with no user name or password
+    /// (`wslvault_core::webhook::check_webhook_url`).
     pub webhook_url: String,
 }
 
@@ -2123,7 +2126,8 @@ fn check_rotation_schedule(body: &RotationScheduleBody) -> Result<i32, VaultErro
     Ok(body.interval_seconds as i32)
 }
 
-/// A webhook URL a tenant gives: https to a public host (`wslvault_core::webhook`).
+/// A webhook URL a tenant gives: https on 443 to a public host
+/// (`wslvault_core::webhook`).
 fn check_webhook(url: &str) -> Result<(), VaultError> {
     wslvault_core::webhook::check_webhook_url(url)
         .map(drop)
@@ -2966,7 +2970,8 @@ mod rotation_schedule_tests {
     }
 
     /// An interval out of bounds, or a webhook URL that is not https, carries
-    /// a password or names a private address, is a 400 naming the field.
+    /// a password, names a private address or a port but 443, is a 400
+    /// naming the field.
     #[tokio::test]
     async fn an_unsafe_schedule_is_refused() {
         let _g = auth_tests::ENV_LOCK
@@ -2994,6 +2999,10 @@ mod rotation_schedule_tests {
                 "webhook_url",
             ),
             (schedule(3600, "https://[::1]/hook"), "webhook_url"),
+            (
+                schedule(3600, "https://example.com:8443/hook"),
+                "webhook_url",
+            ),
         ] {
             let (status, json) = call(&router, "PUT", "app/db", "acme", body).await;
             answers.push((status, json["message"].to_string(), field));
