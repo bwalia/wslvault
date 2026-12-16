@@ -18,6 +18,7 @@
 #   ./scripts/wslvault-mesh-keys.sh copy-from <source-namespace>
 #   ./scripts/wslvault-mesh-keys.sh db-secret <namespace> [--generate]
 #   ./scripts/wslvault-mesh-keys.sh verify
+#   ./scripts/wslvault-mesh-keys.sh internal-token <namespace> <step>
 #
 #   db-secret   Create the region's PostgreSQL credentials Secret
 #               (wslvault-db-auth), OUTSIDE the chart's lifecycle. By default
@@ -38,6 +39,12 @@
 #   copy-from   Copy one region's mesh Secret into the others (this is how a
 #               new region joins a live mesh).
 #   verify      Check that every region holds byte-identical material.
+#   internal-token
+#               Switch on or rotate one region's internal gRPC token. <step> is
+#               enable, rotate-begin, rotate-swap or rotate-end. After each
+#               step every pod restarts, and the next step waits for that:
+#               deploy/gitops/README.md, "Internal service token". The token
+#               is per region, not mesh material.
 #
 # Env:
 #   KUBECONFIG   as usual
@@ -60,17 +67,20 @@ apply_secret() {
   kubectl create namespace "$ns" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
 
   # `kubectl apply` of a generated Secret replaces `data` wholesale, so any key
-  # not named below is silently dropped. These two are not mesh material — they
-  # are deployment config the chart reads out of the same Secret because
+  # not named below is silently dropped. These are not mesh material — they
+  # are per-region config the chart reads out of the same Secret because
   # secrets.existingSecret redirects every lookup here — so carry forward
-  # whatever the namespace already holds, or take a first value from the
-  # environment. Without this, re-running the script switched off invitation
-  # email and the bootstrap admin token.
-  local smtp admin
-  smtp="${SMTP_PASSWORD:-$(kubectl -n "$ns" get secret "$SECRET_NAME" -o jsonpath='{.data.smtp-password}' 2>/dev/null | base64 -d || true)}"
-  admin="${VAULT_ADMIN_TOKEN:-$(kubectl -n "$ns" get secret "$SECRET_NAME" -o jsonpath='{.data.admin-token}' 2>/dev/null | base64 -d || true)}"
+  # whatever the namespace already holds (smtp and admin can take a first
+  # value from the environment). Without this, re-running the script switched
+  # off invitation email and the bootstrap admin token, and would drop the
+  # internal token, which once enforced stops every internal gRPC call.
+  local smtp admin itok itok2
+  smtp="${SMTP_PASSWORD:-$(current "$ns" smtp-password)}"
+  admin="${VAULT_ADMIN_TOKEN:-$(current "$ns" admin-token)}"
+  itok="$(current "$ns" internal-token)"
+  itok2="$(current "$ns" internal-token-secondary)"
 
-  # Empty is written rather than omitted: the chart marks both keys
+  # Empty is written rather than omitted: the chart marks these keys
   # `optional: true` and the services treat blank as unset, so an empty value
   # behaves exactly like an absent one and keeps this a single code path.
   kubectl -n "$ns" create secret generic "$SECRET_NAME" \
@@ -81,7 +91,14 @@ apply_secret() {
     --from-literal=audit-signing-key="$audit" \
     --from-literal=smtp-password="$smtp" \
     --from-literal=admin-token="$admin" \
+    --from-literal=internal-token="$itok" \
+    --from-literal=internal-token-secondary="$itok2" \
     --dry-run=client -o yaml | kubectl apply $DRY_RUN -f -
+}
+
+# One key of the namespace's mesh Secret, decoded; empty when absent.
+current() {
+  kubectl -n "$1" get secret "$SECRET_NAME" -o jsonpath="{.data.$2}" 2>/dev/null | base64 -d || true
 }
 
 cmd_adopt() {
@@ -234,6 +251,77 @@ cmd_db_secret() {
   fi
 }
 
+# Services accept internal-token or internal-token-secondary and send only
+# internal-token. Pods read both when they start, so a step is safe only once
+# every pod has restarted since the previous step: then any two pods, old or
+# new, share a token one sends and the other accepts.
+cmd_internal_token() {
+  local ns="${1:-}" step="${2:-}"
+  [ -n "$ns" ] && [ -n "$step" ] \
+    || die "usage: $0 internal-token <namespace> enable|rotate-begin|rotate-swap|rotate-end"
+  kubectl -n "$ns" get secret "$SECRET_NAME" >/dev/null 2>&1 \
+    || die "$SECRET_NAME not found in namespace $ns"
+
+  # What the running deployments do with the token, one word per container.
+  # Empty: a release from before the secondary token and the enforce switch,
+  # where a restart with a token set would make the first new pods refuse the
+  # old ones.
+  local enforce
+  enforce="$(kubectl -n "$ns" get deploy \
+    -o jsonpath='{.items[*].spec.template.spec.containers[*].env[?(@.name=="VAULT_INTERNAL_TOKEN_ENFORCE")].value}' 2>/dev/null || true)"
+  [ -n "$enforce" ] || die "no deployment in $ns sets VAULT_INTERNAL_TOKEN_ENFORCE.
+       Deploy a release with internalAuth support to $ns first."
+
+  local cur sec patch next
+  cur="$(current "$ns" internal-token)"
+  sec="$(current "$ns" internal-token-secondary)"
+  b64() { printf %s "$1" | base64 | tr -d '\n'; }
+
+  case "$step" in
+    enable)
+      # As the services read it: anything but false or 0 enforces.
+      local v
+      for v in $enforce; do
+        case "$(printf %s "$v" | tr 'A-Z' 'a-z')" in
+          false|0) ;;
+          *) die "a deployment in $ns enforces the token (VAULT_INTERNAL_TOKEN_ENFORCE=$v).
+       Pods that restart with it would refuse the calls of pods that have not.
+       Deploy $ns with internalAuth.enforce: false first." ;;
+        esac
+      done
+      [ -z "$cur" ] || die "$ns already has an internal token. To replace it: rotate-begin"
+      [ -z "$sec" ] || die "$ns has internal-token-secondary but no internal-token; fix it by hand"
+      patch="{\"data\":{\"internal-token\":\"$(b64 "$(openssl rand -hex 32)")\"}}"
+      next="Then, once wslvault_internal_calls_unverified_total stays flat, deploy with
+  internalAuth.enforce: true (the region values hold false until then)." ;;
+    rotate-begin)
+      [ -n "$cur" ] || die "$ns has no internal token to rotate. To set one: enable"
+      [ -z "$sec" ] || die "a rotation is already under way in $ns. Next: rotate-swap"
+      patch="{\"data\":{\"internal-token-secondary\":\"$(b64 "$(openssl rand -hex 32)")\"}}"
+      next="Then: $0 internal-token $ns rotate-swap" ;;
+    rotate-swap)
+      [ -n "$cur" ] && [ -n "$sec" ] || die "no rotation under way in $ns. First: rotate-begin"
+      patch="{\"data\":{\"internal-token\":\"$(b64 "$sec")\",\"internal-token-secondary\":\"$(b64 "$cur")\"}}"
+      next="Then: $0 internal-token $ns rotate-end" ;;
+    rotate-end)
+      [ -n "$sec" ] || die "no rotation under way in $ns"
+      [ -n "$cur" ] || die "$ns has internal-token-secondary but no internal-token; fix it by hand"
+      patch='{"data":{"internal-token-secondary":null}}'
+      next="The rotation is complete once every pod has restarted." ;;
+    *) die "unknown step '$step': enable, rotate-begin, rotate-swap or rotate-end" ;;
+  esac
+
+  kubectl -n "$ns" patch secret "$SECRET_NAME" --type merge -p "$patch" >/dev/null
+  note "$step done in $ns"
+  # Pods read the token only when they start.
+  printf '  Next: restart every pod, and wait until all have restarted:\n'
+  printf '    kubectl -n %s rollout restart deployment\n' "$ns"
+  printf '    for d in $(kubectl -n %s get deploy -o name); do\n' "$ns"
+  printf '      kubectl -n %s rollout status "$d" --timeout=10m; done\n' "$ns"
+  printf '  %s\n' "$next"
+  printf '  Do not run another step in %s before every pod has restarted.\n' "$ns"
+}
+
 cmd_verify() {
   note "comparing key material across regions"
   local ref="" refns="" rc=0
@@ -270,5 +358,6 @@ case "${1:-}" in
   create)     shift; [ "${1:-}" = "--dry-run" ] && DRY_RUN="--dry-run=client"; cmd_create ;;
   copy-from)  shift; cmd_copy_from "${1:-}" ;;
   verify)     cmd_verify ;;
-  *) sed -n '2,30p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
+  internal-token) shift; cmd_internal_token "${1:-}" "${2:-}" ;;
+  *) sed -n '/^set -euo/q;2,$p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
 esac

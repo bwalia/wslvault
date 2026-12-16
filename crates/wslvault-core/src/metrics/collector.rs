@@ -6,8 +6,8 @@
 
 use once_cell::sync::Lazy;
 use prometheus::{
-    Encoder, HistogramOpts, HistogramVec, IntCounterVec, IntGauge, IntGaugeVec, Opts, Registry,
-    TextEncoder,
+    Encoder, HistogramOpts, HistogramVec, IntCounter, IntCounterVec, IntGauge, IntGaugeVec, Opts,
+    Registry, TextEncoder,
 };
 
 /// Global metrics registry shared by all components in the process.
@@ -42,6 +42,8 @@ pub static REGISTRY: Lazy<Registry> = Lazy::new(|| {
     r.register(Box::new(ENCRYPTION_OPERATIONS_TOTAL.clone()))
         .unwrap();
     r.register(Box::new(ENCRYPTION_DURATION.clone())).unwrap();
+    r.register(Box::new(INTERNAL_CALLS_UNVERIFIED_TOTAL.clone()))
+        .unwrap();
 
     r
 });
@@ -260,6 +262,19 @@ pub static ENCRYPTION_DURATION: Lazy<HistogramVec> = Lazy::new(|| {
         )
         .buckets(vec![0.0001, 0.0005, 0.001, 0.005, 0.01, 0.05, 0.1]),
         &["operation", "algorithm"],
+    )
+    .unwrap()
+});
+
+// ── Internal service authentication ─────────────────────────────────────────
+
+/// Internal gRPC calls whose token was missing or wrong. Refused while the
+/// token is enforced; let through while `VAULT_INTERNAL_TOKEN_ENFORCE=false`,
+/// which is how a rollout confirms every caller sends it before enforcing.
+pub static INTERNAL_CALLS_UNVERIFIED_TOTAL: Lazy<IntCounter> = Lazy::new(|| {
+    IntCounter::new(
+        "internal_calls_unverified_total",
+        "Internal gRPC calls without a valid internal token",
     )
     .unwrap()
 });

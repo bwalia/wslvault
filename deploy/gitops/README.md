@@ -151,4 +151,63 @@ with SMTP 535.
 namespace already holds, so re-running `adopt`/`create`/`copy-from` no longer
 wipes them; `SMTP_PASSWORD` and `VAULT_ADMIN_TOKEN` in the environment seed a
 first value. Note that `copy-from` does *not* propagate them to the joining
-region — it preserves the target's own, so set them per namespace.
+region — it preserves the target's own, so set them per namespace. The same
+holds for `internal-token` and `internal-token-secondary` (next section).
+
+## Internal service token
+
+Services authenticate their gRPC calls to each other with the `internal-token`
+key of `wslvault-mesh-keys` (`VAULT_INTERNAL_TOKEN`). While it is absent, the
+gRPC ports (crypto `Decrypt` among them) accept anything that can reach them.
+It is per region, not mesh material: gRPC never crosses regions.
+
+Pods read the token only when they start, and a server that has it refuses a
+client that doesn't yet. So it changes in steps, and each step is the same:
+
+1. Run the step in the region's namespace:
+   `./scripts/wslvault-mesh-keys.sh internal-token wslvault <step>`. It
+   refuses a step out of order, and any step before the region runs a
+   release that has `internalAuth`.
+2. Restart every pod and wait for all of them:
+
+   ```bash
+   kubectl -n wslvault rollout restart deployment
+   for d in $(kubectl -n wslvault get deploy -o name); do
+     kubectl -n wslvault rollout status "$d" --timeout=10m; done
+   ```
+
+3. Only then take the next step. Between two steps every pod, old or new,
+   shares a token that one sends and the other accepts. Skip the wait and an
+   old pod can refuse a new one's calls.
+
+Do the same in `wslvault-b`. The regions don't need to move together.
+
+**Switching it on** (once per region):
+
+1. `enable`, then restart. `internalAuth.enforce` is `false` in the region
+   values, so services now send the token but still accept calls without it
+   (the script refuses to enable while any deployment enforces).
+2. Check that every call carries it: `wslvault_internal_calls_unverified_total`
+   stops rising on the gRPC servers (crypto, identity, policy, lease, audit).
+   With Prometheus, `increase(wslvault_internal_calls_unverified_total[30m])`
+   is 0 for each of them once the restart is 30 minutes old. Without it,
+   port-forward each of those pods' port 9090 and read `/metrics` twice, a
+   while apart. A count still rising means something outside this chart calls
+   those ports; find it before step 3.
+3. Set `internalAuth.enforce: true` in the region's values file and ship it as
+   a normal values change. That deploy rolls the pods by itself.
+
+**Rotating it:**
+
+1. `rotate-begin`: adds `internal-token-secondary`, a new token that services
+   accept but don't send yet. Restart.
+2. `rotate-swap`: the new token becomes `internal-token` and the old one
+   `internal-token-secondary`, so services send the new one and still accept
+   the old. Restart.
+3. `rotate-end`: removes the old token. Restart.
+
+A Secret managed by an external secret manager instead of the script follows
+the same steps by changing the same two keys. If nobody can restart pods by
+hand there, set `internalAuth.revision` to a new value with each step, so the
+deploy rolls every pod. A token set in values (`secrets.internalToken`,
+`secrets.internalTokenSecondary`) rolls the pods by itself.

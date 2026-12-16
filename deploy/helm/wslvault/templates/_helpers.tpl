@@ -397,6 +397,40 @@ living in Git.
 {{- end }}
 {{- end }}
 
+{{- define "wslvault.internalTokenSecondarySecretKey" -}}
+{{- if .Values.secrets.existingSecret }}
+{{- .Values.secrets.existingSecretKeys.internalTokenSecondary | default "internal-token-secondary" }}
+{{- else }}
+{{- print "internal-token-secondary" }}
+{{- end }}
+{{- end }}
+
+{{/*
+The internal gRPC token's environment, for every service that makes or serves
+internal calls. Pods read a Secret only when they start, so the last variable
+exists to roll them: it changes with internalAuth.revision (bump it whenever
+the token keys in an existing Secret change) and with chart-managed token
+values. No service reads it.
+*/}}
+{{- define "wslvault.internalTokenEnv" -}}
+- name: VAULT_INTERNAL_TOKEN
+  valueFrom:
+    secretKeyRef:
+      name: {{ include "wslvault.internalTokenSecretName" . }}
+      key: {{ include "wslvault.internalTokenSecretKey" . }}
+      optional: true
+- name: VAULT_INTERNAL_TOKEN_SECONDARY
+  valueFrom:
+    secretKeyRef:
+      name: {{ include "wslvault.internalTokenSecretName" . }}
+      key: {{ include "wslvault.internalTokenSecondarySecretKey" . }}
+      optional: true
+- name: VAULT_INTERNAL_TOKEN_ENFORCE
+  value: {{ .Values.internalAuth.enforce | toString | quote }}
+- name: VAULT_INTERNAL_TOKEN_REVISION
+  value: {{ printf "%s|%s|%s" (toString .Values.internalAuth.revision) .Values.secrets.internalToken .Values.secrets.internalTokenSecondary | sha256sum | trunc 16 | quote }}
+{{- end }}
+
 {{- define "wslvault.pkiRootKeySecretName" -}}
 {{- .Values.secrets.existingSecret | default (printf "%s-pki-root-key" (include "wslvault.fullname" .)) }}
 {{- end }}

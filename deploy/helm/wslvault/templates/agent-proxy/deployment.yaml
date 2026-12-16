@@ -47,12 +47,7 @@ spec:
           env:
             # Shared token on internal gRPC calls. Optional: while the key is
             # absent the gRPC ports stay unauthenticated (the services log it).
-            - name: VAULT_INTERNAL_TOKEN
-              valueFrom:
-                secretKeyRef:
-                  name: {{ include "wslvault.internalTokenSecretName" . }}
-                  key: {{ include "wslvault.internalTokenSecretKey" . }}
-                  optional: true
+            {{- include "wslvault.internalTokenEnv" . | nindent 12 }}
             - name: VAULT_LISTEN_ADDR
               value: "0.0.0.0:{{ .Values.agentProxy.httpPort }}"
             - name: VAULT_AGENT_PROXY_ROUTES_FILE
