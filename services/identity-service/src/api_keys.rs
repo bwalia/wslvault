@@ -1962,7 +1962,7 @@ pub async fn handle_mfa_verify(
             )
                 .into_response();
         }
-        SecondFactor::LockedOut => return mfa_locked_out(pending.api_key_id),
+        SecondFactor::LockedOut(secs) => return mfa_locked_out(pending.api_key_id, secs),
     }
 
     let (token, expires_at) = match issue_for_tenant(
@@ -2007,22 +2007,35 @@ pub async fn handle_mfa_verify(
         .into_response()
 }
 
-/// 429 for a key locked out after too many wrong MFA codes.
-fn mfa_locked_out(api_key_id: Uuid) -> axum::response::Response {
-    warn!(key_id = %api_key_id, "MFA refused: key is locked out after repeated wrong codes");
+/// 429 for a key locked out after too many wrong MFA codes, for `secs` more.
+fn mfa_locked_out(api_key_id: Uuid, secs: i64) -> axum::response::Response {
+    warn!(key_id = %api_key_id, secs, "MFA refused: key is locked out after repeated wrong codes");
     (
         StatusCode::TOO_MANY_REQUESTS,
         Json(serde_json::json!({
-            "message": "too many wrong codes for this key; try again in 15 minutes"
+            "message": format!(
+                "too many wrong codes for this key; try again in {}",
+                wait_text(secs)
+            )
         })),
     )
         .into_response()
 }
 
+/// `secs`, rounded up to whole minutes, or hours past 90 minutes.
+fn wait_text(secs: i64) -> String {
+    match (secs.max(1) + 59) / 60 {
+        1 => "1 minute".to_string(),
+        m if m <= 90 => format!("{m} minutes"),
+        m => format!("{} hours", (m + 59) / 60),
+    }
+}
+
 /// An enrolment re-read under its row lock, before any code is checked.
 enum Relocked {
     Ready,
-    LockedOut,
+    /// For this many more seconds.
+    LockedOut(i64),
     /// The same enrolment, confirmed since it was read: a double-submitted
     /// confirmation, whose other half won.
     ConfirmedMeanwhile,
@@ -2039,8 +2052,8 @@ async fn relock(
     read: &wslvault_storage::mfa_store::TotpEnrolment,
 ) -> Result<Relocked, wslvault_core::VaultError> {
     use wslvault_storage::mfa_store;
-    if mfa_store::is_locked_out(conn, read.api_key_id).await? {
-        return Ok(Relocked::LockedOut);
+    if let Some(secs) = mfa_store::locked_out_for(conn, read.api_key_id).await? {
+        return Ok(Relocked::LockedOut(secs));
     }
     let now = mfa_store::find(conn, read.api_key_id).await?;
     Ok(match now {
@@ -2077,16 +2090,19 @@ fn enrolment_changed() -> axum::response::Response {
 
 /// Wrong MFA codes allowed per key before it is locked out.
 const MFA_MAX_FAILURES: i32 = 5;
-/// How long a lockout lasts. Each further wrong code renews it.
+/// How long the first lockout lasts. Each further wrong code doubles it.
 const MFA_LOCKOUT_SECS: i32 = 15 * 60;
+/// The longest lockout: one guess a day, per region.
+const MFA_MAX_LOCKOUT_SECS: i32 = 24 * 60 * 60;
 
 /// Outcome of checking a second factor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SecondFactor {
     Accepted,
     Rejected,
-    /// Too many wrong codes; refused without looking at this one.
-    LockedOut,
+    /// Too many wrong codes; refused without looking at this one, for this
+    /// many more seconds.
+    LockedOut(i64),
 }
 
 /// Check a TOTP code, falling back to a recovery code, under the per-key
@@ -2103,11 +2119,11 @@ async fn prove_second_factor(
 ) -> Result<SecondFactor, String> {
     use wslvault_storage::mfa_store;
 
-    if mfa_store::is_locked_out(conn, api_key_id)
+    if let Some(secs) = mfa_store::locked_out_for(conn, api_key_id)
         .await
         .map_err(|e| e.to_string())?
     {
-        return Ok(SecondFactor::LockedOut);
+        return Ok(SecondFactor::LockedOut(secs));
     }
 
     let now = chrono::Utc::now().timestamp();
@@ -2147,9 +2163,15 @@ async fn prove_second_factor(
             .map_err(|e| e.to_string())?;
         Ok(SecondFactor::Accepted)
     } else {
-        mfa_store::record_failed_code(conn, api_key_id, MFA_MAX_FAILURES, MFA_LOCKOUT_SECS)
-            .await
-            .map_err(|e| e.to_string())?;
+        mfa_store::record_failed_code(
+            conn,
+            api_key_id,
+            MFA_MAX_FAILURES,
+            MFA_LOCKOUT_SECS,
+            MFA_MAX_LOCKOUT_SECS,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
         Ok(SecondFactor::Rejected)
     }
 }
@@ -2461,7 +2483,7 @@ pub async fn handle_mfa_confirm(
     // oracle for anyone holding the API key.
     match relock(scope.conn(), &enrolment).await {
         Ok(Relocked::Ready) => {}
-        Ok(Relocked::LockedOut) => return mfa_locked_out(validated.key_id),
+        Ok(Relocked::LockedOut(secs)) => return mfa_locked_out(validated.key_id, secs),
         Ok(Relocked::ConfirmedMeanwhile) => return already_confirmed(),
         Ok(Relocked::Changed) => return enrolment_changed(),
         Err(e) => {
@@ -2478,6 +2500,7 @@ pub async fn handle_mfa_confirm(
             validated.key_id,
             MFA_MAX_FAILURES,
             MFA_LOCKOUT_SECS,
+            MFA_MAX_LOCKOUT_SECS,
         )
         .await;
         if let Err(e) = recorded {
@@ -2756,7 +2779,7 @@ pub async fn handle_mfa_recovery_codes(
     };
     match relock(scope.conn(), &enrolment).await {
         Ok(Relocked::Ready) => {}
-        Ok(Relocked::LockedOut) => return mfa_locked_out(validated.key_id),
+        Ok(Relocked::LockedOut(secs)) => return mfa_locked_out(validated.key_id, secs),
         Ok(Relocked::ConfirmedMeanwhile | Relocked::Changed) => return enrolment_changed(),
         Err(e) => {
             error!(error = %e, "could not read the MFA lockout");
@@ -2781,7 +2804,7 @@ pub async fn handle_mfa_recovery_codes(
 
     match verdict {
         SecondFactor::Accepted => {}
-        SecondFactor::LockedOut => return mfa_locked_out(validated.key_id),
+        SecondFactor::LockedOut(secs) => return mfa_locked_out(validated.key_id, secs),
         SecondFactor::Rejected => {
             // Commit so the failure counts toward the lockout.
             if let Err(e) = scope.commit().await {
@@ -3821,6 +3844,27 @@ mod tests {
 }
 
 #[cfg(test)]
+mod lockout_message_tests {
+    /// The 429 says how long the lock really has left, now that it is not
+    /// always 15 minutes.
+    #[test]
+    fn the_wait_is_rounded_up() {
+        for (secs, text) in [
+            (0, "1 minute"),
+            (59, "1 minute"),
+            (900, "15 minutes"),
+            (901, "16 minutes"),
+            (3600, "60 minutes"),
+            (5401, "2 hours"),
+            (57_600, "16 hours"),
+            (86_400, "24 hours"),
+        ] {
+            assert_eq!(super::wait_text(secs), text, "{secs}s");
+        }
+    }
+}
+
+#[cfg(test)]
 mod relock_tests {
     use super::{relock, Relocked};
     use wslvault_storage::mfa_store;
@@ -3898,13 +3942,14 @@ mod relock_tests {
                 key,
                 super::MFA_MAX_FAILURES,
                 super::MFA_LOCKOUT_SECS,
+                super::MFA_MAX_LOCKOUT_SECS,
             )
             .await
             .unwrap();
         }
         assert!(matches!(
             relock(&mut conn, &read).await.unwrap(),
-            Relocked::LockedOut
+            Relocked::LockedOut(_)
         ));
     }
 }

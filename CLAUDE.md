@@ -88,7 +88,7 @@ Helm's `HTTP_PORT`/`GRPC_PORT` env vars are **ignored** by the binaries. Each bi
    - Challenge TTL is 120 s and skew is ±1 step.
    - Replay is blocked by `last_used_step`.
    - There are 8 recovery codes.
-   - 5 wrong codes (TOTP or recovery, at login or at enrolment confirm) lock the key's second factor for 15 min (migration 038). `is_locked_out` takes a row lock, so parallel guesses queue.
+   - 5 wrong codes (TOTP or recovery, at login, at enrolment confirm or at recovery-code reissue) lock the key's second factor for 15 min (migration 038). Each further wrong code doubles the lock, up to 24 h. Only a correct code resets the count. The 429 says how long is left. `mfa_store::locked_out_for` takes a row lock, so parallel guesses queue.
    - The challenge store is **in-process**, so multiple replicas need session affinity.
 4. Enrolment routes (`/v1/auth/mfa/totp/{enroll,confirm,recovery-codes}`) are authorised by the pasted API key. `GET …/status` is authorised by the session token.
 5. `mfa_store::confirm` also sets `mfa_required`.
@@ -346,7 +346,7 @@ Ports 8088, 3011 and 6379 are often held by the user's **other** projects' conta
   - The first write, rollback or initiate after expiry marks the rotation `expired` and discards its pending version (047): that value is gone. So does a rotation whose candidate was deleted or destroyed, or removed or activated by a hand fix, and confirm refuses one. A candidate activated by hand without moving `current_version` still fails every write (500, duplicate key) until someone sets `current_version`.
   - API keys (045): the key's own fields are last-write-wins on `updated_at`, the time of the last edit of those fields. Revocation, `mfa_required`, `is_superuser` and the enrolment only move one way: a peer never undoes them. Only confirmed enrolments replicate (a pending one is confirmed where it was started), and between two confirmed ones the first confirmed wins, logged as an error. So an authenticator removed, or a key demoted, by hand in one region comes back with the next event for that key from a peer. Do it in every region at once, with replication stopped, or revoke the key and mint a new one. Nothing in the product removes an authenticator (`mfa_store::delete` has no caller) or demotes a key. These guarantees hold only between regions running 045: a 042 peer's events are ordered by when they were written, and its recovery codes only fill an empty set, so don't regenerate codes until every region runs 045.
   - A peer's key whose name (or new name) an active key already holds here is renamed `<name>-<first 8 chars of its id>` here, and takes its name back with a later event for the key once the name is free.
-  - MFA `last_used_step` is per region, so a TOTP code can be replayed once in the other region within its window.
+  - MFA `last_used_step` is per region, so a TOTP code can be replayed once in the other region within its window. So are the wrong-code count and lockout: each region gives its own 5 guesses and then its own doubling locks.
 - **Secret rotation reminders** (050): the lease-manager sweep reminds a `ROTATION_REQUIRED` secret when `next_rotation_at` passes, then every `ROTATION_RENOTIFY_SECS` (a day) until a rotation is under way. Nothing in the API sets `secret_type = ROTATION_REQUIRED`, `next_rotation_at` or `shared.secrets.webhook_url` yet, so the sweep acts only on rows configured by hand in SQL.
 - **`cargo audit`** still fails:
   - fixes need major upgrades: zip 2→9, kube-client 0.98→4.2/5.2, crypto-bigint 0.5→0.7, libsqlite3-sys;
