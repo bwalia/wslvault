@@ -19,9 +19,11 @@
 --   Each function that adds a version (write, rollback, initiate) first
 --   settles the secret's rotations with vault_settle_rotations:
 --   - A rotation past its expires_at is marked 'expired', and so is one whose
---     candidate is no longer a pending row (a hand fix on 046 removed or
---     activated it): confirming that one would move current_version backwards.
---     confirm refuses such a rotation too.
+--     candidate is no longer a live pending row (deleted, destroyed, or
+--     removed or activated by a hand fix on 046): confirming that one would
+--     move current_version backwards or serve a deleted value. confirm
+--     refuses such a rotation too, and takes the secret's lock first, as
+--     every write, delete and destroy does.
 --   - Every pending version above current_version that no live rotation holds
 --     is discarded: an expired rotation's candidate, or one orphaned by a hand
 --     fix. Its value is gone. It is not kept because version numbers must stay
@@ -51,9 +53,9 @@
 -- holds, and refuse (SQLSTATE 55000) if a rotation is still pending. Callers
 -- hold the secret's row lock.
 --
--- A rotation that another transaction is confirming right now is locked: it is
--- skipped rather than waited on, and so counts as pending. Waiting would
--- deadlock, because confirm locks the rotation before the secret.
+-- Confirm, like every caller, takes the secret's lock first, so no rotation
+-- of this secret is locked here. If one ever is, it is skipped rather than
+-- waited on, and so counts as pending: waiting could deadlock.
 CREATE OR REPLACE FUNCTION shared.vault_settle_rotations(p_secret_id UUID, p_path TEXT)
 RETURNS VOID AS $$
 DECLARE
@@ -70,7 +72,8 @@ BEGIN
                    SELECT 1 FROM shared.secret_versions sv
                    WHERE sv.secret_id = r.secret_id
                      AND sv.version = r.new_version
-                     AND sv.status = 'pending'))
+                     AND sv.status = 'pending'
+                     AND sv.deleted_at IS NULL))
         FOR UPDATE SKIP LOCKED
     ), expired AS (
         UPDATE shared.secret_rotations r
@@ -232,7 +235,8 @@ WITH stale AS (
           SELECT 1 FROM shared.secret_versions sv
           WHERE sv.secret_id = r.secret_id
             AND sv.version = r.new_version
-            AND sv.status = 'pending')
+            AND sv.status = 'pending'
+            AND sv.deleted_at IS NULL)
     RETURNING r.id, r.secret_id
 )
 UPDATE shared.secrets s
@@ -383,7 +387,8 @@ BEGIN
 END;
 $$ LANGUAGE plpgsql;
 
--- 010's confirm, refusing a rotation whose candidate is no longer pending.
+-- 010's confirm, taking the secret's lock first and refusing a rotation whose
+-- candidate is no longer a live pending row.
 CREATE OR REPLACE FUNCTION shared.vault_confirm_rotation(
     p_rotation_id   UUID,
     p_confirmed_by  TEXT
@@ -399,6 +404,14 @@ DECLARE
     v_grace_secs    INTEGER;
     v_grace_end     TIMESTAMPTZ;
 BEGIN
+    -- The secret first, as writes, deletes and destroys lock it: taking the
+    -- rotation's and its versions' locks first could deadlock with them.
+    PERFORM 1
+    FROM shared.secrets s
+    JOIN shared.secret_rotations sr ON sr.secret_id = s.id
+    WHERE sr.id = p_rotation_id
+    FOR NO KEY UPDATE OF s;
+
     -- Lock and validate the rotation record. Columns are alias-qualified
     -- because the RETURNS TABLE output names old_version/new_version would
     -- otherwise make the references ambiguous.
@@ -408,13 +421,15 @@ BEGIN
     WHERE sr.id = p_rotation_id
       AND sr.status = 'pending_activation'
       AND sr.expires_at > now()
-      -- Its candidate must still be the pending row it added: one removed or
-      -- activated by hand would move current_version backwards.
+      -- Its candidate must still be the live pending row it added: one
+      -- removed or activated by hand would move current_version backwards,
+      -- and a deleted one would be served here but not at a peer.
       AND EXISTS (
           SELECT 1 FROM shared.secret_versions sv
           WHERE sv.secret_id = sr.secret_id
             AND sv.version = sr.new_version
-            AND sv.status = 'pending')
+            AND sv.status = 'pending'
+            AND sv.deleted_at IS NULL)
     FOR UPDATE;
 
     IF NOT FOUND THEN

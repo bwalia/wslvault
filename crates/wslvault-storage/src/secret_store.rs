@@ -48,6 +48,29 @@ fn engine_str(e: &SecretEngine) -> &'static str {
     }
 }
 
+/// Take the secret's row lock, as every write, rollback and rotation does
+/// first. An operation that names version numbers takes it before choosing
+/// them: the lock orders it against a write that reuses an expired
+/// candidate's number, and the transaction id it assigns orders the two
+/// events the same way at every peer. A missing secret takes no lock.
+pub async fn lock_secret(
+    conn: &mut PgConnection,
+    tenant_id: &TenantId,
+    path: &str,
+) -> Result<(), VaultError> {
+    sqlx::query(
+        "SELECT 1 FROM shared.secrets WHERE tenant_id = $1 AND path = $2 FOR NO KEY UPDATE",
+    )
+    .bind(tenant_id.as_uuid())
+    .bind(path)
+    .execute(&mut *conn)
+    .await
+    .map_err(|e| VaultError::Database {
+        reason: e.to_string(),
+    })?;
+    Ok(())
+}
+
 /// Retrieve secret metadata by tenant + path.
 pub async fn get_secret_metadata(
     conn: &mut PgConnection,
@@ -1003,18 +1026,17 @@ mod tests {
         assert_eq!(write(&pool, &tid).await.unwrap(), 10);
         assert_eq!(read(&pool, &tid, Some(9)).await, (9, "nine".into()));
 
-        // Settling skips a rotation that another transaction holds, as confirm
-        // does, rather than wait on it: confirm locks the rotation before the
-        // secret, so waiting could deadlock. It counts as pending meanwhile.
+        // Settling skips a rotation that something else holds rather than
+        // wait on it, which could deadlock. It counts as pending meanwhile.
         assert_eq!(rotate(&pool, &tid, None).await.unwrap().1, 11);
         assert_eq!(sql(&pool, &tid, expire).await, "x");
-        let mut confirming = pool.begin_tenant(&tid).await.unwrap();
+        let mut holding = pool.begin_tenant(&tid).await.unwrap();
         sqlx::query(
             "SELECT 1 FROM shared.secret_rotations
              WHERE tenant_id = $1 AND status = 'pending_activation' FOR UPDATE",
         )
         .bind(tenant)
-        .execute(confirming.conn())
+        .execute(holding.conn())
         .await
         .unwrap();
         let mut writing = pool.begin_tenant(&tid).await.unwrap();
@@ -1039,8 +1061,56 @@ mod tests {
         .await
         .unwrap_err();
         drop(writing);
-        drop(confirming);
+        drop(holding);
         assert!(matches!(err, VaultError::RotationPending { .. }), "{err:?}");
         assert_eq!(write(&pool, &tid).await.unwrap(), 11);
+
+        // A deleted candidate is no longer pending: confirming it would serve
+        // here a value no peer has. Confirm refuses it, and the next write
+        // expires the rotation and takes its number.
+        let (deleted, pending) = rotate(&pool, &tid, None).await.unwrap();
+        assert_eq!(pending, 12);
+        let mut scope = pool.begin_tenant(&tid).await.unwrap();
+        let meta = get_secret_metadata(scope.conn(), &tid, path).await.unwrap();
+        let n = soft_delete_versions(scope.conn(), &meta.id, &[12]).await;
+        scope.commit().await.unwrap();
+        assert_eq!(n.unwrap(), 1);
+        let refused = confirm(deleted).await;
+        assert!(refused.is_err(), "{refused:?}");
+        assert_eq!(write(&pool, &tid).await.unwrap(), 12);
+        assert_eq!(sql(&pool, &tid, state).await, "expired/none/0");
+
+        // Confirm takes the secret's lock before the rotation's, as writes,
+        // deletes and destroys do, so none of them can deadlock with it:
+        // while a write holds the secret, a confirm waits holding nothing.
+        let (rotation, pending) = rotate(&pool, &tid, None).await.unwrap();
+        assert_eq!(pending, 13);
+        let mut writing = pool.begin_tenant(&tid).await.unwrap();
+        lock_secret(writing.conn(), &tid, path).await.unwrap();
+        let confirming = tokio::spawn(confirm(rotation));
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        let mut probe = pool.begin_tenant(&tid).await.unwrap();
+        let held = sqlx::query(
+            "SELECT 1 FROM shared.secret_rotations
+             WHERE tenant_id = $1 AND status = 'pending_activation' FOR UPDATE NOWAIT",
+        )
+        .bind(tenant)
+        .execute(probe.conn())
+        .await;
+        drop(probe);
+        drop(writing);
+        assert!(held.is_ok(), "confirm locked the rotation first: {held:?}");
+        assert_eq!(confirming.await.unwrap().unwrap().1, 13);
+        assert_eq!(write(&pool, &tid).await.unwrap(), 14);
+
+        // A hand fix that moved current_version to the candidate but left it
+        // pending: settling never removes current_version or anything below.
+        assert_eq!(rotate(&pool, &tid, None).await.unwrap().1, 15);
+        let promote = "UPDATE shared.secrets SET current_version = 15 WHERE tenant_id = $1
+                       RETURNING 'x'";
+        assert_eq!(sql(&pool, &tid, promote).await, "x");
+        assert_eq!(sql(&pool, &tid, expire).await, "x");
+        assert_eq!(write(&pool, &tid).await.unwrap(), 16);
+        assert_eq!(read(&pool, &tid, Some(15)).await, (15, "next".into()));
     }
 }
