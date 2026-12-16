@@ -94,7 +94,10 @@ pub trait SecretStoreBackend: Send + Sync + std::fmt::Debug {
     ) -> Result<u32, VaultError>;
 
     /// List all secret paths under a given prefix within a tenant.
-    async fn list(&self, tenant_id: &str, prefix: &str) -> Vec<String>;
+    ///
+    /// A failure is an error, never an empty list: "no secrets" during an
+    /// outage reads as an empty tenant.
+    async fn list(&self, tenant_id: &str, prefix: &str) -> Result<Vec<String>, VaultError>;
 
     /// Retrieve metadata for a secret path without reading any version data.
     async fn get_metadata(&self, tenant_id: &str, path: &str) -> Result<SecretEntry, VaultError>;
@@ -622,8 +625,8 @@ impl SecretStoreBackend for KvStore {
         self.destroy(tenant_id, path, versions).await
     }
 
-    async fn list(&self, tenant_id: &str, prefix: &str) -> Vec<String> {
-        self.list(tenant_id, prefix).await
+    async fn list(&self, tenant_id: &str, prefix: &str) -> Result<Vec<String>, VaultError> {
+        Ok(self.list(tenant_id, prefix).await)
     }
 
     async fn get_metadata(&self, tenant_id: &str, path: &str) -> Result<SecretEntry, VaultError> {

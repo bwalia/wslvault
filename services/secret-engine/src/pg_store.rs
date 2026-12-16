@@ -393,21 +393,14 @@ impl SecretStoreBackend for PgSecretBackend {
 
     /// List secret paths matching a prefix for the given tenant.
     ///
-    /// On failure (e.g. invalid tenant UUID, database error) an empty list is
-    /// returned rather than propagating the error, consistent with the
-    /// `KvStore` fallback behaviour for listing.
-    async fn list(&self, tenant_id: &str, prefix: &str) -> Vec<String> {
-        let tid = match Self::parse_tenant_id(tenant_id) {
-            Ok(t) => t,
-            Err(_) => return Vec::new(),
-        };
-
-        let Ok(mut scope) = self.pool.begin_tenant(&tid).await else {
-            return Vec::new();
-        };
-        secret_store::list_secret_paths(scope.conn(), &tid, prefix)
-            .await
-            .unwrap_or_default()
+    /// Errors are returned. They used to become an empty list, so during a
+    /// database outage every caller was told the tenant had no secrets.
+    async fn list(&self, tenant_id: &str, prefix: &str) -> Result<Vec<String>, VaultError> {
+        let tid = Self::parse_tenant_id(tenant_id)?;
+        let mut scope = self.pool.begin_tenant(&tid).await?;
+        let paths = secret_store::list_secret_paths(scope.conn(), &tid, prefix).await?;
+        scope.commit().await?;
+        Ok(paths)
     }
 
     /// Retrieve metadata for a secret path without loading any secret material.
@@ -776,6 +769,47 @@ mod tests {
             );
             assert_eq!(task.await.unwrap().unwrap(), 1, "destroy={destroy}");
         }
+    }
+
+    /// A database that cannot be reached is an error, not an empty tenant.
+    #[tokio::test]
+    async fn a_list_that_cannot_reach_the_database_fails() {
+        let dead = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(std::time::Duration::from_millis(200))
+            .connect_lazy("postgres://nobody@127.0.0.1:1/none")
+            .unwrap();
+        let backend = PgSecretBackend::new(DbPool::from_pool(dead));
+        let tenant = uuid::Uuid::now_v7().to_string();
+        let err = backend.list(&tenant, "").await.unwrap_err();
+        assert!(matches!(err, VaultError::Database { .. }), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn list_returns_the_tenants_paths_under_the_prefix() {
+        let Some((pool, tenant)) = db_tenant().await else {
+            return;
+        };
+        let backend = PgSecretBackend::new(pool);
+        let tid = tenant.to_string();
+        for path in ["app/b", "app/a", "other/c"] {
+            backend
+                .put(
+                    &tid,
+                    path,
+                    "ct".into(),
+                    "dek".into(),
+                    None,
+                    HashMap::new(),
+                    None,
+                )
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            backend.list(&tid, "app/").await.unwrap(),
+            ["app/a", "app/b"]
+        );
+        assert_eq!(backend.list(&tid, "").await.unwrap().len(), 3);
     }
 
     #[test]

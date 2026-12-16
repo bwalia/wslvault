@@ -1316,6 +1316,7 @@ pub async fn get_metadata(
         (status = 200, description = "List of secret paths", body = ListResponseBody),
         (status = 400, description = "Missing X-Tenant-Id header or invalid prefix"),
         (status = 403, description = "Authorization denied by policy-engine"),
+        (status = 500, description = "The secret store failed"),
     ),
     tag = "secrets"
 )]
@@ -1391,8 +1392,45 @@ pub async fn list_secrets(
         return vault_err_to_response(e);
     }
 
-    let mut paths = state.store.list(&tenant_id, &prefix).await;
-    paths.sort();
+    // Any store error fails the request. Both used to be swallowed: a failed
+    // list answered 200 with no secrets, and a failed metadata read showed
+    // the secret as INT with no tags, which an environment or tag filter
+    // then dropped.
+    let listed: Result<Vec<(String, String, Vec<String>)>, VaultError> = async {
+        let mut paths = state.store.list(&tenant_id, &prefix).await?;
+        paths.sort();
+        let mut labelled = Vec::with_capacity(paths.len());
+        for path in paths {
+            let (environment, tags) = match state.store.get_metadata(&tenant_id, &path).await {
+                Ok(entry) => (entry.environment, entry.tags),
+                // Gone since it was listed.
+                Err(VaultError::SecretNotFound { .. }) => ("INT".to_string(), Vec::new()),
+                Err(e) => return Err(e),
+            };
+            labelled.push((path, environment, tags));
+        }
+        Ok(labelled)
+    }
+    .await;
+    let labelled = match listed {
+        Ok(l) => l,
+        Err(e) => {
+            state
+                .audit_client
+                .emit(
+                    &tenant_id,
+                    &principal_id,
+                    "secret.list",
+                    &prefix,
+                    "failure",
+                    &e.to_string(),
+                    "",
+                    &client_ip,
+                )
+                .await;
+            return vault_err_to_response(e);
+        }
+    };
 
     let env_filter = query
         .environment
@@ -1409,11 +1447,7 @@ pub async fn list_secrets(
 
     let mut secrets = Vec::new();
     let mut filtered_paths = Vec::new();
-    for path in paths {
-        let (environment, tags) = match state.store.get_metadata(&tenant_id, &path).await {
-            Ok(entry) => (entry.environment, entry.tags),
-            Err(_) => ("INT".to_string(), Vec::new()),
-        };
+    for (path, environment, tags) in labelled {
         if let Some(ref want) = env_filter {
             if environment.to_uppercase() != *want {
                 continue;
@@ -2499,6 +2533,12 @@ mod tenant_guard_tests {
             .await
             .expect("connect");
         let tenant = uuid::Uuid::now_v7();
+        // Cross-tenant: the tenant's quota row is row-level secured, so the
+        // app role cannot create it unscoped.
+        let mut scope = pool
+            .begin_cross_tenant("test: create tenant")
+            .await
+            .unwrap();
         sqlx::query(
             "INSERT INTO system.tenants
                  (id, slug, display_name, tier, root_key_id, tenant_kind,
@@ -2508,9 +2548,10 @@ mod tenant_guard_tests {
         )
         .bind(tenant)
         .bind(format!("deleted-{tenant}"))
-        .execute(pool.inner())
+        .execute(scope.conn())
         .await
         .unwrap();
+        scope.commit().await.unwrap();
         Some((pool, tenant))
     }
 
@@ -2591,5 +2632,202 @@ mod tenant_guard_tests {
                 "{uri}: {body}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+// Holds the shared env lock across `.await`, as `auth_tests` does.
+#[allow(clippy::await_holding_lock)]
+mod list_tests {
+    use super::*;
+    use crate::kv_store::{KvStore, RotationInfo, SecretEntry, VersionEntry, VersionMeta};
+    use crate::policy_client::tests::{serve, Answer};
+    use axum::body::Body;
+    use axum::http::Request;
+    use std::collections::HashMap;
+    use tower::ServiceExt;
+
+    fn outage() -> VaultError {
+        VaultError::Database {
+            reason: "connection refused".into(),
+        }
+    }
+
+    fn not_found() -> VaultError {
+        VaultError::SecretNotFound {
+            path: "app/a".into(),
+            version: None,
+        }
+    }
+
+    /// Fails listing, or lists `app/a` and fails reading its metadata.
+    #[derive(Debug)]
+    struct Failing {
+        list_fails: bool,
+        metadata: fn() -> VaultError,
+    }
+
+    #[async_trait::async_trait]
+    impl SecretStoreBackend for Failing {
+        async fn list(&self, _: &str, _: &str) -> Result<Vec<String>, VaultError> {
+            if self.list_fails {
+                Err(outage())
+            } else {
+                Ok(vec!["app/a".into()])
+            }
+        }
+        async fn get_metadata(&self, _: &str, _: &str) -> Result<SecretEntry, VaultError> {
+            Err((self.metadata)())
+        }
+        async fn get(&self, _: &str, _: &str, _: Option<u32>) -> Result<VersionEntry, VaultError> {
+            unimplemented!()
+        }
+        async fn put(
+            &self,
+            _: &str,
+            _: &str,
+            _: String,
+            _: String,
+            _: Option<u32>,
+            _: HashMap<String, String>,
+            _: Option<u32>,
+        ) -> Result<(String, u32), VaultError> {
+            unimplemented!()
+        }
+        async fn soft_delete(&self, _: &str, _: &str, _: &[u32]) -> Result<u32, VaultError> {
+            unimplemented!()
+        }
+        async fn destroy(&self, _: &str, _: &str, _: &[u32]) -> Result<u32, VaultError> {
+            unimplemented!()
+        }
+        async fn initiate_rotation(
+            &self,
+            _: &str,
+            _: &str,
+            _: String,
+            _: String,
+            _: &str,
+            _: Option<&str>,
+            _: Option<i32>,
+        ) -> Result<(String, u32), VaultError> {
+            unimplemented!()
+        }
+        async fn confirm_rotation(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &str,
+        ) -> Result<(u32, u32, chrono::DateTime<chrono::Utc>), VaultError> {
+            unimplemented!()
+        }
+        async fn rollback(&self, _: &str, _: &str, _: u32, _: &str) -> Result<u32, VaultError> {
+            unimplemented!()
+        }
+        async fn list_versions(&self, _: &str, _: &str) -> Result<Vec<VersionMeta>, VaultError> {
+            unimplemented!()
+        }
+        async fn get_active_rotation(
+            &self,
+            _: &str,
+            _: &str,
+        ) -> Result<Option<RotationInfo>, VaultError> {
+            unimplemented!()
+        }
+    }
+
+    /// `GET /v1/secret/list{query}` through the real router, with a
+    /// policy-engine that allows it.
+    async fn list(
+        store: Arc<dyn SecretStoreBackend>,
+        query: &str,
+    ) -> (StatusCode, serde_json::Value) {
+        let (policy, _) = serve(Answer::Allow, None).await;
+        let unused = "http://127.0.0.1:1".to_string();
+        let router = build_router(
+            store,
+            unused.clone(),
+            AuditClient::new(unused.clone()),
+            PolicyClient::new(policy),
+            LeaseClient::new(unused),
+            None,
+        );
+        let _g = super::auth_tests::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        std::env::set_var("VAULT_TRUST_GATEWAY_HEADERS", "true");
+        let req = Request::builder()
+            .uri(format!("/v1/secret/list{query}"))
+            .header("x-tenant-id", "acme")
+            .header("x-policies", "reader")
+            .body(Body::empty())
+            .unwrap();
+        let resp = router.oneshot(req).await.unwrap();
+        std::env::remove_var("VAULT_TRUST_GATEWAY_HEADERS");
+        let status = resp.status();
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, serde_json::from_slice(&body).unwrap())
+    }
+
+    #[tokio::test]
+    async fn a_failed_list_is_an_error_not_an_empty_list() {
+        let store = Arc::new(Failing {
+            list_fails: true,
+            metadata: outage,
+        });
+        let (status, body) = list(store, "").await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    }
+
+    /// A secret whose labels could not be read is not shown as an unlabelled
+    /// INT secret, nor dropped by a filter.
+    #[tokio::test]
+    async fn a_failed_metadata_read_is_an_error() {
+        let store = Arc::new(Failing {
+            list_fails: false,
+            metadata: outage,
+        });
+        let (status, body) = list(store, "?environment=PROD").await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    }
+
+    /// A secret deleted between the list and its metadata read is not an
+    /// outage: it is listed as before.
+    #[tokio::test]
+    async fn a_secret_gone_since_listing_is_not_an_error() {
+        let store = Arc::new(Failing {
+            list_fails: false,
+            metadata: not_found,
+        });
+        let (status, body) = list(store, "").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["paths"], serde_json::json!(["app/a"]));
+    }
+
+    #[tokio::test]
+    async fn secrets_are_listed_and_filtered() {
+        let store = KvStore::new();
+        for (path, env) in [("app/b", "PROD"), ("app/a", "TEST"), ("other/c", "PROD")] {
+            let meta = HashMap::from([("environment".to_string(), env.to_string())]);
+            SecretStoreBackend::put(
+                store.as_ref(),
+                "acme",
+                path,
+                "ct".into(),
+                "dek".into(),
+                None,
+                meta,
+                None,
+            )
+            .await
+            .unwrap();
+        }
+        let (status, body) = list(store.clone(), "?prefix=app").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["paths"], serde_json::json!(["app/a", "app/b"]));
+        let (_, body) = list(store, "?prefix=app&environment=prod").await;
+        assert_eq!(body["paths"], serde_json::json!(["app/b"]));
     }
 }
