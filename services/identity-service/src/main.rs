@@ -300,8 +300,17 @@ async fn main() -> Result<(), anyhow::Error> {
                 .as_str(),
             "true" | "1" | "yes"
         );
-        if enabled {
-            let mut config = aws_iam::AwsIamConfig::default();
+        let map_var = "VAULT_AWS_ACCOUNT_TENANT_MAP";
+        if !enabled {
+            warn!("AWS IAM authentication disabled (set VAULT_AWS_IAM_ENABLED=true to enable)");
+            None
+        } else if let Some(account_tenant_map) =
+            tenant_map(map_var, std::env::var(map_var).ok().as_deref())
+        {
+            let mut config = aws_iam::AwsIamConfig {
+                account_tenant_map,
+                ..aws_iam::AwsIamConfig::default()
+            };
             if let Ok(endpoint) = std::env::var("VAULT_AWS_STS_ENDPOINT") {
                 config.sts_endpoint = endpoint;
             }
@@ -319,11 +328,12 @@ async fn main() -> Result<(), anyhow::Error> {
                     .filter(|s| !s.is_empty())
                     .collect();
             }
-            // Parse account→tenant mapping from JSON: {"123456789012":"tenant-uuid",...}
-            if let Ok(mapping_json) = std::env::var("VAULT_AWS_ACCOUNT_TENANT_MAP") {
-                if let Ok(map) = serde_json::from_str(&mapping_json) {
-                    config.account_tenant_map = map;
-                }
+            if config.bound_iam_role_arns.is_empty() {
+                warn!(
+                    accounts = ?config.account_tenant_map.keys().collect::<Vec<_>>(),
+                    "VAULT_AWS_IAM_BOUND_ROLE_ARNS is empty: every IAM principal in these \
+                     AWS accounts can log in"
+                );
             }
             config.server_id_header_value = std::env::var("VAULT_AWS_IAM_SERVER_ID_HEADER_VALUE")
                 .ok()
@@ -342,7 +352,6 @@ async fn main() -> Result<(), anyhow::Error> {
                 },
             )?))
         } else {
-            warn!("AWS IAM authentication disabled (set VAULT_AWS_IAM_ENABLED=true to enable)");
             None
         }
     };
@@ -356,8 +365,17 @@ async fn main() -> Result<(), anyhow::Error> {
                 .as_str(),
             "true" | "1" | "yes"
         );
-        if enabled {
-            let mut config = azure_workload::AzureWorkloadConfig::default();
+        let map_var = "VAULT_AZURE_TENANT_MAP";
+        if !enabled {
+            warn!("Azure Workload Identity disabled (set VAULT_AZURE_WORKLOAD_ENABLED=true to enable)");
+            None
+        } else if let Some(azure_tenant_map) =
+            tenant_map(map_var, std::env::var(map_var).ok().as_deref())
+        {
+            let mut config = azure_workload::AzureWorkloadConfig {
+                azure_tenant_map,
+                ..azure_workload::AzureWorkloadConfig::default()
+            };
             if let Ok(audience) = std::env::var("VAULT_AZURE_EXPECTED_AUDIENCE") {
                 config.expected_audience = audience;
             }
@@ -375,11 +393,12 @@ async fn main() -> Result<(), anyhow::Error> {
                     .filter(|s| !s.is_empty())
                     .collect();
             }
-            // Parse Azure tenant→wslvault tenant mapping from JSON
-            if let Ok(mapping_json) = std::env::var("VAULT_AZURE_TENANT_MAP") {
-                if let Ok(map) = serde_json::from_str(&mapping_json) {
-                    config.azure_tenant_map = map;
-                }
+            if config.bound_subscription_ids.is_empty() {
+                warn!(
+                    azure_tenants = ?config.azure_tenant_map.keys().collect::<Vec<_>>(),
+                    "VAULT_AZURE_BOUND_SUBSCRIPTION_IDS is empty: every identity in these \
+                     Azure AD tenants with a token for the audience can log in"
+                );
             }
             info!("Azure Workload Identity authentication enabled");
             Some(Arc::new(
@@ -389,7 +408,6 @@ async fn main() -> Result<(), anyhow::Error> {
                 })?,
             ))
         } else {
-            warn!("Azure Workload Identity disabled (set VAULT_AZURE_WORKLOAD_ENABLED=true to enable)");
             None
         }
     };
@@ -866,6 +884,51 @@ async fn main() -> Result<(), anyhow::Error> {
     Ok(())
 }
 
+/// The `{"<AWS account or Azure AD tenant id>": "<wslvault tenant id>"}` map
+/// in `var`, which a login method takes every tenant from.
+///
+/// `None`, logged as an error, when it is unset, is not a JSON object of
+/// strings, or maps nothing: the caller then leaves the method off. A bad map
+/// used to be dropped without a word, leaving the method on and refusing
+/// every login. Not fatal: this service also serves every other login. An
+/// entry whose tenant id is not a UUID is dropped with an error; it could
+/// never log anyone in.
+fn tenant_map(var: &str, json: Option<&str>) -> Option<std::collections::HashMap<String, String>> {
+    let Some(json) = json else {
+        error!(variable = var, "not set; this login method stays disabled");
+        return None;
+    };
+    let map: std::collections::HashMap<String, String> = match serde_json::from_str(json) {
+        Ok(map) => map,
+        Err(e) => {
+            error!(
+                variable = var,
+                error = %e,
+                "not a JSON object of strings; this login method stays disabled"
+            );
+            return None;
+        }
+    };
+    let map: std::collections::HashMap<_, _> = map
+        .into_iter()
+        .filter(|(id, tenant)| {
+            let is_uuid = uuid::Uuid::parse_str(tenant).is_ok();
+            if !is_uuid {
+                error!(variable = var, %id, %tenant, "tenant id is not a UUID; entry ignored");
+            }
+            is_uuid
+        })
+        .collect();
+    if map.is_empty() {
+        error!(
+            variable = var,
+            "maps nothing to a tenant; this login method stays disabled"
+        );
+        return None;
+    }
+    Some(map)
+}
+
 /// Waits for SIGTERM (Unix) or Ctrl-C (all platforms), whichever arrives first.
 async fn wait_for_shutdown_signal() {
     let ctrl_c = async {
@@ -888,5 +951,35 @@ async fn wait_for_shutdown_signal() {
     tokio::select! {
         _ = ctrl_c => {},
         _ = sigterm => {},
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::tenant_map;
+
+    const TENANT: &str = "01a1d5fc-3bf9-7d73-a62d-b56cf842bf48";
+
+    #[test]
+    fn a_bad_tenant_map_disables_the_method() {
+        for json in [
+            None,
+            Some(""),
+            Some("{\"123456789012\": "),
+            Some("[\"123456789012\"]"),
+            Some("{\"123456789012\": 7}"),
+            Some("{}"),
+            Some("{\"123456789012\": \"acme\"}"),
+        ] {
+            assert_eq!(tenant_map("VAR", json), None, "{json:?}");
+        }
+    }
+
+    #[test]
+    fn an_entry_whose_tenant_is_not_a_uuid_is_dropped_alone() {
+        let json = format!(r#"{{"123456789012": "{TENANT}", "210987654321": "acme"}}"#);
+        let map = tenant_map("VAR", Some(&json)).unwrap();
+        assert_eq!(map.len(), 1);
+        assert_eq!(map["123456789012"], TENANT);
     }
 }
