@@ -4,12 +4,14 @@
 //! (used in tests and when no `DATABASE_URL` is configured) and the
 //! PostgreSQL backend can be used interchangeably by the gRPC handlers.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use chrono::{DateTime, Timelike, Utc};
 use serde_json::Value as JsonValue;
-use tokio::sync::RwLock;
+use tokio::sync::{RwLock, Semaphore};
 use uuid::Uuid;
 
 /// A single immutable audit record.
@@ -160,6 +162,51 @@ pub async fn report_chain_breaks(store: &dyn AuditStoreBackend, tenant_id: &str)
     }
 }
 
+/// How often a tenant's chain is checked at most. The check scans the
+/// tenant's whole audit log, seconds at a million rows.
+const CHAIN_CHECK_INTERVAL: Duration = Duration::from_secs(600);
+
+/// Check the tenant's chain in the background, at most once per
+/// [`CHAIN_CHECK_INTERVAL`], and one check at a time across all tenants.
+/// Breaks are logged; the read that triggered it is unaffected.
+///
+/// Reading the log is what triggers it, since nothing else would run the check
+/// at all. It must not run inline, or in parallel: the UI reads the first page
+/// on every load and refocus, and scans of large chains holding the pooled
+/// connections would make audit writes time out and go unrecorded. A read
+/// that finds a check already running skips; that tenant is checked on a
+/// later read.
+/// ponytail: a full scan each time; check from a verified checkpoint if a
+/// chain grows large enough for one scan per interval to matter.
+pub fn check_chain_soon(store: Arc<dyn AuditStoreBackend>, tenant_id: String) {
+    static RUNNING: LazyLock<Arc<Semaphore>> = LazyLock::new(|| Arc::new(Semaphore::new(1)));
+    let Ok(permit) = RUNNING.clone().try_acquire_owned() else {
+        return;
+    };
+    if !chain_check_due(&tenant_id) {
+        return;
+    }
+    tokio::spawn(async move {
+        let _permit = permit;
+        report_chain_breaks(store.as_ref(), &tenant_id).await;
+    });
+}
+
+/// Whether the tenant's chain is due a check, recording that one starts now.
+fn chain_check_due(tenant_id: &str) -> bool {
+    static LAST: LazyLock<Mutex<HashMap<String, Instant>>> = LazyLock::new(Default::default);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    if last
+        .get(tenant_id)
+        .is_some_and(|t| now.duration_since(*t) < CHAIN_CHECK_INTERVAL)
+    {
+        return false;
+    }
+    last.insert(tenant_id.to_string(), now);
+    true
+}
+
 // ---------------------------------------------------------------------------
 // In-memory backend
 // ---------------------------------------------------------------------------
@@ -250,6 +297,19 @@ impl AuditStoreBackend for InMemoryAuditStore {
 #[cfg(test)]
 mod normalize_tests {
     use super::*;
+
+    /// The chain check scans a tenant's whole log, so reads may trigger it at
+    /// most once per interval per tenant, whatever the read rate.
+    #[test]
+    fn a_tenants_chain_is_checked_at_most_once_per_interval() {
+        let (a, b) = ("chain-check-test-a", "chain-check-test-b");
+        assert!(chain_check_due(a));
+        assert!(
+            !chain_check_due(a),
+            "a second read within the interval must not scan"
+        );
+        assert!(chain_check_due(b), "another tenant has its own interval");
+    }
 
     #[test]
     fn addresses_take_one_canonical_form() {

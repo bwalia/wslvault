@@ -19,9 +19,7 @@
 //! (`ACT_AS_TENANT_HEADER`), which `resolve_identity` already resolves — so
 //! that path stays a signed claim rather than a parameter.
 
-use std::collections::HashMap;
-use std::sync::{Arc, LazyLock, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::Arc;
 
 use axum::{
     extract::{Query, State},
@@ -192,7 +190,7 @@ async fn list_events(
         .await
     {
         Ok((records, total)) => {
-            check_chain_soon(store.clone(), identity.tenant_id.clone());
+            crate::store::check_chain_soon(store.clone(), identity.tenant_id.clone());
             Json(EventsResponse {
                 events: records.into_iter().map(AuditEventView::from).collect(),
                 total,
@@ -214,43 +212,6 @@ async fn list_events(
 }
 
 /// Routes served alongside `/health` on the HTTP port.
-/// How often a tenant's chain is checked at most. The check scans the
-/// tenant's whole audit log, seconds at a million rows.
-const CHAIN_CHECK_INTERVAL: Duration = Duration::from_secs(600);
-
-/// Check the tenant's chain in the background, at most once per
-/// [`CHAIN_CHECK_INTERVAL`]. Breaks are logged; the response is unaffected.
-///
-/// Reading the log is what triggers it, since nothing else would run the check
-/// at all. It must not run inline: the UI reads the first page on every load
-/// and refocus, and a few parallel reads of a large chain would hold every
-/// pooled connection, so audit writes would time out and go unrecorded.
-/// ponytail: a full scan each time; check from a verified checkpoint if a
-/// chain grows large enough for one scan per interval to matter.
-fn check_chain_soon(store: Arc<dyn AuditStoreBackend>, tenant_id: String) {
-    if !chain_check_due(&tenant_id) {
-        return;
-    }
-    tokio::spawn(async move {
-        crate::store::report_chain_breaks(store.as_ref(), &tenant_id).await;
-    });
-}
-
-/// Whether the tenant's chain is due a check, recording that one starts now.
-fn chain_check_due(tenant_id: &str) -> bool {
-    static LAST: LazyLock<Mutex<HashMap<String, Instant>>> = LazyLock::new(Default::default);
-    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-    let now = Instant::now();
-    if last
-        .get(tenant_id)
-        .is_some_and(|t| now.duration_since(*t) < CHAIN_CHECK_INTERVAL)
-    {
-        return false;
-    }
-    last.insert(tenant_id.to_string(), now);
-    true
-}
-
 pub fn router(store: Arc<dyn AuditStoreBackend>) -> Router {
     Router::new()
         .route("/v1/audit/events", get(list_events))
@@ -260,19 +221,6 @@ pub fn router(store: Arc<dyn AuditStoreBackend>) -> Router {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// The chain check scans a tenant's whole log, so reads may trigger it at
-    /// most once per interval per tenant, whatever the read rate.
-    #[test]
-    fn a_tenants_chain_is_checked_at_most_once_per_interval() {
-        let (a, b) = ("chain-check-test-a", "chain-check-test-b");
-        assert!(chain_check_due(a));
-        assert!(
-            !chain_check_due(a),
-            "a second read within the interval must not scan"
-        );
-        assert!(chain_check_due(b), "another tenant has its own interval");
-    }
 
     #[test]
     fn rejects_a_bad_timestamp_rather_than_ignoring_it() {

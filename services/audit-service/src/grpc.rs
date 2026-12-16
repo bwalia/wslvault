@@ -158,9 +158,8 @@ impl AuditService for AuditServiceImpl {
                 Status::internal(format!("audit query failed: {e}"))
             })?;
 
-        // Every time the log is read. An operator reading it gets a loud
-        // signal in the service log.
-        crate::store::report_chain_breaks(self.store.as_ref(), &req.tenant_id).await;
+        // Reading the log triggers the structural check (see `check_chain_soon`).
+        crate::store::check_chain_soon(self.store.clone(), req.tenant_id.clone());
 
         let events: Vec<AuditEventInfo> = records
             .into_iter()
