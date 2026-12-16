@@ -441,6 +441,27 @@ impl ApiKeyManager {
         (raw_key, record)
     }
 
+    /// The storage row for a freshly minted `record` of tenant `tenant_uuid`.
+    fn record_row(record: &ApiKeyRecord, tenant_uuid: Uuid) -> api_key_store::ApiKeyRow {
+        api_key_store::ApiKeyRow {
+            id: record.id,
+            tenant_id: tenant_uuid,
+            name: record.name.clone(),
+            key_hash: record.key_hash.clone(),
+            key_prefix: record.key_prefix.clone(),
+            path_prefixes: record.path_prefixes.clone(),
+            policies: record.policies.clone(),
+            created_by: record.created_by.clone(),
+            created_at: record.created_at,
+            expires_at: record.expires_at,
+            last_used_at: None,
+            revoked_at: None,
+            rate_limit_per_minute: record.rate_limit_per_minute,
+            is_superuser: record.is_superuser,
+            mfa_required: record.mfa_required,
+        }
+    }
+
     /// Mint a key as a storage row, without writing it.
     ///
     /// Redeeming an invitation must insert the key in the *same transaction*
@@ -553,23 +574,7 @@ impl ApiKeyManager {
                 };
                 let (raw_key, record) = Self::mint(&canonical, &name, created_by);
 
-                let row = api_key_store::ApiKeyRow {
-                    id: record.id,
-                    tenant_id: tenant_uuid,
-                    name: record.name.clone(),
-                    key_hash: record.key_hash.clone(),
-                    key_prefix: record.key_prefix.clone(),
-                    path_prefixes: record.path_prefixes.clone(),
-                    policies: record.policies.clone(),
-                    created_by: record.created_by.clone(),
-                    created_at: record.created_at,
-                    expires_at: record.expires_at,
-                    last_used_at: None,
-                    revoked_at: None,
-                    rate_limit_per_minute: record.rate_limit_per_minute,
-                    is_superuser: record.is_superuser,
-                    mfa_required: record.mfa_required,
-                };
+                let row = Self::record_row(&record, tenant_uuid);
 
                 api_key_store::insert(scope.conn(), &row)
                     .await
@@ -898,8 +903,9 @@ impl ApiKeyManager {
         &self,
         key_id: Uuid,
         tenant_id: &str,
+        crypto: Option<&crate::crypto_client::CryptoClient>,
     ) -> Result<ApiKeyCreateResponse, ApiKeyError> {
-        // Capture the old record's configuration before revoking it.
+        // In memory: capture the old record's configuration before revoking it.
         let (
             old_name,
             old_policies,
@@ -910,31 +916,8 @@ impl ApiKeyManager {
             old_mfa_required,
         ) = match &self.backend {
             Backend::Database(pool) => {
-                let tenant_uuid = api_key_store::resolve_tenant_id(pool, tenant_id)
-                    .await
-                    .map_err(store_err)?;
-
-                let mut scope = pool
-                    .begin_tenant(&TenantId(tenant_uuid))
-                    .await
-                    .map_err(store_err)?;
-                let found = api_key_store::find_by_id(scope.conn(), key_id, tenant_uuid)
-                    .await
-                    .map_err(store_err)?;
-                scope.commit().await.map_err(store_err)?;
-                let row = found.ok_or(ApiKeyError::KeyNotFound)?;
-
-                (
-                    row.name,
-                    row.policies,
-                    row.path_prefixes,
-                    row.rate_limit_per_minute,
-                    row.created_by,
-                    row.is_superuser,
-                    row.mfa_required,
-                )
+                return Self::rotate_in_db(pool, key_id, tenant_id, crypto).await
             }
-
             Backend::Memory {
                 by_hash,
                 id_to_hash,
@@ -997,6 +980,151 @@ impl ApiKeyManager {
         );
 
         Ok(response)
+    }
+
+    /// [`Self::rotate_key`] on the database backend.
+    ///
+    /// The old key is revoked and its replacement created in one transaction,
+    /// so a failure anywhere leaves the old key working and no new one. The two
+    /// used to be separate commits, revoke first: a failed create left the
+    /// caller's integration with no working key at all.
+    ///
+    /// The old key's confirmed authenticator, recovery codes and lockout move
+    /// to the new key in that transaction. The key used to arrive with
+    /// `mfa_required` and no authenticator, and the enrolment routes are
+    /// authorised by the API key alone, so whoever held the new key, a leaked
+    /// copy included, enrolled their own. A pending enrolment is not carried:
+    /// its holder enrols the new key, as they would have the old one.
+    async fn rotate_in_db(
+        pool: &DbPool,
+        key_id: Uuid,
+        tenant_id: &str,
+        crypto: Option<&crate::crypto_client::CryptoClient>,
+    ) -> Result<ApiKeyCreateResponse, ApiKeyError> {
+        use wslvault_storage::mfa_store;
+
+        let tenant_uuid = api_key_store::resolve_tenant_id(pool, tenant_id)
+            .await
+            .map_err(store_err)?;
+        let mut scope = pool
+            .begin_tenant(&TenantId(tenant_uuid))
+            .await
+            .map_err(store_err)?;
+        let old = api_key_store::find_by_id(scope.conn(), key_id, tenant_uuid)
+            .await
+            .map_err(store_err)?
+            .ok_or(ApiKeyError::KeyNotFound)?;
+        let enrolment = mfa_store::find(scope.conn(), key_id)
+            .await
+            .map_err(store_err)?
+            .filter(mfa_store::TotpEnrolment::is_active);
+        scope.commit().await.map_err(store_err)?;
+
+        // Rotation replaces a key, it does not re-grade it. Dropping these
+        // would silently demote a superuser key — or worse, quietly turn MFA
+        // off — on what an operator thinks is a routine rotation. The new key
+        // inherits no expiry; callers that want one set it on a create.
+        let req = ApiKeyCreateRequest {
+            name: old.name.clone(),
+            tenant_id: tenant_uuid.to_string(),
+            policies: Some(old.policies),
+            path_prefixes: Some(old.path_prefixes),
+            expires_in_seconds: None,
+            rate_limit_per_minute: Some(old.rate_limit_per_minute),
+            is_superuser: old.is_superuser,
+            mfa_required: old.mfa_required,
+        };
+        let (raw_key, record) = Self::mint(&req, &old.name, &old.created_by);
+        let row = Self::record_row(&record, tenant_uuid);
+
+        // The secret's wrap binds the key id (`totp_aad`), so it is re-wrapped
+        // for the new one. Outside the transaction: the crypto-service is a
+        // network call. The transaction checks the enrolment did not change.
+        let carried = match &enrolment {
+            None => None,
+            Some(e) => {
+                let crypto = crypto.ok_or_else(|| {
+                    ApiKeyError::Storage(
+                        "this key has an authenticator, and moving it to the new key needs \
+                         the crypto-service"
+                            .into(),
+                    )
+                })?;
+                let secret = zeroize::Zeroizing::new(
+                    crypto
+                        .unwrap(tenant_uuid.to_string(), &e.wrapped_secret, totp_aad(key_id))
+                        .await
+                        .map_err(ApiKeyError::Storage)?,
+                );
+                let rewrapped = crypto
+                    .wrap(tenant_uuid.to_string(), &secret, totp_aad(row.id))
+                    .await
+                    .map_err(ApiKeyError::Storage)?;
+                Some((e.wrapped_secret.clone(), rewrapped))
+            }
+        };
+
+        Self::replace_in_db(pool, key_id, &row, carried).await?;
+
+        info!(
+            old_key_id = %key_id,
+            new_key_id = %row.id,
+            tenant_id = %tenant_uuid,
+            mfa_carried = enrolment.is_some(),
+            "api key rotated"
+        );
+        Ok(Self::create_response(raw_key, &record))
+    }
+
+    /// Revoke `old_id` and insert `new` in one transaction, moving the old
+    /// key's confirmed enrolment to it when `carried` holds it: the wrapped
+    /// secret as read, and the same secret wrapped for `new`.
+    async fn replace_in_db(
+        pool: &DbPool,
+        old_id: Uuid,
+        new: &api_key_store::ApiKeyRow,
+        carried: Option<(String, String)>,
+    ) -> Result<(), ApiKeyError> {
+        use wslvault_storage::mfa_store;
+
+        let mut scope = pool
+            .begin_tenant(&TenantId(new.tenant_id))
+            .await
+            .map_err(store_err)?;
+        // Revoked first: a name is unique among active keys (016). Already
+        // revoked is fine, as it always was.
+        api_key_store::revoke(scope.conn(), old_id, new.tenant_id)
+            .await
+            .map_err(store_err)?;
+        api_key_store::insert(scope.conn(), new)
+            .await
+            .map_err(|e| match e {
+                wslvault_core::VaultError::ValidationError { ref field, .. } if field == "name" => {
+                    ApiKeyError::DuplicateName(new.name.clone())
+                }
+                other => store_err(other),
+            })?;
+
+        // The confirmed enrolment now must be the one whose secret was
+        // re-wrapped: one confirmed since the read would otherwise be left on
+        // the revoked key, and the new key would have none.
+        let now = mfa_store::find(scope.conn(), old_id)
+            .await
+            .map_err(store_err)?
+            .filter(mfa_store::TotpEnrolment::is_active)
+            .map(|e| e.wrapped_secret);
+        if now.as_deref() != carried.as_ref().map(|(read, _)| read.as_str()) {
+            return Err(ApiKeyError::Storage(
+                "the key's authenticator changed during the rotation; rotate it again".into(),
+            ));
+        }
+        if let Some((_, rewrapped)) = &carried {
+            mfa_store::carry_enrolment(scope.conn(), old_id, new.id, rewrapped)
+                .await
+                .map_err(store_err)?;
+        }
+
+        scope.commit().await.map_err(store_err)
     }
 }
 
@@ -1628,7 +1756,11 @@ pub async fn handle_rotate_api_key(
         Err(err) => return err.into_response(),
     };
 
-    match state.manager.rotate_key(key_id, &tenant_id).await {
+    match state
+        .manager
+        .rotate_key(key_id, &tenant_id, state.crypto.as_ref())
+        .await
+    {
         Ok(response) => (StatusCode::OK, Json(response)).into_response(),
         Err(err) => {
             warn!(error = %err, key_id = %key_id, "failed to rotate api key");
@@ -3276,7 +3408,7 @@ mod tests {
         let old_resp = mgr.create_key(req, "op").await.unwrap();
         let old_id = old_resp.id;
 
-        let new_resp = mgr.rotate_key(old_id, "tenant-rot").await.unwrap();
+        let new_resp = mgr.rotate_key(old_id, "tenant-rot", None).await.unwrap();
 
         // New key should differ from the old one.
         assert_ne!(new_resp.id, old_id);
@@ -3817,6 +3949,321 @@ mod tests {
             auth.authenticate(&headers).await,
             Err(AdminRejection::Unauthenticated)
         ));
+    }
+}
+
+#[cfg(test)]
+mod rotation_tests {
+    use super::*;
+    use crate::crypto_client::crypto_proto as pb;
+    use pb::crypto_service_server::{CryptoService, CryptoServiceServer};
+    use tonic::{Request, Response, Status};
+    use wslvault_storage::mfa_store;
+
+    /// Stands in for the crypto-service. Its "ciphertext" carries the AAD, and
+    /// decrypt refuses any other AAD, as AES-GCM would.
+    struct FakeCrypto;
+
+    #[tonic::async_trait]
+    impl CryptoService for FakeCrypto {
+        async fn encrypt(
+            &self,
+            req: Request<pb::EncryptRequest>,
+        ) -> Result<Response<pb::EncryptResponse>, Status> {
+            let req = req.into_inner();
+            Ok(Response::new(pb::EncryptResponse {
+                ciphertext_b64: format!("{}.{}", hex::encode(req.aad), hex::encode(req.plaintext)),
+                dek_id: "fake".into(),
+            }))
+        }
+
+        async fn decrypt(
+            &self,
+            req: Request<pb::DecryptRequest>,
+        ) -> Result<Response<pb::DecryptResponse>, Status> {
+            let req = req.into_inner();
+            let want = format!("fake:{}.", hex::encode(&req.aad));
+            let plaintext = req
+                .ciphertext_b64
+                .strip_prefix(&want)
+                .and_then(|pt| hex::decode(pt).ok())
+                .ok_or_else(|| Status::invalid_argument("wrong AAD"))?;
+            Ok(Response::new(pb::DecryptResponse { plaintext }))
+        }
+
+        async fn generate_dek(
+            &self,
+            _: Request<pb::GenerateDekRequest>,
+        ) -> Result<Response<pb::GenerateDekResponse>, Status> {
+            Err(Status::unimplemented("fake"))
+        }
+
+        async fn rotate_key(
+            &self,
+            _: Request<pb::RotateKeyRequest>,
+        ) -> Result<Response<pb::RotateKeyResponse>, Status> {
+            Err(Status::unimplemented("fake"))
+        }
+
+        async fn get_key_descriptor(
+            &self,
+            _: Request<pb::GetKeyDescriptorRequest>,
+        ) -> Result<Response<pb::GetKeyDescriptorResponse>, Status> {
+            Err(Status::unimplemented("fake"))
+        }
+    }
+
+    async fn fake_crypto() -> crate::crypto_client::CryptoClient {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let incoming =
+            tonic::transport::server::TcpIncoming::from_listener(listener, true, None).unwrap();
+        tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_service(CryptoServiceServer::new(FakeCrypto))
+                .serve_with_incoming(incoming),
+        );
+        crate::crypto_client::CryptoClient::new(&format!("http://{addr}"))
+    }
+
+    /// Rotation is one transaction, and moves the old key's authenticator,
+    /// recovery codes and lockout to the new key. Needs Postgres; skipped when
+    /// DATABASE_URL is unset.
+    #[tokio::test]
+    async fn rotation_keeps_the_authenticator_and_is_atomic() {
+        let Ok(url) = std::env::var("DATABASE_URL") else {
+            return;
+        };
+        let config = wslvault_core::config::DatabaseConfig {
+            url,
+            ..Default::default()
+        };
+        let pool = DbPool::connect(&config).await.expect("connect");
+        let tenant = Uuid::now_v7();
+        let mut setup = pool.begin_cross_tenant("test setup").await.unwrap();
+        sqlx::query(
+            "INSERT INTO system.tenants (id, slug, display_name, tier, root_key_id)
+             VALUES ($1, $2, 'rotation test', 'shared', 'test')",
+        )
+        .bind(tenant)
+        .bind(format!("rotation-{tenant}"))
+        .execute(setup.conn())
+        .await
+        .unwrap();
+        setup.commit().await.unwrap();
+        let tid = TenantId(tenant);
+        let scope_of = || pool.begin_tenant(&tid);
+
+        let mgr = ApiKeyManager::with_pool(pool.clone());
+        let crypto = fake_crypto().await;
+        let old = mgr
+            .create_key(
+                ApiKeyCreateRequest {
+                    name: "ci".into(),
+                    tenant_id: tenant.to_string(),
+                    policies: Some(vec!["read".into()]),
+                    path_prefixes: None,
+                    expires_in_seconds: None,
+                    rate_limit_per_minute: None,
+                    is_superuser: false,
+                    mfa_required: false,
+                },
+                "op",
+            )
+            .await
+            .unwrap();
+
+        // Enrolled as the routes do it: the secret wrapped for this key,
+        // confirmed at an earlier step, recovery codes (one spent), and locked
+        // out by five wrong codes.
+        let secret = crate::mfa::generate_secret().unwrap();
+        let wrapped = crypto
+            .wrap(tenant.to_string(), secret.as_bytes(), totp_aad(old.id))
+            .await
+            .unwrap();
+        let codes = crate::mfa::generate_recovery_codes(2).unwrap();
+        let now = Utc::now().timestamp();
+        let used_step = crate::mfa::step_at(now) - 10;
+        let mut scope = scope_of().await.unwrap();
+        mfa_store::upsert_pending(scope.conn(), old.id, tenant, &wrapped)
+            .await
+            .unwrap();
+        mfa_store::confirm(scope.conn(), old.id, &wrapped, used_step)
+            .await
+            .unwrap();
+        let hashes: Vec<String> = codes.iter().map(|(_, hash)| hash.clone()).collect();
+        mfa_store::replace_recovery_codes(scope.conn(), old.id, tenant, &hashes)
+            .await
+            .unwrap();
+        assert!(
+            mfa_store::consume_recovery_code(scope.conn(), old.id, &hashes[1..])
+                .await
+                .unwrap()
+        );
+        for _ in 0..5 {
+            mfa_store::record_failed_code(scope.conn(), old.id, 5, 900)
+                .await
+                .unwrap();
+        }
+        scope.commit().await.unwrap();
+
+        // A failure after the new key is inserted rolls the revocation back
+        // with it: the old key keeps working and the new one never existed.
+        let (_, doomed) = ApiKeyManager::mint_row(tenant, "ci", vec![], "op", true);
+        let failed = ApiKeyManager::replace_in_db(
+            &pool,
+            old.id,
+            &doomed,
+            Some(("not the stored secret".into(), "x".into())),
+        )
+        .await;
+        assert!(failed.is_err());
+        assert!(
+            mgr.validate_key(&old.key).await.is_ok(),
+            "old key still works"
+        );
+        let mut scope = scope_of().await.unwrap();
+        let ghost = api_key_store::find_by_id(scope.conn(), doomed.id, tenant)
+            .await
+            .unwrap();
+        scope.commit().await.unwrap();
+        assert!(ghost.is_none(), "the failed rotation left no new key");
+
+        let new = mgr
+            .rotate_key(old.id, &tenant.to_string(), Some(&crypto))
+            .await
+            .unwrap();
+        assert!(matches!(
+            mgr.validate_key(&old.key).await,
+            Err(ApiKeyError::KeyRevoked)
+        ));
+        assert!(mgr.validate_key(&new.key).await.unwrap().mfa_required);
+
+        let mut scope = scope_of().await.unwrap();
+        let enrolment = mfa_store::find(scope.conn(), new.id)
+            .await
+            .unwrap()
+            .expect("the new key has the authenticator");
+        assert!(enrolment.is_active());
+        assert_eq!(enrolment.last_used_step, used_step, "replay window kept");
+        let failures: i32 =
+            sqlx::query_scalar("SELECT failed_attempts FROM shared.mfa_totp WHERE api_key_id = $1")
+                .bind(new.id)
+                .fetch_one(scope.conn())
+                .await
+                .unwrap();
+        assert_eq!(failures, 5, "wrong-code count kept");
+        // Wrapped for the new key: the old key's AAD no longer opens it.
+        let unwrapped = crypto
+            .unwrap(
+                tenant.to_string(),
+                &enrolment.wrapped_secret,
+                totp_aad(new.id),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unwrapped, secret.as_bytes());
+
+        // It replicates as the new key's confirmed enrolment (045's payload).
+        let sent: (Option<String>, String, i32) = sqlx::query_as(
+            "SELECT payload->'mfa'->>'confirmed_at', payload->'mfa'->>'wrapped_secret',
+                    jsonb_array_length(payload->'mfa'->'recovery_codes')
+               FROM system.replication_events
+              WHERE event_type = 'api_key_upsert' AND payload->>'id' = $1
+              LIMIT 1",
+        )
+        .bind(new.id.to_string())
+        .fetch_one(scope.conn())
+        .await
+        .unwrap();
+        assert!(sent.0.is_some());
+        assert_eq!((sent.1, sent.2), (enrolment.wrapped_secret.clone(), 2));
+
+        // Whoever holds the new key cannot enrol an authenticator of their own.
+        assert!(
+            mfa_store::upsert_pending(scope.conn(), new.id, tenant, "someone else's")
+                .await
+                .is_err()
+        );
+        // Still locked out: a new key is no way round the lockout.
+        let totp = crate::mfa::code_at(&secret, now);
+        assert_eq!(
+            prove_second_factor(scope.conn(), new.id, &secret, &totp)
+                .await
+                .unwrap(),
+            SecondFactor::LockedOut
+        );
+        mfa_store::clear_failed_codes(scope.conn(), new.id)
+            .await
+            .unwrap();
+        // Then the holder's authenticator app and an unspent recovery code
+        // work, and the spent one stays spent.
+        for (code, expected) in [
+            (totp, SecondFactor::Accepted),
+            (codes[0].0.clone(), SecondFactor::Accepted),
+            (codes[1].0.clone(), SecondFactor::Rejected),
+        ] {
+            assert_eq!(
+                prove_second_factor(scope.conn(), new.id, &secret, &code)
+                    .await
+                    .unwrap(),
+                expected
+            );
+        }
+        scope.rollback().await.unwrap();
+
+        // A pending enrolment is not carried: the holder enrols the new key.
+        // Nothing to re-wrap, so no crypto-service is needed.
+        let pending = mgr
+            .create_key(
+                ApiKeyCreateRequest {
+                    name: "pending".into(),
+                    tenant_id: tenant.to_string(),
+                    policies: None,
+                    path_prefixes: None,
+                    expires_in_seconds: None,
+                    rate_limit_per_minute: None,
+                    is_superuser: false,
+                    mfa_required: false,
+                },
+                "op",
+            )
+            .await
+            .unwrap();
+        let mut scope = scope_of().await.unwrap();
+        mfa_store::upsert_pending(scope.conn(), pending.id, tenant, "half-done")
+            .await
+            .unwrap();
+        scope.commit().await.unwrap();
+        let rotated = mgr
+            .rotate_key(pending.id, &tenant.to_string(), None)
+            .await
+            .unwrap();
+        let mut scope = scope_of().await.unwrap();
+        assert!(mfa_store::find(scope.conn(), rotated.id)
+            .await
+            .unwrap()
+            .is_none());
+        // Nor does the store copy one if asked to.
+        assert!(
+            mfa_store::carry_enrolment(scope.conn(), pending.id, rotated.id, "x")
+                .await
+                .is_err()
+        );
+        scope.rollback().await.unwrap();
+
+        let mut cleanup = pool.begin_cross_tenant("test cleanup").await.unwrap();
+        for sql in [
+            "DELETE FROM shared.api_keys WHERE tenant_id = $1",
+            "DELETE FROM system.tenants WHERE id = $1",
+        ] {
+            sqlx::query(sql)
+                .bind(tenant)
+                .execute(cleanup.conn())
+                .await
+                .unwrap();
+        }
+        cleanup.commit().await.unwrap();
     }
 }
 

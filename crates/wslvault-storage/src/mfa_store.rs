@@ -251,6 +251,61 @@ pub async fn clear_failed_codes(
     Ok(())
 }
 
+/// Copy `from`'s confirmed enrolment and recovery codes to `to`, the key that
+/// replaces it, with the TOTP secret re-wrapped for `to` (the wrap binds the
+/// key id).
+///
+/// Everything else is kept as it is: the replay window (`last_used_step`),
+/// the wrong-code count and lockout, and which recovery codes are spent. A new
+/// key must not be a way to reset any of them. A confirmed enrolment is
+/// inserted, so it replicates as one, by the same trigger as a confirmation.
+///
+/// Errors if `from` has no confirmed enrolment: the caller checked that it
+/// does, in this transaction, before re-wrapping its secret.
+pub async fn carry_enrolment(
+    conn: &mut PgConnection,
+    from: Uuid,
+    to: Uuid,
+    wrapped_for_to: &str,
+) -> Result<(), VaultError> {
+    let copied = sqlx::query(
+        "INSERT INTO shared.mfa_totp
+             (api_key_id, tenant_id, wrapped_secret, last_used_step, confirmed_at,
+              failed_attempts, locked_until)
+         SELECT $2, tenant_id, $3, last_used_step, confirmed_at, failed_attempts, locked_until
+           FROM shared.mfa_totp
+          WHERE api_key_id = $1 AND confirmed_at IS NOT NULL",
+    )
+    .bind(from)
+    .bind(to)
+    .bind(wrapped_for_to)
+    .execute(&mut *conn)
+    .await
+    .map_err(|e| VaultError::Database {
+        reason: format!("could not carry the MFA enrolment: {e}"),
+    })?;
+    if copied.rows_affected() != 1 {
+        return Err(VaultError::ValidationError {
+            field: "mfa".into(),
+            reason: "no confirmed enrolment to carry".into(),
+        });
+    }
+
+    sqlx::query(
+        "INSERT INTO shared.mfa_recovery_codes (api_key_id, tenant_id, code_hash, used_at, created_at)
+         SELECT $2, tenant_id, code_hash, used_at, created_at
+           FROM shared.mfa_recovery_codes WHERE api_key_id = $1",
+    )
+    .bind(from)
+    .bind(to)
+    .execute(&mut *conn)
+    .await
+    .map_err(|e| VaultError::Database {
+        reason: format!("could not carry the recovery codes: {e}"),
+    })?;
+    Ok(())
+}
+
 /// Remove an enrolment and its recovery codes.
 ///
 /// In this region only. Replication never removes an enrolment (a peer
