@@ -282,15 +282,28 @@ async fn ready_handler(State(state): State<AppState>) -> impl IntoResponse {
     }
 }
 
-/// A store failure as a response. A missing policy is `Ok(None)`, so an error
-/// means the store could not answer, which is not the caller's fault.
-fn store_unavailable(err: wslvault_core::error::VaultError) -> axum::response::Response {
+/// A store failure as a response. A missing policy is `Ok(None)`. 503 (retry)
+/// only for an outage; anything else is a bug or bad data a retry cannot fix,
+/// so 500.
+fn store_error(err: wslvault_core::error::VaultError) -> axum::response::Response {
+    use wslvault_core::error::VaultError;
+    let (status, message) = match &err {
+        VaultError::ValidationError { field, reason } => {
+            (StatusCode::BAD_REQUEST, format!("{field}: {reason}"))
+        }
+        VaultError::Database { .. }
+        | VaultError::Storage { .. }
+        | VaultError::ServiceUnavailable { .. } => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "policy store unavailable".into(),
+        ),
+        _ => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "policy store error".into(),
+        ),
+    };
     tracing::error!(error = %err, "policy store error");
-    (
-        StatusCode::SERVICE_UNAVAILABLE,
-        Json(serde_json::json!({ "message": "policy store unavailable" })),
-    )
-        .into_response()
+    (status, Json(serde_json::json!({ "message": message }))).into_response()
 }
 
 /// GET /v1/policies
@@ -301,7 +314,7 @@ async fn list_policies(State(state): State<AppState>, headers: HeaderMap) -> imp
     };
     let docs = match state.store.get_all_for_tenant(&tid).await {
         Ok(d) => d,
-        Err(e) => return store_unavailable(e),
+        Err(e) => return store_error(e),
     };
     let dtos: Vec<_> = docs.into_iter().map(doc_to_dto).collect();
     (StatusCode::OK, Json(dtos)).into_response()
@@ -328,7 +341,7 @@ async fn create_policy(
         }
     };
     if let Err(e) = state.store.put_policy(&tid, doc.clone()).await {
-        return store_unavailable(e);
+        return store_error(e);
     }
     {
         let mut guard = state.compiled.write().await;
@@ -349,7 +362,7 @@ async fn get_policy(
     };
     match state.store.get_policy(&tid, &name).await {
         Ok(Some(doc)) => (StatusCode::OK, Json(doc_to_dto(doc))).into_response(),
-        Err(e) => store_unavailable(e),
+        Err(e) => store_error(e),
         Ok(None) => (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({ "message": "policy not found" })),
@@ -381,7 +394,7 @@ async fn upsert_policy(
         }
     };
     if let Err(e) = state.store.put_policy(&tid, doc.clone()).await {
-        return store_unavailable(e);
+        return store_error(e);
     }
     {
         let mut guard = state.compiled.write().await;
@@ -401,7 +414,7 @@ async fn delete_policy(
         Err(r) => return r,
     };
     match state.store.delete_policy(&tid, &name).await {
-        Err(e) => store_unavailable(e),
+        Err(e) => store_error(e),
         Ok(true) => {
             // Drop it from the live snapshot too. Without this the deleted
             // policy keeps granting access until the next background
@@ -879,6 +892,33 @@ mod tests {
         assert_eq!(
             call(&state, "GET", "/ready", None, None).await,
             StatusCode::OK
+        );
+    }
+
+    /// Only an outage is 503: clients retry that, never a permanent error.
+    #[test]
+    fn only_an_outage_is_503() {
+        use wslvault_core::error::VaultError;
+        let r = || "x".to_string();
+        let status = |e| store_error(e).status();
+        for outage in [
+            VaultError::Database { reason: r() },
+            VaultError::Storage { reason: r() },
+            VaultError::ServiceUnavailable { service: r() },
+        ] {
+            let shown = outage.to_string();
+            assert_eq!(status(outage), StatusCode::SERVICE_UNAVAILABLE, "{shown}");
+        }
+        assert_eq!(
+            status(VaultError::Internal { reason: r() }),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+        assert_eq!(
+            status(VaultError::ValidationError {
+                field: r(),
+                reason: r()
+            }),
+            StatusCode::BAD_REQUEST
         );
     }
 }

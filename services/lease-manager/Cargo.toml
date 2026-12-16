@@ -2,6 +2,7 @@
 name = "lease-manager"
 version = "0.1.0"
 edition = "2021"
+rust-version.workspace = true
 description = "Lease lifecycle management with automatic expiration"
 license = "Apache-2.0"
 

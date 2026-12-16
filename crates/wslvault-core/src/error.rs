@@ -33,6 +33,11 @@ pub enum VaultError {
     #[error("lease not found: {lease_id}")]
     LeaseNotFound { lease_id: String },
 
+    /// No pending rotation with this id on this secret in this tenant, or it
+    /// expired. Another tenant's rotation reads the same, disclosing nothing.
+    #[error("rotation {rotation_id} not found or expired")]
+    RotationNotFound { rotation_id: String },
+
     // Cryptographic errors
     #[error("encryption failed: {reason}")]
     EncryptionFailed { reason: String },
@@ -114,6 +119,7 @@ impl VaultError {
             VaultError::TenantNotFound { .. } => "not_found",
             VaultError::KeyNotFound { .. } => "not_found",
             VaultError::LeaseNotFound { .. } => "not_found",
+            VaultError::RotationNotFound { .. } => "not_found",
             VaultError::EncryptionFailed { .. } => "encryption_failed",
             VaultError::DecryptionFailed => "decryption_failed",
             VaultError::KeyRotationFailed { .. } => "key_rotation_failed",
@@ -145,7 +151,8 @@ impl VaultError {
             VaultError::SecretNotFound { .. }
             | VaultError::TenantNotFound { .. }
             | VaultError::KeyNotFound { .. }
-            | VaultError::LeaseNotFound { .. } => 404,
+            | VaultError::LeaseNotFound { .. }
+            | VaultError::RotationNotFound { .. } => 404,
             VaultError::CasConflict { .. } | VaultError::RotationPending { .. } => 409,
             VaultError::VersionDestroyed { .. } => 410,
             VaultError::QuotaExceeded { .. } => 429,
