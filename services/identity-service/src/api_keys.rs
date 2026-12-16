@@ -1929,6 +1929,10 @@ pub async fn handle_mfa_verify(
                 .into_response();
         }
     };
+    // Only a read: give the connection back before verifying, which opens its
+    // own scope and signs the token with a third. Holding them together let a
+    // few concurrent MFA logins take every connection in identity's pool.
+    drop(scope);
 
     let accepted = match verify_second_factor(pool, crypto, &enrolment, &pending, &req.code).await {
         Ok(v) => v,
@@ -2110,8 +2114,8 @@ async fn verify_second_factor(
     let secret = String::from_utf8(secret_bytes)
         .map_err(|_| "stored TOTP secret is not valid UTF-8".to_string())?;
 
-    // Its own scope: this runs from a match arm where the caller's scope is
-    // already borrowed, and every write here belongs to the same tenant anyway.
+    // Its own scope, committed here: a wrong code's count must stick even
+    // though the login then fails.
     let mut scope = mfa_scope(pool, &pending.tenant_id).await?;
     let verdict = prove_second_factor(scope.conn(), pending.api_key_id, &secret, code).await?;
     scope.commit().await.map_err(|e| e.to_string())?;
