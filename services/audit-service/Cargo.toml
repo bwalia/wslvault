@@ -2,6 +2,7 @@
 name = "audit-service"
 version = "0.1.0"
 edition = "2021"
+rust-version.workspace = true
 description = "Immutable audit logging with PostgreSQL and S3 sinks"
 license = "Apache-2.0"
 

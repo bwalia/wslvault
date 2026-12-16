@@ -2,6 +2,7 @@
 name = "identity-service"
 version = "0.1.0"
 edition = "2021"
+rust-version.workspace = true
 description = "Identity provider: SCIM, OAuth2/OIDC, machine identities, mTLS"
 license = "Apache-2.0"
 

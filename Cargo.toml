@@ -23,6 +23,10 @@ members = [
     "wslvault-cli",
 ]
 
+[workspace.package]
+# Images build on rust:1.94; .clippy.toml lints against the same.
+rust-version = "1.94"
+
 [workspace.dependencies]
 tokio = { version = "1.40", features = ["full"] }
 tonic = { version = "0.12", features = ["tls", "transport"] }

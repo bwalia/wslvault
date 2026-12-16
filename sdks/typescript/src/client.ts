@@ -232,7 +232,7 @@ class SecretsSection extends BaseSection {
     });
   }
 
-  /** Soft-delete specific *versions* of a secret (or pass an empty array for all). */
+  /** Soft-delete specific *versions* of a secret (an empty array deletes the current version). */
   async delete(path: string, versions: number[] = []): Promise<void> {
     await this.client._request<void>("POST", `/v1/secret/delete/${encodePath(path)}`, {
       body: { versions },
