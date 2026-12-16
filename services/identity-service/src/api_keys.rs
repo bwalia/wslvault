@@ -52,7 +52,7 @@ use uuid::Uuid;
 use wslvault_core::types::tenant::TenantId;
 use wslvault_storage::{api_key_store, pool::DbPool};
 
-use crate::token::TokenManager;
+use crate::token::{TokenClaims, TokenManager};
 
 // ---------------------------------------------------------------------------
 // Key generation constants
@@ -1240,46 +1240,7 @@ impl AdminAuth {
         }
 
         // 2. Bearer JWT carrying the administrator policy.
-        let bearer = headers
-            .get(axum::http::header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.strip_prefix("Bearer "))
-            .map(str::trim)
-            .filter(|t| !t.is_empty())
-            .ok_or(AdminRejection::Unauthenticated)?;
-
-        // Revocation is checked before the signature is even considered, so a
-        // revoked token cannot mint keys. This gate verifies tokens itself
-        // rather than going through `resolve_identity`, so it does not inherit
-        // that function's revocation check and had none of its own: a revoked
-        // administrator token could call POST /v1/api-keys, receive a working
-        // key, and exchange it for clean tokens.
-        //
-        // Fails closed. An unreachable revocation list denies the request,
-        // because answering "not revoked" when the answer is unknown is exactly
-        // how a revoked credential keeps working.
-        match wslvault_core::auth::is_token_revoked(bearer).await {
-            Ok(false) => {}
-            Ok(true) => {
-                warn!("a revoked token was presented to api key management");
-                return Err(AdminRejection::Unauthenticated);
-            }
-            Err(e) => {
-                error!(error = %e.0, "revocation lookup failed — denying");
-                return Err(AdminRejection::Unauthenticated);
-            }
-        }
-
-        // Try the per-tenant EdDSA path first, then the legacy shared HS256.
-        //
-        // This used to be HS256 only, which broke every Bearer-authorised admin
-        // operation the moment issuance moved to per-tenant keys: the token was
-        // valid, the policy was right, and it could not be decoded. Found by
-        // logging into the UI and watching API-key management fail.
-        let claims =
-            crate::signing_keys::verify(&self.token_manager, self.signing_keys.as_ref(), bearer)
-                .await
-                .map_err(|_| AdminRejection::Unauthenticated)?;
+        let claims = self.bearer_claims(headers).await?;
 
         // A superuser is an administrator by definition: the claim already
         // grants cross-tenant access, so requiring a separate policy on top
@@ -1316,6 +1277,61 @@ impl AdminAuth {
             // reads across them. Escalating between the two must be deliberate.
             superuser: false,
         })
+    }
+
+    /// The caller's claims, if it is a superuser by its token's signed
+    /// `superuser` claim. The bootstrap `X-Admin-Token` is not accepted: it
+    /// names no one, and it sits in an environment variable.
+    pub async fn superuser(&self, headers: &HeaderMap) -> Result<TokenClaims, AdminRejection> {
+        let claims = self.bearer_claims(headers).await?;
+        if !claims.superuser {
+            warn!(principal = %claims.sub, "a superuser-only operation was refused");
+            return Err(AdminRejection::Forbidden);
+        }
+        Ok(claims)
+    }
+
+    /// The verified claims of the request's Bearer token.
+    async fn bearer_claims(&self, headers: &HeaderMap) -> Result<TokenClaims, AdminRejection> {
+        let bearer = headers
+            .get(axum::http::header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .ok_or(AdminRejection::Unauthenticated)?;
+
+        // Revocation is checked before the signature is even considered, so a
+        // revoked token cannot mint keys. This gate verifies tokens itself
+        // rather than going through `resolve_identity`, so it does not inherit
+        // that function's revocation check and had none of its own: a revoked
+        // administrator token could call POST /v1/api-keys, receive a working
+        // key, and exchange it for clean tokens.
+        //
+        // Fails closed. An unreachable revocation list denies the request,
+        // because answering "not revoked" when the answer is unknown is exactly
+        // how a revoked credential keeps working.
+        match wslvault_core::auth::is_token_revoked(bearer).await {
+            Ok(false) => {}
+            Ok(true) => {
+                warn!("a revoked token was presented to api key management");
+                return Err(AdminRejection::Unauthenticated);
+            }
+            Err(e) => {
+                error!(error = %e.0, "revocation lookup failed — denying");
+                return Err(AdminRejection::Unauthenticated);
+            }
+        }
+
+        // Try the per-tenant EdDSA path first, then the legacy shared HS256.
+        //
+        // This used to be HS256 only, which broke every Bearer-authorised admin
+        // operation the moment issuance moved to per-tenant keys: the token was
+        // valid, the policy was right, and it could not be decoded. Found by
+        // logging into the UI and watching API-key management fail.
+        crate::signing_keys::verify(&self.token_manager, self.signing_keys.as_ref(), bearer)
+            .await
+            .map_err(|_| AdminRejection::Unauthenticated)
     }
 }
 

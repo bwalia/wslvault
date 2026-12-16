@@ -691,6 +691,51 @@ impl KekStore {
         info!("cached key material dropped after seal");
     }
 
+    /// Drop the cached keys of every erased tenant (migration 051). Their
+    /// rows are gone, but a cached DEK would still decrypt the tenant's
+    /// ciphertext wherever it survives (a backup, an unvacuumed page) for any
+    /// caller of `Decrypt`, without the root key, until this pod restarts.
+    pub async fn forget_erased_tenants(&self) -> Result<(), VaultError> {
+        let Some(pool) = &self.inner.db_pool else {
+            return Ok(());
+        };
+        // The raw pool is fine: system.tenants has no row-level security.
+        let erased: std::collections::HashSet<Uuid> =
+            wslvault_storage::tenant_store::erased_tenant_ids(pool)
+                .await?
+                .into_iter()
+                .collect();
+        if erased.is_empty() {
+            return Ok(());
+        }
+        let kept = |tenant: &str| Uuid::parse_str(tenant).map_or(true, |t| !erased.contains(&t));
+        // Looked for under read locks, one at a time, so this runs every few
+        // seconds without stalling encryption; written only to evict.
+        let keks = self.inner.tenant_keks.read().await.keys().any(|t| !kept(t));
+        let deks = self
+            .inner
+            .deks
+            .read()
+            .await
+            .values()
+            .any(|d| !kept(&d.tenant_id));
+        let current = self.inner.current_dek.read().await.keys().any(|t| !kept(t));
+        if keks {
+            self.inner.tenant_keks.write().await.retain(|t, _| kept(t));
+        }
+        if deks {
+            self.inner
+                .deks
+                .write()
+                .await
+                .retain(|_, d| kept(&d.tenant_id));
+        }
+        if current {
+            self.inner.current_dek.write().await.retain(|t, _| kept(t));
+        }
+        Ok(())
+    }
+
     /// Cache a DEK unless the vault was sealed meanwhile. `forget_keys` takes
     /// this lock after `seal()`, so a DEK cached here is either refused or
     /// cleared afterwards; an in-flight call can't put key material back.
@@ -1775,6 +1820,90 @@ mod tests {
         // The ephemeral store has no other copy, so it kept its keys.
         store.inner.seal.unseal_with_root_key(root).await;
         assert_eq!(&*store.get_dek(&key_id, tenant).await.unwrap(), &*before);
+    }
+
+    /// An erased tenant's keys leave the cache, so ciphertext it left behind
+    /// no longer decrypts here; another tenant's keys stay. Also on a pod whose
+    /// cache holds an erased tenant's DEK but no current DEK for it, as one
+    /// that only decrypts (or only served GenerateDek) does. Tenants are made
+    /// cross-tenant, so this runs as the app role too.
+    #[tokio::test]
+    async fn an_erased_tenants_cached_keys_are_dropped() {
+        let Ok(url) = std::env::var("DATABASE_URL") else {
+            return;
+        };
+        let config = wslvault_core::config::DatabaseConfig {
+            url,
+            ..Default::default()
+        };
+        let pool = DbPool::connect(&config)
+            .await
+            .expect("connect DATABASE_URL");
+        let (gone, kept, minted) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+        let mut scope = pool.begin_cross_tenant("test: seed").await.unwrap();
+        for t in [gone, kept, minted] {
+            sqlx::query(
+                "INSERT INTO system.tenants (id, slug, display_name, tier, root_key_id)
+                 VALUES ($1, 'kek-erase-' || $1::text, 'x', 'shared', 'x')",
+            )
+            .bind(t)
+            .execute(scope.conn())
+            .await
+            .unwrap();
+        }
+        scope.commit().await.unwrap();
+        let store = KekStore::with_db(&BASE64.encode([7u8; 32]), pool.clone())
+            .await
+            .expect("KekStore::with_db");
+        let (gone_s, kept_s, minted_s) = (gone.to_string(), kept.to_string(), minted.to_string());
+        let gone_dek = store.current_dek_for_encrypt(&gone_s).await.unwrap();
+        let kept_dek = store.current_dek_for_encrypt(&kept_s).await.unwrap();
+        // Another pod, whose only DEK for `minted` is not its current one.
+        let other = KekStore::with_db(&BASE64.encode([7u8; 32]), pool.clone())
+            .await
+            .expect("KekStore::with_db");
+        let minted_dek = other
+            .generate_and_store_dek(&minted_s, "test")
+            .await
+            .unwrap();
+        assert!(other.inner.current_dek.read().await.is_empty());
+
+        for t in [gone, minted] {
+            let tid = TenantId(t);
+            let mut scope = pool.begin_tenant(&tid).await.unwrap();
+            sqlx::query("UPDATE system.tenants SET deleted_at = now() WHERE id = $1")
+                .bind(t)
+                .execute(scope.conn())
+                .await
+                .unwrap();
+            wslvault_storage::tenant_store::erase_tenant(
+                scope.conn(),
+                &tid,
+                "su",
+                chrono::Utc::now(),
+            )
+            .await
+            .unwrap();
+            scope.commit().await.unwrap();
+        }
+        for (s, dek, t) in [
+            (&store, &gone_dek, &gone_s),
+            (&other, &minted_dek, &minted_s),
+        ] {
+            assert!(
+                s.get_dek(dek, t).await.is_ok(),
+                "sanity: the cache outlives the rows"
+            );
+            s.forget_erased_tenants().await.unwrap();
+            assert!(matches!(
+                s.get_dek(dek, t).await,
+                Err(VaultError::KeyNotFound { .. })
+            ));
+            assert!(!s.inner.tenant_keks.read().await.contains_key(t));
+        }
+        assert!(!store.inner.current_dek.read().await.contains_key(&gone_s));
+        assert!(store.get_dek(&kept_dek, &kept_s).await.is_ok());
+        assert!(store.inner.tenant_keks.read().await.contains_key(&kept_s));
     }
 
     /// A store backed by the CI database, with a fresh tenant row, or `None`
