@@ -73,3 +73,46 @@ impl AuditClient {
         });
     }
 }
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::audit_proto::audit_service_server::{AuditService, AuditServiceServer};
+    use super::audit_proto::*;
+    use std::sync::{Arc, Mutex};
+    use tonic::{Request, Response, Status};
+
+    /// An audit-service that records every event it is sent.
+    struct Recording(Arc<Mutex<Vec<EmitEventRequest>>>);
+
+    #[tonic::async_trait]
+    impl AuditService for Recording {
+        async fn emit_event(
+            &self,
+            req: Request<EmitEventRequest>,
+        ) -> Result<Response<EmitEventResponse>, Status> {
+            self.0.lock().unwrap().push(req.into_inner());
+            Ok(Response::new(EmitEventResponse::default()))
+        }
+        async fn query_events(
+            &self,
+            _: Request<QueryEventsRequest>,
+        ) -> Result<Response<QueryEventsResponse>, Status> {
+            Err(Status::unimplemented("test"))
+        }
+    }
+
+    /// Serve on a fresh port; returns the endpoint and the events received.
+    pub(crate) async fn serve() -> (String, Arc<Mutex<Vec<EmitEventRequest>>>) {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let incoming =
+            tonic::transport::server::TcpIncoming::from_listener(listener, true, None).unwrap();
+        tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_service(AuditServiceServer::new(Recording(events.clone())))
+                .serve_with_incoming(incoming),
+        );
+        (format!("http://{addr}"), events)
+    }
+}

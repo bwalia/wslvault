@@ -37,6 +37,7 @@ use crate::policy_client::PolicyClient;
 
 use wslvault_core::metrics::collector::{SECRETS_MANAGED, SECRET_OPERATIONS_TOTAL};
 use wslvault_core::VaultError;
+use wslvault_storage::secret_store::ListedSecret;
 
 // ─── Shared app state ────────────────────────────────────────────────────────
 
@@ -1392,27 +1393,11 @@ pub async fn list_secrets(
         return vault_err_to_response(e);
     }
 
-    // Any store error fails the request. Both used to be swallowed: a failed
-    // list answered 200 with no secrets, and a failed metadata read showed
-    // the secret as INT with no tags, which an environment or tag filter
-    // then dropped.
-    let listed: Result<Vec<(String, String, Vec<String>)>, VaultError> = async {
-        let mut paths = state.store.list(&tenant_id, &prefix).await?;
-        paths.sort();
-        let mut labelled = Vec::with_capacity(paths.len());
-        for path in paths {
-            let (environment, tags) = match state.store.get_metadata(&tenant_id, &path).await {
-                Ok(entry) => (entry.environment, entry.tags),
-                // Gone since it was listed.
-                Err(VaultError::SecretNotFound { .. }) => ("INT".to_string(), Vec::new()),
-                Err(e) => return Err(e),
-            };
-            labelled.push((path, environment, tags));
-        }
-        Ok(labelled)
-    }
-    .await;
-    let labelled = match listed {
+    // A store error fails the request. It used to be swallowed, so a failed
+    // list answered 200 with no secrets. Environment and tags come from the
+    // same read: one query, so one failure point.
+    let listed = state.store.list(&tenant_id, &prefix).await;
+    let mut labelled = match listed {
         Ok(l) => l,
         Err(e) => {
             state
@@ -1445,9 +1430,16 @@ pub async fn list_secrets(
         .filter(|s| !s.is_empty())
         .map(|s| s.to_lowercase());
 
+    labelled.sort_by(|a, b| a.path.cmp(&b.path));
     let mut secrets = Vec::new();
     let mut filtered_paths = Vec::new();
-    for (path, environment, tags) in labelled {
+    for ListedSecret {
+        path,
+        environment,
+        tags,
+    } in labelled
+    {
+        let environment = environment.to_string();
         if let Some(ref want) = env_filter {
             if environment.to_uppercase() != *want {
                 continue;
@@ -2640,6 +2632,7 @@ mod tenant_guard_tests {
 #[allow(clippy::await_holding_lock)]
 mod list_tests {
     use super::*;
+    use crate::audit_client::audit_proto::EmitEventRequest;
     use crate::kv_store::{KvStore, RotationInfo, SecretEntry, VersionEntry, VersionMeta};
     use crate::policy_client::tests::{serve, Answer};
     use axum::body::Body;
@@ -2653,31 +2646,17 @@ mod list_tests {
         }
     }
 
-    fn not_found() -> VaultError {
-        VaultError::SecretNotFound {
-            path: "app/a".into(),
-            version: None,
-        }
-    }
-
-    /// Fails listing, or lists `app/a` and fails reading its metadata.
+    /// Every list fails.
     #[derive(Debug)]
-    struct Failing {
-        list_fails: bool,
-        metadata: fn() -> VaultError,
-    }
+    struct Failing;
 
     #[async_trait::async_trait]
     impl SecretStoreBackend for Failing {
-        async fn list(&self, _: &str, _: &str) -> Result<Vec<String>, VaultError> {
-            if self.list_fails {
-                Err(outage())
-            } else {
-                Ok(vec!["app/a".into()])
-            }
+        async fn list(&self, _: &str, _: &str) -> Result<Vec<ListedSecret>, VaultError> {
+            Err(outage())
         }
         async fn get_metadata(&self, _: &str, _: &str) -> Result<SecretEntry, VaultError> {
-            Err((self.metadata)())
+            unimplemented!()
         }
         async fn get(&self, _: &str, _: &str, _: Option<u32>) -> Result<VersionEntry, VaultError> {
             unimplemented!()
@@ -2737,17 +2716,18 @@ mod list_tests {
     }
 
     /// `GET /v1/secret/list{query}` through the real router, with a
-    /// policy-engine that allows it.
+    /// policy-engine that allows it. Also returns what the audit-service got.
     async fn list(
         store: Arc<dyn SecretStoreBackend>,
         query: &str,
-    ) -> (StatusCode, serde_json::Value) {
+    ) -> (StatusCode, serde_json::Value, Vec<EmitEventRequest>) {
         let (policy, _) = serve(Answer::Allow, None).await;
+        let (audit, events) = crate::audit_client::tests::serve().await;
         let unused = "http://127.0.0.1:1".to_string();
         let router = build_router(
             store,
             unused.clone(),
-            AuditClient::new(unused.clone()),
+            AuditClient::new(audit),
             PolicyClient::new(policy),
             LeaseClient::new(unused),
             None,
@@ -2768,49 +2748,59 @@ mod list_tests {
         let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
             .await
             .unwrap();
-        (status, serde_json::from_slice(&body).unwrap())
+        // Events are sent from a spawned task: wait for the one this request
+        // emits.
+        for _ in 0..200 {
+            if !events.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let events = events.lock().unwrap().clone();
+        (status, serde_json::from_slice(&body).unwrap(), events)
     }
 
+    /// The failure is also audited, as a failed `secret.list`.
     #[tokio::test]
     async fn a_failed_list_is_an_error_not_an_empty_list() {
-        let store = Arc::new(Failing {
-            list_fails: true,
-            metadata: outage,
-        });
-        let (status, body) = list(store, "").await;
+        let (status, body, events) = list(Arc::new(Failing), "?prefix=app").await;
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
-    }
-
-    /// A secret whose labels could not be read is not shown as an unlabelled
-    /// INT secret, nor dropped by a filter.
-    #[tokio::test]
-    async fn a_failed_metadata_read_is_an_error() {
-        let store = Arc::new(Failing {
-            list_fails: false,
-            metadata: outage,
-        });
-        let (status, body) = list(store, "?environment=PROD").await;
-        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
-    }
-
-    /// A secret deleted between the list and its metadata read is not an
-    /// outage: it is listed as before.
-    #[tokio::test]
-    async fn a_secret_gone_since_listing_is_not_an_error() {
-        let store = Arc::new(Failing {
-            list_fails: false,
-            metadata: not_found,
-        });
-        let (status, body) = list(store, "").await;
-        assert_eq!(status, StatusCode::OK, "{body}");
-        assert_eq!(body["paths"], serde_json::json!(["app/a"]));
+        let [event] = events.as_slice() else {
+            panic!("one audit event expected: {events:?}");
+        };
+        assert_eq!(
+            (
+                event.action.as_str(),
+                event.outcome.as_str(),
+                event.tenant_id.as_str(),
+                event.resource.as_str()
+            ),
+            ("secret.list", "failure", "acme", "app")
+        );
+        assert!(
+            event.outcome_detail.contains("connection refused"),
+            "{event:?}"
+        );
     }
 
     #[tokio::test]
     async fn secrets_are_listed_and_filtered() {
         let store = KvStore::new();
-        for (path, env) in [("app/b", "PROD"), ("app/a", "TEST"), ("other/c", "PROD")] {
-            let meta = HashMap::from([("environment".to_string(), env.to_string())]);
+        // Enough paths that hash order is unlikely to be sorted by chance.
+        let secrets = [
+            ("app/b", "PROD"),
+            ("app/e", "INT"),
+            ("app/a", "TEST"),
+            ("app/f", "INT"),
+            ("app/c", "INT"),
+            ("app/d", "INT"),
+            ("other/c", "PROD"),
+        ];
+        for (path, env) in secrets {
+            let meta = HashMap::from([
+                ("environment".to_string(), env.to_string()),
+                ("tags".to_string(), format!("{env}-tag")),
+            ]);
             SecretStoreBackend::put(
                 store.as_ref(),
                 "acme",
@@ -2824,10 +2814,17 @@ mod list_tests {
             .await
             .unwrap();
         }
-        let (status, body) = list(store.clone(), "?prefix=app").await;
+        let (status, body, events) = list(store.clone(), "?prefix=app").await;
         assert_eq!(status, StatusCode::OK, "{body}");
-        assert_eq!(body["paths"], serde_json::json!(["app/a", "app/b"]));
-        let (_, body) = list(store, "?prefix=app&environment=prod").await;
+        assert_eq!(
+            body["paths"],
+            serde_json::json!(["app/a", "app/b", "app/c", "app/d", "app/e", "app/f"])
+        );
+        assert_eq!(body["secrets"][1]["environment"], "PROD", "{body}");
+        assert_eq!(events[0].outcome, "success");
+        let (_, body, _) = list(store.clone(), "?prefix=app&environment=prod").await;
         assert_eq!(body["paths"], serde_json::json!(["app/b"]));
+        let (_, body, _) = list(store, "?tag=TEST-TAG").await;
+        assert_eq!(body["paths"], serde_json::json!(["app/a"]));
     }
 }

@@ -395,12 +395,16 @@ impl SecretStoreBackend for PgSecretBackend {
     ///
     /// Errors are returned. They used to become an empty list, so during a
     /// database outage every caller was told the tenant had no secrets.
-    async fn list(&self, tenant_id: &str, prefix: &str) -> Result<Vec<String>, VaultError> {
+    async fn list(
+        &self,
+        tenant_id: &str,
+        prefix: &str,
+    ) -> Result<Vec<secret_store::ListedSecret>, VaultError> {
         let tid = Self::parse_tenant_id(tenant_id)?;
         let mut scope = self.pool.begin_tenant(&tid).await?;
-        let paths = secret_store::list_secret_paths(scope.conn(), &tid, prefix).await?;
+        let listed = secret_store::list_secrets(scope.conn(), &tid, prefix, None, None).await?;
         scope.commit().await?;
-        Ok(paths)
+        Ok(listed)
     }
 
     /// Retrieve metadata for a secret path without loading any secret material.
@@ -784,30 +788,84 @@ mod tests {
         assert!(matches!(err, VaultError::Database { .. }), "{err:?}");
     }
 
+    /// A tenant id that is not a UUID names no tenant here. It is refused (400),
+    /// as by every other method, not answered as a tenant with no secrets.
     #[tokio::test]
-    async fn list_returns_the_tenants_paths_under_the_prefix() {
+    async fn a_list_for_a_tenant_id_that_is_not_a_uuid_fails() {
+        let unused = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://nobody@127.0.0.1:1/none")
+            .unwrap();
+        let backend = PgSecretBackend::new(DbPool::from_pool(unused));
+        let err = backend.list("not-a-uuid", "").await.unwrap_err();
+        assert!(matches!(err, VaultError::ValidationError { .. }), "{err:?}");
+    }
+
+    /// A query that fails on a reachable database is an error too. Another
+    /// connection holds `shared.secrets` locked, and this pool waits 50 ms
+    /// for a lock.
+    #[tokio::test]
+    async fn a_list_whose_query_fails_is_an_error() {
+        let Some((pool, tenant)) = db_tenant().await else {
+            return;
+        };
+        let url = std::env::var("DATABASE_URL").unwrap();
+        let impatient = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .after_connect(|conn, _| {
+                Box::pin(async move {
+                    sqlx::query("SET lock_timeout = '50ms'")
+                        .execute(conn)
+                        .await?;
+                    Ok(())
+                })
+            })
+            .connect(&url)
+            .await
+            .unwrap();
+        let backend = PgSecretBackend::new(DbPool::from_pool(impatient));
+
+        let mut locker = pool.inner().begin().await.unwrap();
+        sqlx::query("LOCK TABLE shared.secrets IN ACCESS EXCLUSIVE MODE")
+            .execute(&mut *locker)
+            .await
+            .unwrap();
+        let listed = backend.list(&tenant.to_string(), "").await;
+        locker.rollback().await.unwrap();
+
+        match listed {
+            Err(VaultError::Database { reason }) => {
+                assert!(reason.contains("lock timeout"), "{reason}")
+            }
+            other => panic!("expected a database error, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn list_returns_the_tenants_secrets_under_the_prefix() {
         let Some((pool, tenant)) = db_tenant().await else {
             return;
         };
         let backend = PgSecretBackend::new(pool);
         let tid = tenant.to_string();
-        for path in ["app/b", "app/a", "other/c"] {
+        for (path, env) in [("app/b", "PROD"), ("app/a", "TEST"), ("other/c", "INT")] {
+            let meta = HashMap::from([
+                ("environment".to_string(), env.to_string()),
+                ("tags".to_string(), "x,y".to_string()),
+            ]);
             backend
-                .put(
-                    &tid,
-                    path,
-                    "ct".into(),
-                    "dek".into(),
-                    None,
-                    HashMap::new(),
-                    None,
-                )
+                .put(&tid, path, "ct".into(), "dek".into(), None, meta, None)
                 .await
                 .unwrap();
         }
+        let listed = backend.list(&tid, "app/").await.unwrap();
+        let got: Vec<_> = listed
+            .iter()
+            .map(|s| (s.path.as_str(), s.environment.as_str(), s.tags.clone()))
+            .collect();
+        let tags = vec!["x".to_string(), "y".to_string()];
         assert_eq!(
-            backend.list(&tid, "app/").await.unwrap(),
-            ["app/a", "app/b"]
+            got,
+            [("app/a", "TEST", tags.clone()), ("app/b", "PROD", tags)]
         );
         assert_eq!(backend.list(&tid, "").await.unwrap().len(), 3);
     }
