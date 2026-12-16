@@ -169,7 +169,7 @@ A new tenant gets a seeded `default` policy: `secret/**` read/write/list/delete 
 - Deny wins. `*` matches one path segment; `**` matches many.
 - The snapshot is keyed by (tenant_id, name) and recompiled every 5 s.
 - A stored document this binary can't decode is enforced as deny-all under its name; reads mark it `unreadable: true` (HTTP and gRPC).
-- A snapshot not refreshed for 6 compile intervals (30 s) is not served: Authorize answers UNAVAILABLE (callers fail closed) and `/ready` 503. Each read of the store is bounded to 2 intervals. Liveness (`/health`) fails only once the compile task has died. gRPC connections are closed after 5 min so callers re-resolve to a ready pod.
+- A snapshot not refreshed for 6 compile intervals (30 s) is not served: Authorize answers UNAVAILABLE (callers fail closed) and `/ready` 503. Each read of the store is bounded to 2 intervals. Liveness (`/health`) fails only once the compile task has died. gRPC connections are closed after 5 min so callers re-resolve to a ready pod; secret-engine retries a failed Authorize once on a new connection, because a call can race that close.
 
 ### Isolation layers, strongest first
 

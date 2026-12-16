@@ -80,15 +80,28 @@ impl PolicyClient {
         let mut client =
             PolicyServiceClient::new(wslvault_core::grpc_auth::authed(self.channel.clone()));
 
-        let response = client
-            .authorize(policy_proto::AuthorizeRequest {
-                tenant_id: tenant_id.to_string(),
-                principal_id: principal_id.to_string(),
-                policies: policies.to_vec(),
-                action: action.to_string(),
-                resource: resource.to_string(),
-            })
-            .await
+        let request = policy_proto::AuthorizeRequest {
+            tenant_id: tenant_id.to_string(),
+            principal_id: principal_id.to_string(),
+            policies: policies.to_vec(),
+            action: action.to_string(),
+            resource: resource.to_string(),
+        };
+
+        // policy-engine closes each connection after a few minutes, so this
+        // channel moves off a pod that has gone unready. A call sent while the
+        // channel is learning of the close fails before the server answers it
+        // (Cancelled, Unavailable or Internal, depending on timing), and the
+        // channel can hand a call straight back to the closing connection. So
+        // retry once, on a connection of its own. Authorize only reads: a retry
+        // can't grant more than one call would, and a second failure still
+        // denies.
+        let response = match client.authorize(request.clone()).await {
+            Err(_) => self.authorize_on_a_new_connection(request).await,
+            ok => ok,
+        };
+
+        let response = response
             .map_err(|rpc_err| {
                 warn!(
                     error = %rpc_err,
@@ -135,5 +148,129 @@ impl PolicyClient {
                 reason,
             })
         }
+    }
+
+    async fn authorize_on_a_new_connection(
+        &self,
+        request: policy_proto::AuthorizeRequest,
+    ) -> Result<tonic::Response<policy_proto::AuthorizeResponse>, tonic::Status> {
+        let unavailable = |e: tonic::transport::Error| tonic::Status::unavailable(e.to_string());
+        let channel = tonic::transport::Endpoint::from_shared(self.endpoint.clone())
+            .map_err(unavailable)?
+            .connect_timeout(std::time::Duration::from_secs(3))
+            .connect()
+            .await
+            .map_err(unavailable)?;
+        PolicyServiceClient::new(wslvault_core::grpc_auth::authed(channel))
+            .authorize(request)
+            .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::policy_proto::policy_service_server::{PolicyService, PolicyServiceServer};
+    use super::policy_proto::*;
+    use super::*;
+    use std::time::Duration;
+    use tonic::{Request, Response, Status};
+
+    struct AllowAll;
+
+    #[tonic::async_trait]
+    impl PolicyService for AllowAll {
+        async fn authorize(
+            &self,
+            _: Request<AuthorizeRequest>,
+        ) -> Result<Response<AuthorizeResponse>, Status> {
+            Ok(Response::new(AuthorizeResponse {
+                allowed: true,
+                ..Default::default()
+            }))
+        }
+        async fn put_policy(
+            &self,
+            _: Request<PutPolicyRequest>,
+        ) -> Result<Response<PutPolicyResponse>, Status> {
+            Err(Status::unimplemented("test"))
+        }
+        async fn delete_policy(
+            &self,
+            _: Request<DeletePolicyRequest>,
+        ) -> Result<Response<DeletePolicyResponse>, Status> {
+            Err(Status::unimplemented("test"))
+        }
+        async fn list_policies(
+            &self,
+            _: Request<ListPoliciesRequest>,
+        ) -> Result<Response<ListPoliciesResponse>, Status> {
+            Err(Status::unimplemented("test"))
+        }
+        async fn get_policy(
+            &self,
+            _: Request<GetPolicyRequest>,
+        ) -> Result<Response<GetPolicyResponse>, Status> {
+            Err(Status::unimplemented("test"))
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_policy_engine_denies() {
+        let client = PolicyClient::new("http://127.0.0.1:1".into());
+        let result = client.authorize("t", "p", &[], "read", "secret/x").await;
+        assert!(
+            matches!(result, Err(VaultError::ServiceUnavailable { .. })),
+            "{result:?}"
+        );
+    }
+
+    /// policy-engine closes each connection after `max_connection_age`. A call
+    /// sent while the channel is learning of the close is cancelled before the
+    /// server sees it; it must not reach the caller as a refusal.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_closing_connection_does_not_refuse_a_request() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let incoming =
+            tonic::transport::server::TcpIncoming::from_listener(listener, true, None).unwrap();
+        tokio::spawn(
+            tonic::transport::Server::builder()
+                .max_connection_age(Duration::from_millis(20))
+                .add_service(PolicyServiceServer::new(AllowAll))
+                .serve_with_incoming(incoming),
+        );
+
+        let client = PolicyClient::new(format!("http://{addr}"));
+        let until = tokio::time::Instant::now() + Duration::from_secs(2);
+        let callers: Vec<_> = (0..8)
+            .map(|_| {
+                let client = client.clone();
+                tokio::spawn(async move {
+                    let (mut calls, mut refused) = (0u32, 0u32);
+                    while tokio::time::Instant::now() < until {
+                        calls += 1;
+                        if client
+                            .authorize("t", "p", &[], "read", "secret/x")
+                            .await
+                            .is_err()
+                        {
+                            refused += 1;
+                        }
+                    }
+                    (calls, refused)
+                })
+            })
+            .collect();
+        let (mut calls, mut refused) = (0, 0);
+        for caller in callers {
+            let (c, r) = caller.await.unwrap();
+            calls += c;
+            refused += r;
+        }
+        assert!(
+            calls > 1000,
+            "too few calls to cross many rollovers: {calls}"
+        );
+        assert_eq!(refused, 0, "{refused} of {calls} calls refused");
     }
 }
