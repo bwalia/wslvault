@@ -109,9 +109,9 @@ pub enum ApiKeyError {
     #[allow(dead_code)]
     RateLimitExceeded,
 
-    /// Wraps internal JWT-issuance failures surfaced from [`TokenManager`].
-    #[error("token issuance failed: {0}")]
-    TokenIssuance(String),
+    /// Token issuance failed; the detail is in the log, not the response.
+    #[error("{0}")]
+    TokenIssuance(crate::signing_keys::IssueError),
 
     /// The `tenant_id` on the request does not name a live tenant. Only the
     /// database backend can tell — the in-memory one has no tenant registry.
@@ -138,7 +138,7 @@ impl ApiKeyError {
             ApiKeyError::DuplicateName(_) => StatusCode::CONFLICT,
             ApiKeyError::InvalidKeyFormat => StatusCode::BAD_REQUEST,
             ApiKeyError::RateLimitExceeded => StatusCode::TOO_MANY_REQUESTS,
-            ApiKeyError::TokenIssuance(_) => StatusCode::INTERNAL_SERVER_ERROR,
+            ApiKeyError::TokenIssuance(e) => e.status(),
             ApiKeyError::TenantNotFound(_) => StatusCode::NOT_FOUND,
             ApiKeyError::Storage(_) => StatusCode::INTERNAL_SERVER_ERROR,
             ApiKeyError::MissingTenantId(_) => StatusCode::BAD_REQUEST,
@@ -154,7 +154,7 @@ impl ApiKeyError {
             ApiKeyError::DuplicateName(_) => "duplicate_name",
             ApiKeyError::InvalidKeyFormat => "invalid_key_format",
             ApiKeyError::RateLimitExceeded => "rate_limit_exceeded",
-            ApiKeyError::TokenIssuance(_) => "token_issuance_failed",
+            ApiKeyError::TokenIssuance(e) => e.code(),
             ApiKeyError::TenantNotFound(_) => "tenant_not_found",
             ApiKeyError::Storage(_) => "storage_error",
             ApiKeyError::MissingTenantId(_) => "missing_tenant_id",
@@ -1687,7 +1687,7 @@ pub(crate) async fn issue_for_tenant(
     tenant_id: &str,
     policies: Vec<String>,
     superuser: bool,
-) -> Result<(String, chrono::DateTime<chrono::Utc>), String> {
+) -> Result<(String, chrono::DateTime<chrono::Utc>), ApiKeyError> {
     crate::signing_keys::issue(
         &state.token_manager,
         state.signing_keys.as_ref(),
@@ -1698,6 +1698,11 @@ pub(crate) async fn issue_for_tenant(
         superuser,
     )
     .await
+    .map_err(|e| match e {
+        // Answered like a deleted tenant's key at lookup (`find_by_hash`).
+        crate::signing_keys::IssueError::TenantInactive => ApiKeyError::KeyNotFound,
+        e => ApiKeyError::TokenIssuance(e),
+    })
 }
 
 /// `POST /v1/auth/api-key` — exchange a raw API key for a short-lived JWT.
@@ -1799,10 +1804,7 @@ pub async fn handle_auth_api_key(
     .await
     {
         Ok(pair) => pair,
-        Err(err) => {
-            let api_err = ApiKeyError::TokenIssuance(err);
-            return api_err.into_response();
-        }
+        Err(err) => return err.into_response(),
     };
 
     if validation_result.is_superuser {
@@ -1973,7 +1975,7 @@ pub async fn handle_mfa_verify(
     .await
     {
         Ok(pair) => pair,
-        Err(err) => return ApiKeyError::TokenIssuance(err).into_response(),
+        Err(err) => return err.into_response(),
     };
 
     if pending.superuser {
