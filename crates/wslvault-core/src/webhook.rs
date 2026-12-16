@@ -199,23 +199,36 @@ mod tests {
         assert!(check_webhook_url(&format!("{longest}a")).is_err());
     }
 
-    /// The chart's lease-manager webhook egress rule excepts the IPv4
-    /// addresses `is_public` refuses, and no others: each excepted range's
-    /// edges and the addresses just past them, and every IPv4 address in
-    /// [`CASES`], are excepted exactly when refused.
+    /// The chart's lease-manager webhook egress rule has one peer, every
+    /// address but its except list, on 443 alone; and the except list holds
+    /// the IPv4 addresses `is_public` refuses, and no others: each excepted
+    /// range's edges and the addresses just past them, and every IPv4 address
+    /// in [`CASES`], are excepted exactly when refused.
     #[test]
     fn the_egress_rule_excepts_what_is_not_public() {
         let chart = include_str!("../../../deploy/helm/wslvault/templates/networkpolicies.yaml");
         let parts: Vec<&str> = chart.split("-lease-manager-webhook-egress").collect();
         assert_eq!(parts.len(), 2, "the rule is not in the chart");
-        let except: Vec<(u32, u32)> = parts[1]
-            .split("ports:")
-            .next()
-            .unwrap()
-            .lines()
-            .filter_map(|l| l.trim().strip_prefix("- ")?.split_whitespace().next())
-            .filter_map(|cidr| cidr.split_once('/'))
-            .map(|(ip, len)| {
+        let rule = parts[1].split("{{- end }}").next().unwrap();
+        let (_, egress) = rule.split_once("egress:").expect("no egress");
+        let (peers, ports) = egress.split_once("ports:").expect("no ports");
+        let lines = |text: &str| -> Vec<String> {
+            let lines = text.lines().map(|l| l.split('#').next().unwrap().trim());
+            lines.filter(|l| !l.is_empty()).map(str::to_owned).collect()
+        };
+        assert_eq!(lines(ports), ["- port: 443", "protocol: TCP"]);
+        let peers = lines(peers);
+        let at = peers
+            .iter()
+            .position(|l| l == "except:")
+            .expect("no except");
+        assert_eq!(peers[..at], ["- to:", "- ipBlock:", "cidr: 0.0.0.0/0"]);
+        // Every line after `except:` is a range: another peer would not be.
+        let except: Vec<(u32, u32)> = peers[at + 1..]
+            .iter()
+            .map(|l| {
+                let range = l.strip_prefix("- ").and_then(|r| r.split_once('/'));
+                let (ip, len) = range.unwrap_or_else(|| panic!("not a range: {l}"));
                 let ip: Ipv4Addr = ip.parse().unwrap();
                 let mask = u32::MAX.checked_shl(32 - len.parse::<u32>().unwrap());
                 (u32::from(ip), mask.unwrap_or(0))

@@ -2779,8 +2779,13 @@ mod client_ip_tests {
 
     const SPOOF: [(&str, &str); 2] = [("x-client-ip", "6.6.6.6"), ("x-forwarded-for", "6.6.6.6")];
 
-    /// Both mounts: the native API and the KV v2 one audit separately.
-    const URIS: [&str; 2] = ["/v1/secret/data/a", "/v1/kv/data/a"];
+    /// Both mounts: the native API and the KV v2 one audit separately. The
+    /// rotation schedule audits on its own path too.
+    const URIS: [&str; 3] = [
+        "/v1/secret/data/a",
+        "/v1/kv/data/a",
+        "/v1/secret/rotation-schedule/a",
+    ];
 
     #[tokio::test]
     async fn with_no_trusted_proxy_the_peer_is_recorded() {
