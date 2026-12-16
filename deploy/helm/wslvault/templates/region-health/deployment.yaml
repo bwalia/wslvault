@@ -74,6 +74,10 @@ spec:
             # configured" and the Regions and Cluster pages go blank.
             - name: VAULT_JWKS_URL
               value: "http://{{ include "wslvault.componentFullname" (dict "component" "identity-service" "context" $) }}:8082/v1/identity/.well-known/jwks.json"
+            {{- with $.Values.identityService.adminPolicy }}
+            - name: VAULT_ADMIN_POLICY
+              value: {{ . | quote }}
+            {{- end }}
             {{- include "wslvault.regionEnv" . | nindent 12 }}
             - name: REGION_HEALTH_LISTEN_ADDR
               value: {{ printf "0.0.0.0:%d" (int .Values.regionHealth.httpPort) | quote }}
