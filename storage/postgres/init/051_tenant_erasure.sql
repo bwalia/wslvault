@@ -29,7 +29,9 @@
 --     included, children first so each count is that table's own rows;
 --   - redacts the tenant's outbox events in place to {tenant_id, redacted}.
 --     The rows stay: a peer resumes from the id of the last event it read,
---     and a missing one halts it (044). tenant_erase events are kept whole;
+--     and a missing one halts it (044). tenant_erase events are kept whole.
+--     Tenant ids are matched case-insensitively: early payloads may hold
+--     non-canonical ones;
 --   - deletes the tenant's events parked here;
 --   - keeps the tenant row as a tombstone, so its id and slug are never
 --     reused and audit records still name it, and scrubs what describes it:
@@ -49,6 +51,13 @@
 --   its outcome read. Filtering on erased_at in the locking query would not
 --   wait, since the row it sees is not yet erased.
 --
+--   system.reannounce_erasures() sends a tenant_erase again for every tenant
+--   erased here. A replication agent rolled back below 051 loses erasures:
+--   its retry loop drops a parked tenant_erase as applied, and its producer
+--   serves them to older peers, which skip them. After rolling every agent
+--   forward again, run it in every region; a peer that already erased the
+--   tenant applies it as a no-op.
+--
 --   Kept on purpose: shared.audit_events (HMAC-chained per tenant; deleting
 --   breaks verification), system.revoked_tokens (deleting one would un-revoke
 --   a token still within its TTL; they expire and are reaped).
@@ -66,32 +75,11 @@
 -- The migration job runs this file in one transaction, holding the locks the
 -- ALTERs and CREATE TRIGGERs take until it commits. Queue behind an open
 -- transaction for at most this long rather than block writes behind the
--- queued lock. The migration job retries.
+-- queued lock. The migration job retries. The ALTERs of system.tenants and
+-- of the outbox come last: their ACCESS EXCLUSIVE locks stop every insert
+-- naming a tenant, or emitting an event, so they are not held while the
+-- triggers below queue for their tables.
 SET lock_timeout = '10s';
-
-ALTER TABLE system.tenants
-    ADD COLUMN IF NOT EXISTS erased_at TIMESTAMPTZ,
-    ADD COLUMN IF NOT EXISTS erased_by TEXT;
-
-ALTER TABLE system.tenants DROP CONSTRAINT IF EXISTS tenants_erased_check;
-ALTER TABLE system.tenants ADD CONSTRAINT tenants_erased_check CHECK (
-    (erased_at IS NULL) = (erased_by IS NULL)
-    AND (erased_at IS NULL OR deleted_at IS NOT NULL)
-);
-
-ALTER TABLE system.replication_events
-    DROP CONSTRAINT IF EXISTS replication_events_event_type_check;
-
-ALTER TABLE system.replication_events
-    ADD CONSTRAINT replication_events_event_type_check
-    CHECK (event_type IN (
-        'secret_upsert', 'secret_delete', 'secret_destroy',
-        'key_rotate', 'policy_update', 'policy_delete', 'tenant_update',
-        'region_failover', 'region_promote',
-        'api_key_upsert',
-        'dek_upsert',
-        'tenant_erase'
-    )) NOT VALID;
 
 -- The tables an erasure empties by their uuid tenant_id, children before
 -- parents: each count is then that table's own rows, not a cascade's. Every
@@ -226,14 +214,14 @@ BEGIN
     SET payload = jsonb_build_object('tenant_id', p_tenant, 'redacted', true)
     WHERE event_type <> 'tenant_erase'
       AND NOT payload ? 'redacted'
-      AND (payload->>'tenant_id' = p_tenant::text
-           OR (event_type = 'tenant_update' AND payload->>'id' = p_tenant::text));
+      AND (lower(payload->>'tenant_id') = p_tenant::text
+           OR (event_type = 'tenant_update' AND lower(payload->>'id') = p_tenant::text));
     GET DIAGNOSTICS n = ROW_COUNT;
     counts := counts || jsonb_build_object('system.replication_events', n);
 
     DELETE FROM system.replication_parked
-    WHERE event->'payload'->>'tenant_id' = p_tenant::text
-       OR entity = 'tenant:' || p_tenant::text;
+    WHERE lower(event->'payload'->>'tenant_id') = p_tenant::text
+       OR lower(entity) = 'tenant:' || p_tenant::text;
     GET DIAGNOSTICS n = ROW_COUNT;
     counts := counts || jsonb_build_object('system.replication_parked', n);
 
@@ -284,3 +272,55 @@ BEGIN
     GRANT USAGE ON SCHEMA pki TO wslvault_app;
     GRANT SELECT, DELETE ON ALL TABLES IN SCHEMA pki TO wslvault_app;
 END $$;
+
+ALTER TABLE system.tenants
+    ADD COLUMN IF NOT EXISTS erased_at TIMESTAMPTZ,
+    ADD COLUMN IF NOT EXISTS erased_by TEXT;
+
+ALTER TABLE system.tenants DROP CONSTRAINT IF EXISTS tenants_erased_check;
+ALTER TABLE system.tenants ADD CONSTRAINT tenants_erased_check CHECK (
+    (erased_at IS NULL) = (erased_by IS NULL)
+    AND (erased_at IS NULL OR deleted_at IS NOT NULL)
+);
+
+ALTER TABLE system.replication_events
+    DROP CONSTRAINT IF EXISTS replication_events_event_type_check;
+
+ALTER TABLE system.replication_events
+    ADD CONSTRAINT replication_events_event_type_check
+    CHECK (event_type IN (
+        'secret_upsert', 'secret_delete', 'secret_destroy',
+        'key_rotate', 'policy_update', 'policy_delete', 'tenant_update',
+        'region_failover', 'region_promote',
+        'api_key_upsert',
+        'dek_upsert',
+        'tenant_erase'
+    )) NOT VALID;
+
+-- See the header. Returns how many erasures it sent.
+CREATE OR REPLACE FUNCTION system.reannounce_erasures()
+RETURNS BIGINT
+LANGUAGE plpgsql
+SET search_path = pg_catalog
+AS $$
+DECLARE
+    n BIGINT;
+BEGIN
+    INSERT INTO system.replication_events
+        (event_type, source_region, payload, vector_clock)
+    SELECT 'tenant_erase',
+           system.current_region_id(),
+           jsonb_build_object(
+               'tenant_id', t.id,
+               'erased_at', t.erased_at,
+               'erased_by', t.erased_by,
+               'counts',    '{}'::jsonb,
+               'tenant',    system.tenant_replication_payload(t)
+           ),
+           '{}'::jsonb
+    FROM system.tenants t
+    WHERE t.erased_at IS NOT NULL;
+    GET DIAGNOSTICS n = ROW_COUNT;
+    RETURN n;
+END;
+$$;

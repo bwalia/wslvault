@@ -699,6 +699,7 @@ impl KekStore {
         let Some(pool) = &self.inner.db_pool else {
             return Ok(());
         };
+        // The raw pool is fine: system.tenants has no row-level security.
         let erased: std::collections::HashSet<Uuid> =
             wslvault_storage::tenant_store::erased_tenant_ids(pool)
                 .await?
@@ -708,13 +709,30 @@ impl KekStore {
             return Ok(());
         }
         let kept = |tenant: &str| Uuid::parse_str(tenant).map_or(true, |t| !erased.contains(&t));
-        self.inner.tenant_keks.write().await.retain(|t, _| kept(t));
-        self.inner
+        // Looked for under read locks, one at a time, so this runs every few
+        // seconds without stalling encryption; written only to evict.
+        let keks = self.inner.tenant_keks.read().await.keys().any(|t| !kept(t));
+        let deks = self
+            .inner
             .deks
-            .write()
+            .read()
             .await
-            .retain(|_, d| kept(&d.tenant_id));
-        self.inner.current_dek.write().await.retain(|t, _| kept(t));
+            .values()
+            .any(|d| !kept(&d.tenant_id));
+        let current = self.inner.current_dek.read().await.keys().any(|t| !kept(t));
+        if keks {
+            self.inner.tenant_keks.write().await.retain(|t, _| kept(t));
+        }
+        if deks {
+            self.inner
+                .deks
+                .write()
+                .await
+                .retain(|_, d| kept(&d.tenant_id));
+        }
+        if current {
+            self.inner.current_dek.write().await.retain(|t, _| kept(t));
+        }
         Ok(())
     }
 

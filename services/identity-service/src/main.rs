@@ -737,7 +737,8 @@ async fn main() -> Result<(), anyhow::Error> {
                 audit_client::AuditClient::new(
                     &std::env::var("AUDIT_SERVICE_ENDPOINT")
                         .unwrap_or_else(|_| "http://audit-service:50056".into()),
-                ),
+                )
+                .map_err(|e| anyhow::anyhow!("AUDIT_SERVICE_ENDPOINT: {e}"))?,
             ))
             .merge(api_keys::router(api_key_state, admin_auth.clone()))
             // Quotas are platform administration. They relied on the gateway

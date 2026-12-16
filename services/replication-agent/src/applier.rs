@@ -116,12 +116,15 @@ async fn erased_or_redacted(
     else {
         return Ok(false);
     };
+    // Locked, so an erasure here either committed before this read or waits
+    // for this event's transaction, and scrubs what it wrote.
     Ok(sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM system.tenants WHERE id = $1 AND erased_at IS NOT NULL)",
+        "SELECT erased_at IS NOT NULL FROM system.tenants WHERE id = $1 FOR KEY SHARE",
     )
     .bind(tenant)
-    .fetch_one(&mut *pool)
-    .await?)
+    .fetch_optional(&mut *pool)
+    .await?
+    .unwrap_or(false))
 }
 
 /// Apply a `tenant_erase` event (051): erase the tenant here as its origin
@@ -137,7 +140,7 @@ async fn apply_tenant_erase(
             .as_str()
             .ok_or_else(|| anyhow::anyhow!("missing {k} in tenant_erase payload"))
     };
-    let tenant_id = field("tenant_id")?;
+    let tenant_id: uuid::Uuid = field("tenant_id")?.parse()?;
     let erased_by = field("erased_by")?;
     let erased_at: chrono::DateTime<chrono::Utc> =
         serde_json::from_value(event.payload["erased_at"].clone())?;
@@ -147,13 +150,22 @@ async fn apply_tenant_erase(
         .ok_or_else(|| anyhow::anyhow!("missing tenant.slug in tenant_erase payload"))?;
 
     // The tenant_update this would emit is announced by the erasure itself.
+    // A lock held elsewhere fails the event, which parks and is retried,
+    // rather than stalling every peer's stream behind it.
     sqlx::query("SET LOCAL app.replication_agent = 'true'")
         .execute(&mut *pool)
         .await?;
-    // erase_tenant erases only a deleted tenant, as at the origin.
+    sqlx::query("SET LOCAL lock_timeout = '5s'")
+        .execute(&mut *pool)
+        .await?;
+    // erase_tenant erases only a deleted tenant, as at the origin. If another
+    // tenant here holds the slug, the tombstone is named
+    // `<slug>-<first 8 chars of its id>`, as a clashing API key is (045).
     sqlx::query(
         "INSERT INTO system.tenants (id, slug, display_name, tier, root_key_id, deleted_at)
-         VALUES ($1::uuid, $2, $2, $3, '', $4)
+         SELECT $1, s, s, $3, '', $4
+         FROM (SELECT CASE WHEN EXISTS (SELECT 1 FROM system.tenants WHERE slug = $2 AND id <> $1)
+                           THEN $2 || '-' || left($1::text, 8) ELSE $2 END AS s) n
          ON CONFLICT (id) DO UPDATE
          SET deleted_at = COALESCE(system.tenants.deleted_at, EXCLUDED.deleted_at)",
     )
@@ -163,21 +175,19 @@ async fn apply_tenant_erase(
     .bind(serde_json::from_value(row["deleted_at"].clone()).unwrap_or(erased_at))
     .execute(&mut *pool)
     .await?;
-    let counts: serde_json::Value =
-        sqlx::query_scalar("SELECT system.erase_tenant($1::uuid, $2, $3) -> 'counts'")
-            .bind(tenant_id)
-            .bind(erased_by)
-            .bind(erased_at)
-            .fetch_one(&mut *pool)
-            .await?;
-    warn!(
-        tenant_id,
-        slug,
-        erased_by,
-        source = %event.source_region,
-        %counts,
-        "erased a tenant, as its origin region did"
-    );
+    let done: serde_json::Value = sqlx::query_scalar("SELECT system.erase_tenant($1, $2, $3)")
+        .bind(tenant_id)
+        .bind(erased_by)
+        .bind(erased_at)
+        .fetch_one(&mut *pool)
+        .await?;
+    let counts = &done["counts"];
+    let source = &event.source_region;
+    if done["already_erased"] == true {
+        debug!(%tenant_id, slug, %source, %counts, "a tenant erasure was delivered again");
+    } else {
+        warn!(%tenant_id, slug, erased_by, %source, %counts, "erased a tenant, as its origin region did");
+    }
     Ok(())
 }
 
@@ -2179,6 +2189,222 @@ mod tests {
             before,
             "an erased tenant was announced"
         );
+    }
+
+    async fn db() -> Option<DbPool> {
+        let url = std::env::var("DATABASE_URL").ok()?;
+        Some(
+            DbPool::connect(&wslvault_core::config::DatabaseConfig {
+                url,
+                ..Default::default()
+            })
+            .await
+            .expect("DATABASE_URL is set but unreachable"),
+        )
+    }
+
+    fn peer_event(event_type: &str, payload: serde_json::Value) -> ReplicationEvent {
+        ReplicationEvent {
+            id: uuid::Uuid::now_v7(),
+            event_type: event_type.into(),
+            source_region: "peer".into(),
+            payload,
+            vector_clock: serde_json::json!({}),
+            created_at: chrono::Utc::now(),
+            txid: None,
+            seq: None,
+        }
+    }
+
+    /// A peer's erasure of a tenant this region never held, whose slug
+    /// another tenant here has, still erases: the tombstone takes a
+    /// suffixed slug, and the tenant's parked events go with it.
+    #[tokio::test]
+    async fn a_peers_erasure_takes_a_slug_held_here() {
+        let Some(pool) = db().await else { return };
+        let (held, gone) = (uuid::Uuid::now_v7(), uuid::Uuid::now_v7());
+        let slug = format!("repl-clash-{held}");
+        let mut scope = pool.begin_cross_tenant("test: seed").await.unwrap();
+        sqlx::query(
+            "INSERT INTO system.tenants (id, slug, display_name, tier, root_key_id)
+             VALUES ($1, $2, 'Holder', 'shared', 'rk')",
+        )
+        .bind(held)
+        .bind(&slug)
+        .execute(scope.conn())
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO system.replication_parked (peer_region, event_id, entity, event, error)
+             VALUES ('peer', $2, 'secret:' || $1::text || ':app/db',
+                     jsonb_build_object('payload', jsonb_build_object('tenant_id', $1)), 'x')",
+        )
+        .bind(gone)
+        .bind(uuid::Uuid::now_v7())
+        .execute(scope.conn())
+        .await
+        .unwrap();
+        scope.commit().await.unwrap();
+
+        let now = chrono::Utc::now();
+        apply_event(
+            &pool,
+            &peer_event(
+                "tenant_erase",
+                serde_json::json!({
+                    "tenant_id": gone, "erased_at": now, "erased_by": "su", "counts": {},
+                    "tenant": {"id": gone, "slug": slug, "tier": "shared", "deleted_at": now},
+                }),
+            ),
+            "lww",
+            "here",
+        )
+        .await
+        .expect("an erasure whose slug is held here must still apply");
+
+        let mut scope = pool.begin_cross_tenant("test: read").await.unwrap();
+        let tombstone: (String, bool) =
+            sqlx::query_as("SELECT slug, erased_at IS NOT NULL FROM system.tenants WHERE id = $1")
+                .bind(gone)
+                .fetch_one(scope.conn())
+                .await
+                .unwrap();
+        assert_eq!(
+            tombstone,
+            (format!("{slug}-{}", &gone.to_string()[..8]), true)
+        );
+        let holder: (String, String, bool) = sqlx::query_as(
+            "SELECT slug, display_name, erased_at IS NULL AND deleted_at IS NULL
+             FROM system.tenants WHERE id = $1",
+        )
+        .bind(held)
+        .fetch_one(scope.conn())
+        .await
+        .unwrap();
+        assert_eq!(holder, (slug, "Holder".into(), true));
+        let parked: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM system.replication_parked
+             WHERE event->'payload'->>'tenant_id' = $1::text",
+        )
+        .bind(gone)
+        .fetch_one(scope.conn())
+        .await
+        .unwrap();
+        assert_eq!(parked, 0, "the erased tenant's parked events stayed");
+    }
+
+    /// A peer's erasure that meets a lock gives up rather than stall every
+    /// peer's stream: the event fails, to be parked and retried.
+    #[tokio::test]
+    async fn a_peers_erasure_gives_up_on_a_lock() {
+        let Some(pool) = db().await else { return };
+        let t = uuid::Uuid::now_v7();
+        let slug = format!("repl-locked-{t}");
+        let mut scope = pool.begin_cross_tenant("test: seed").await.unwrap();
+        sqlx::query(
+            "INSERT INTO system.tenants (id, slug, display_name, tier, root_key_id, deleted_at)
+             VALUES ($1, $2, 'Name', 'shared', 'rk', now())",
+        )
+        .bind(t)
+        .bind(&slug)
+        .execute(scope.conn())
+        .await
+        .unwrap();
+        sqlx::query("SELECT shared.vault_upsert_secret($1, 'app/db', 'kv_v2', 'ct', 'dek-test')")
+            .bind(t)
+            .execute(scope.conn())
+            .await
+            .unwrap();
+        scope.commit().await.unwrap();
+
+        let mut holder = pool.begin_cross_tenant("test: hold").await.unwrap();
+        sqlx::query("SELECT 1 FROM shared.secrets WHERE tenant_id = $1 FOR UPDATE")
+            .bind(t)
+            .execute(holder.conn())
+            .await
+            .unwrap();
+        let now = chrono::Utc::now();
+        let erase = peer_event(
+            "tenant_erase",
+            serde_json::json!({
+                "tenant_id": t, "erased_at": now, "erased_by": "su", "counts": {},
+                "tenant": {"id": t, "slug": slug, "tier": "shared", "deleted_at": now},
+            }),
+        );
+        let applied = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            apply_event(&pool, &erase, "lww", "here"),
+        )
+        .await
+        .expect("the erasure waited on the lock");
+        assert!(applied.is_err(), "an erasure behind a lock succeeded");
+        drop(holder);
+
+        let mut scope = pool.begin_cross_tenant("test: read").await.unwrap();
+        let erased: bool =
+            sqlx::query_scalar("SELECT erased_at IS NOT NULL FROM system.tenants WHERE id = $1")
+                .bind(t)
+                .fetch_one(scope.conn())
+                .await
+                .unwrap();
+        assert!(!erased);
+    }
+
+    /// A peer's tenant_update racing an erasure here waits for it, and then
+    /// writes nothing: the tombstone stays scrubbed.
+    #[tokio::test]
+    async fn a_tenant_update_racing_an_erasure_waits_for_it() {
+        let Some(pool) = db().await else { return };
+        let t = uuid::Uuid::now_v7();
+        let slug = format!("repl-race-{t}");
+        let mut scope = pool.begin_cross_tenant("test: seed").await.unwrap();
+        sqlx::query(
+            "INSERT INTO system.tenants (id, slug, display_name, tier, root_key_id, deleted_at)
+             VALUES ($1, $2, 'Name', 'shared', 'rk', now())",
+        )
+        .bind(t)
+        .bind(&slug)
+        .execute(scope.conn())
+        .await
+        .unwrap();
+        scope.commit().await.unwrap();
+
+        let mut erasing = pool.begin_cross_tenant("test: erase").await.unwrap();
+        sqlx::query("SELECT system.erase_tenant($1, 'su', now())")
+            .bind(t)
+            .execute(erasing.conn())
+            .await
+            .unwrap();
+        let update = peer_event(
+            "tenant_update",
+            serde_json::json!({
+                "id": t.to_string(), "slug": slug, "display_name": "Back", "tier": "shared",
+                "root_key_id": "rk", "deleted_at": null,
+                "updated_at": chrono::Utc::now() + chrono::Duration::hours(1),
+            }),
+        );
+        let applying = tokio::spawn({
+            let pool = pool.clone();
+            async move { apply_event(&pool, &update, "lww", "here").await }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(
+            !applying.is_finished(),
+            "the update did not wait for the erasure"
+        );
+        erasing.commit().await.unwrap();
+        applying.await.unwrap().unwrap();
+
+        let mut scope = pool.begin_cross_tenant("test: read").await.unwrap();
+        let row: (String, bool) = sqlx::query_as(
+            "SELECT display_name, deleted_at IS NOT NULL AND erased_at IS NOT NULL
+             FROM system.tenants WHERE id = $1",
+        )
+        .bind(t)
+        .fetch_one(scope.conn())
+        .await
+        .unwrap();
+        assert_eq!(row, (slug, true), "the update un-scrubbed the tombstone");
     }
 }
 

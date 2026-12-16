@@ -922,6 +922,16 @@ async fn erase_core(
         Ok(s) => s,
         Err(e) => return failed(e),
     };
+    // Waiting on a lock holds the tenant row, which blocks the tenant's
+    // inserts here and a peer's whole inbound stream. Give up instead.
+    if let Err(e) = sqlx::query("SET LOCAL lock_timeout = '5s'")
+        .execute(scope.conn())
+        .await
+    {
+        return failed(VaultError::Database {
+            reason: e.to_string(),
+        });
+    }
     match tenant_store::erasure_target(scope.conn(), &tenant).await {
         Err(e) => return failed(e),
         Ok(None) => {
@@ -949,6 +959,19 @@ async fn erase_core(
     }
     let done = match tenant_store::erase_tenant(scope.conn(), &tenant, &by.sub, Utc::now()).await {
         Ok(d) => d,
+        Err(e @ VaultError::ServiceUnavailable { .. }) => {
+            tracing::warn!(error = %e, tenant_id = %tenant, "tenant erasure gave up on a lock: nothing was erased");
+            let mut r = refuse(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "busy",
+                "another transaction holds the tenant's rows, so nothing was erased; retry",
+            );
+            r.headers_mut().insert(
+                axum::http::header::RETRY_AFTER,
+                axum::http::HeaderValue::from_static("5"),
+            );
+            return r;
+        }
         Err(e) => return failed(e),
     };
 
@@ -980,14 +1003,13 @@ async fn erase_core(
             "the audit record could not be stored, so nothing was erased",
         );
     }
+    // From here until the commit returns, a failure, a panic or a shutdown
+    // leaves a record of an erasure that never happened.
+    let pending = Unrecorded(&tenant);
     if let Err(e) = scope.commit().await {
-        error!(
-            error = %e, tenant_id = %tenant, principal = %by.sub,
-            "a tenant erasure is in the audit log but failed to commit: nothing was erased; \
-             retry it"
-        );
         return failed(e);
     }
+    std::mem::forget(pending);
     tracing::warn!(
         tenant_id = %tenant, slug = %done.slug, principal = %by.sub,
         already_erased = done.already_erased, counts = ?done.counts,
@@ -996,6 +1018,18 @@ async fn erase_core(
     let mut body = serde_json::to_value(&done).unwrap_or_default();
     body["tenant_id"] = serde_json::Value::String(tenant.to_string());
     (StatusCode::OK, Json(body)).into_response()
+}
+
+/// Dropped only if an erasure in the audit log did not commit.
+struct Unrecorded<'a>(&'a TenantId);
+
+impl Drop for Unrecorded<'_> {
+    fn drop(&mut self) {
+        error!(
+            tenant_id = %self.0,
+            "audit record stored but erasure not committed: nothing was erased; retry it"
+        );
+    }
 }
 
 /// The erase route. Mounted outside the admin gate: it checks for a
@@ -1434,12 +1468,12 @@ mod tests {
                 .add_service(AuditServiceServer::new(audit))
                 .serve_with_incoming(incoming),
         );
-        crate::audit_client::AuditClient::new(&format!("http://{addr}"))
+        crate::audit_client::AuditClient::new(&format!("http://{addr}")).unwrap()
     }
 
     /// Nothing listens here.
     fn audit_down() -> crate::audit_client::AuditClient {
-        crate::audit_client::AuditClient::new("http://127.0.0.1:1")
+        crate::audit_client::AuditClient::new("http://127.0.0.1:1").unwrap()
     }
 
     /// Signs EdDSA tokens as this service does, with a system key and a key of
@@ -1585,6 +1619,39 @@ mod tests {
         );
     }
 
+    /// Tokens revoked, as the process-wide checker installed below sees them.
+    static REVOKED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+    struct Revoked;
+
+    #[async_trait::async_trait]
+    impl wslvault_core::auth::TokenRevocation for Revoked {
+        async fn is_revoked(&self, token: &str) -> Result<bool, wslvault_core::auth::AuthFailure> {
+            Ok(REVOKED.lock().unwrap().iter().any(|t| t == token))
+        }
+    }
+
+    /// A superuser's token stops working once it is revoked.
+    #[tokio::test]
+    async fn a_revoked_superuser_token_may_not_erase() {
+        let (signer, admin) = Signer::new(None).await;
+        let app = erase_router(memory_store(), admin, audit_down());
+        let token = signer.token(true, true, &["to-revoke"]);
+        let su = vec![("Authorization", format!("Bearer {token}"))];
+        let id = Uuid::now_v7().to_string();
+        let body = r#"{"confirm":"acme"}"#;
+        assert_eq!(
+            post_erase(&app, &id, &su, body).await.0,
+            StatusCode::NOT_IMPLEMENTED
+        );
+        wslvault_core::auth::set_token_revocation(std::sync::Arc::new(Revoked));
+        REVOKED.lock().unwrap().push(token);
+        assert_eq!(
+            post_erase(&app, &id, &su, body).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+    }
+
     /// Over HTTP against Postgres: a live tenant is refused (409), a wrong
     /// confirmation too (422), an unknown one is 404; with audit-service down
     /// nothing is erased (503); otherwise the tenant is erased, the record is
@@ -1655,14 +1722,54 @@ mod tests {
 
         let audit = FakeAudit::default();
         let app = erase_router(store, admin, serve_audit(audit.clone()).await);
+        let prefix = format!(r#"{{"confirm":"erase-http-{}"}}"#, &gone.to_string()[..8]);
         for (id, body, want) in [
             (live, confirm(live), StatusCode::CONFLICT),
             (gone, confirm(live), StatusCode::UNPROCESSABLE_ENTITY),
+            (
+                gone,
+                r#"{"confirm":""}"#.into(),
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+            (gone, prefix, StatusCode::UNPROCESSABLE_ENTITY),
             (Uuid::now_v7(), confirm(gone), StatusCode::NOT_FOUND),
         ] {
             let (status, json) = post_erase(&app, &id.to_string(), &su, &body).await;
-            assert_eq!(status, want, "{json}");
+            assert_eq!(status, want, "{body}: {json}");
         }
+        assert_eq!(secrets(gone).await, 1);
+        assert!(audit.0.lock().unwrap().is_empty());
+
+        // A lock held on the tenant's rows: the erasure gives up, erasing
+        // nothing and recording nothing, and says when to retry.
+        let mut holder = pool.begin_tenant(&TenantId(gone)).await.unwrap();
+        sqlx::query("SELECT 1 FROM shared.secrets WHERE tenant_id = $1 FOR UPDATE")
+            .bind(gone)
+            .execute(holder.conn())
+            .await
+            .unwrap();
+        let request = Request::builder()
+            .method("POST")
+            .uri(format!("/v1/tenants/{gone}/erase"))
+            .header("content-type", "application/json")
+            .header(su[0].0, &su[0].1)
+            .body(Body::from(confirm(gone)))
+            .unwrap();
+        let busy = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            app.clone().oneshot(request),
+        )
+        .await
+        .expect("the erasure waited on the lock")
+        .unwrap();
+        assert_eq!(busy.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(busy.headers()["retry-after"], "5");
+        let bytes = axum::body::to_bytes(busy.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(json["code"], "busy", "{json}");
+        drop(holder);
         assert_eq!(secrets(gone).await, 1);
         assert!(audit.0.lock().unwrap().is_empty());
 

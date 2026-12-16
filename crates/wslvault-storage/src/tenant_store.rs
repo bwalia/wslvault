@@ -235,6 +235,10 @@ pub async fn erase_tenant(
                 Some("55000") => VaultError::InvalidOperation {
                     reason: "the tenant is not deleted: delete it before erasing it".into(),
                 },
+                // The caller's lock_timeout, or a deadlock: nothing was erased.
+                Some("55P03" | "40P01") => VaultError::ServiceUnavailable {
+                    service: "the tenant's rows are locked by another transaction; retry".into(),
+                },
                 _ => VaultError::Database {
                     reason: e.to_string(),
                 },
@@ -272,12 +276,148 @@ mod tests {
         )
     }
 
+    /// One insert of a row naming tenant `$1` into each table an erasure
+    /// empties, parents first. `$2` and `$3` are fresh ids.
+    const GUARDED: [(&str, &str); 17] = [
+        (
+            "shared.secrets",
+            "INSERT INTO shared.secrets (id, tenant_id, path, engine) VALUES ($2, $1, 'app/db', 'kv_v2')",
+        ),
+        (
+            "shared.secret_rotations",
+            "INSERT INTO shared.secret_rotations
+             (secret_id, tenant_id, path, old_version, new_version, initiated_by)
+             VALUES ($2, $1, 'app/db', 1, 2, 'test')",
+        ),
+        (
+            "shared.leases",
+            "INSERT INTO shared.leases
+             (id, tenant_id, target_type, target_data, ttl_seconds, max_ttl_seconds, expires_at)
+             VALUES ($2, $1, 'token', '{}', 60, 60, now() + interval '1 hour')",
+        ),
+        (
+            "shared.policies",
+            "INSERT INTO shared.policies (tenant_id, name, document) VALUES ($1, 'ops', '{}')",
+        ),
+        (
+            "shared.principals",
+            "INSERT INTO shared.principals (id, tenant_id, display_name, auth_method)
+             VALUES ($2, $1, 'p', 'api_key')",
+        ),
+        (
+            "shared.api_keys",
+            "INSERT INTO shared.api_keys (id, tenant_id, name, key_hash, key_prefix, created_by)
+             VALUES ($3, $1, 'k', decode(md5($3::text), 'hex'), 'wslv_abc', 'test')",
+        ),
+        (
+            "shared.mfa_totp",
+            "INSERT INTO shared.mfa_totp (api_key_id, tenant_id, wrapped_secret) VALUES ($3, $1, 'w')",
+        ),
+        (
+            "shared.mfa_recovery_codes",
+            "INSERT INTO shared.mfa_recovery_codes (api_key_id, tenant_id, code_hash)
+             VALUES ($3, $1, md5($3::text))",
+        ),
+        (
+            "shared.tenant_invitations",
+            "INSERT INTO shared.tenant_invitations
+             (id, tenant_id, email, token_hash, created_by, expires_at)
+             VALUES ($2, $1, 'a@example.com', md5($2::text), 'test', now() + interval '1 hour')",
+        ),
+        (
+            "shared.tenant_quotas",
+            "INSERT INTO shared.tenant_quotas (tenant_id) VALUES ($1)
+             ON CONFLICT (tenant_id) DO NOTHING",
+        ),
+        (
+            "system.sync_jobs",
+            "INSERT INTO system.sync_jobs (integration_id, connector_type, direction, tenant_id)
+             VALUES ('i', 'aws', 'pull', $1)",
+        ),
+        (
+            "system.tenant_signing_keys",
+            "INSERT INTO system.tenant_signing_keys (kid, tenant_id, public_key, wrapped_private_key)
+             VALUES ('kid-' || $3::text, $1, 'pk', 'w')",
+        ),
+        (
+            "system.key_descriptors",
+            "INSERT INTO system.key_descriptors (id, tenant_id, algorithm, purpose, wrapped_key)
+             VALUES ($3, $1, 'aes-256-gcm', 'data_encryption', 'w')",
+        ),
+        (
+            "system.tenant_schemas",
+            "INSERT INTO system.tenant_schemas (tenant_id, schema_name, tier)
+             VALUES ($1, 'tenant_' || replace($1::text, '-', ''), 'dedicated')",
+        ),
+        (
+            "pki.pki_ca",
+            "INSERT INTO pki.pki_ca (tenant_id, cert_pem, encrypted_key_b64) VALUES ($1, 'c', 'k')",
+        ),
+        (
+            "pki.pki_roles",
+            "INSERT INTO pki.pki_roles (tenant_id, name) VALUES ($1, 'web')",
+        ),
+        (
+            "pki.pki_certs",
+            "INSERT INTO pki.pki_certs (tenant_id, role_name, serial, not_after)
+             VALUES ($1, 'web', $2::text, now())",
+        ),
+    ];
+
+    /// Rows an erasure must not delete, or that hang off the guarded ones.
+    const EXTRAS: [&str; 9] = [
+        "INSERT INTO shared.secret_versions (secret_id, version, ciphertext, dek_id)
+         VALUES ($2, 1, 'ct', 'dek')",
+        "INSERT INTO shared.scim_users (id, user_name, tenant_id) VALUES ($2::text, 'u', $1::text)",
+        "INSERT INTO shared.scim_groups (id, display_name, tenant_id) VALUES ($3::text, 'g', $1::text)",
+        "INSERT INTO shared.scim_group_members (group_id, user_id) VALUES ($3::text, $2::text)",
+        "INSERT INTO shared.audit_events (id, tenant_id, principal_id, action, resource, outcome)
+         VALUES ($2, $1, 'p', 'secret.write', 'app/db', 'success')",
+        "INSERT INTO system.revoked_tokens (token_hash, tenant_id, expires_at)
+         VALUES (md5($2::text) || md5($3::text), $1::text, now() + interval '1 hour')",
+        // The third id upper-cased: early payloads may hold non-canonical ids.
+        "INSERT INTO system.replication_events (event_type, source_region, payload)
+         VALUES ('secret_upsert', 'test', jsonb_build_object('tenant_id', $1, 'ciphertext', 'ct')),
+                ('dek_upsert', 'test', jsonb_build_object('tenant_id', $1, 'wrapped', 'w')),
+                ('secret_upsert', 'test',
+                 jsonb_build_object('tenant_id', upper($1::text), 'ciphertext', 'ct'))",
+        "INSERT INTO system.replication_parked (peer_region, event_id, entity, event, error)
+         VALUES ('peer', $2, 'secret:' || upper($1::text) || ':app/db',
+                 jsonb_build_object('payload', jsonb_build_object('tenant_id', upper($1::text))),
+                 'x'),
+                ('peer', $3, 'tenant:' || $1::text, '{}', 'x')",
+        "SELECT system.provision_tenant_schema($1)",
+    ];
+
+    /// Whether the connecting role may insert into pki. Production does not
+    /// grant wslvault_app that (051 grants SELECT and DELETE), so the
+    /// fixtures leave pki out under it.
+    async fn may_seed_pki(conn: &mut PgConnection) -> bool {
+        sqlx::query_scalar("SELECT has_table_privilege('pki.pki_ca', 'INSERT')")
+            .fetch_one(conn)
+            .await
+            .unwrap()
+    }
+
+    /// Run `sql` with the tenant and two fresh ids bound, as many as it takes.
+    async fn run(conn: &mut PgConnection, sql: &str, t: Uuid) -> Result<(), sqlx::Error> {
+        let mut q = sqlx::query(sql).bind(t);
+        if sql.contains("$2") || sql.contains("$3") {
+            q = q.bind(Uuid::now_v7());
+        }
+        if sql.contains("$3") {
+            q = q.bind(Uuid::now_v7());
+        }
+        q.execute(conn).await.map(|_| ())
+    }
+
     /// A tenant with a row in every table an erasure empties, a dedicated
     /// schema, replication events and parked events naming it, and the
     /// audit record and revoked token an erasure keeps. Cross-tenant, as the
     /// app role cannot otherwise create a tenant (its quota row is secured).
     async fn seed(pool: &DbPool, deleted: bool) -> Uuid {
         let t = Uuid::now_v7();
+        let (secret, key) = (Uuid::now_v7(), Uuid::now_v7());
         let mut scope = pool.begin_cross_tenant("test: seed tenant").await.unwrap();
         let c = scope.conn();
         sqlx::query(
@@ -289,60 +429,21 @@ mod tests {
         .execute(&mut *c)
         .await
         .unwrap();
-        let secret = Uuid::now_v7();
-        let key = Uuid::now_v7();
-        let statements = [
-            // shared.tenant_invitations' policy has no bypass.
-            "SELECT set_config('app.current_tenant_id', $1::text, true)",
-            "INSERT INTO shared.secrets (id, tenant_id, path, engine) VALUES ($2, $1, 'app/db', 'kv_v2')",
-            "INSERT INTO shared.secret_versions (secret_id, version, ciphertext, dek_id)
-             VALUES ($2, 1, 'ct', 'dek')",
-            "INSERT INTO shared.secret_rotations
-             (secret_id, tenant_id, path, old_version, new_version, initiated_by)
-             VALUES ($2, $1, 'app/db', 1, 2, 'test')",
-            "INSERT INTO shared.leases
-             (id, tenant_id, target_type, target_data, ttl_seconds, max_ttl_seconds, expires_at)
-             VALUES ($2, $1, 'token', '{}', 60, 60, now() + interval '1 hour')",
-            "INSERT INTO shared.policies (tenant_id, name, document) VALUES ($1, 'ops', '{}')",
-            "INSERT INTO shared.principals (id, tenant_id, display_name, auth_method)
-             VALUES ($2, $1, 'p', 'api_key')",
-            "INSERT INTO shared.api_keys (id, tenant_id, name, key_hash, key_prefix, created_by)
-             VALUES ($3, $1, 'k', decode(md5($1::text), 'hex'), 'wslv_abc', 'test')",
-            "INSERT INTO shared.mfa_totp (api_key_id, tenant_id, wrapped_secret) VALUES ($3, $1, 'w')",
-            "INSERT INTO shared.mfa_recovery_codes (api_key_id, tenant_id, code_hash)
-             VALUES ($3, $1, md5($1::text))",
-            "INSERT INTO shared.tenant_invitations
-             (id, tenant_id, email, token_hash, created_by, expires_at)
-             VALUES ($2, $1, 'a@example.com', md5($1::text), 'test', now() + interval '1 hour')",
-            "INSERT INTO system.sync_jobs (integration_id, connector_type, direction, tenant_id)
-             VALUES ('i', 'aws', 'pull', $1)",
-            "INSERT INTO system.tenant_signing_keys (kid, tenant_id, public_key, wrapped_private_key)
-             VALUES ('kid-' || $1::text, $1, 'pk', 'w')",
-            "INSERT INTO system.key_descriptors (id, tenant_id, algorithm, purpose, wrapped_key)
-             VALUES ($3, $1, 'aes-256-gcm', 'data_encryption', 'w')",
-            "SELECT system.provision_tenant_schema($1)",
-            "INSERT INTO pki.pki_ca (tenant_id, cert_pem, encrypted_key_b64) VALUES ($1, 'c', 'k')",
-            "INSERT INTO pki.pki_roles (tenant_id, name) VALUES ($1, 'web')",
-            "INSERT INTO pki.pki_certs (tenant_id, role_name, serial, not_after)
-             VALUES ($1, 'web', $1::text, now())",
-            "INSERT INTO shared.scim_users (id, user_name, tenant_id) VALUES ($2::text, 'u', $1::text)",
-            "INSERT INTO shared.scim_groups (id, display_name, tenant_id)
-             VALUES ($3::text, 'g', $1::text)",
-            "INSERT INTO shared.scim_group_members (group_id, user_id) VALUES ($3::text, $2::text)",
-            "INSERT INTO shared.audit_events (id, tenant_id, principal_id, action, resource, outcome)
-             VALUES ($2, $1, 'p', 'secret.write', 'app/db', 'success')",
-            "INSERT INTO system.revoked_tokens (token_hash, tenant_id, expires_at)
-             VALUES (md5($1::text) || md5($1::text), $1::text, now() + interval '1 hour')",
-            "INSERT INTO system.replication_events (event_type, source_region, payload)
-             VALUES ('secret_upsert', 'test', jsonb_build_object('tenant_id', $1, 'ciphertext', 'ct')),
-                    ('dek_upsert', 'test', jsonb_build_object('tenant_id', $1, 'wrapped', 'w'))",
-            "INSERT INTO system.replication_parked (peer_region, event_id, entity, event, error)
-             VALUES ('peer', $2, 'secret:' || $1::text || ':app/db',
-                     jsonb_build_object('payload', jsonb_build_object('tenant_id', $1)), 'x'),
-                    ('peer', $3, 'tenant:' || $1::text, '{}', 'x')",
-        ];
+        // shared.tenant_invitations' policy has no bypass.
+        sqlx::query("SELECT set_config('app.current_tenant_id', $1::text, true)")
+            .bind(t)
+            .execute(&mut *c)
+            .await
+            .unwrap();
+        let pki = may_seed_pki(c).await;
+        let statements = GUARDED
+            .iter()
+            // provision_tenant_schema, in EXTRAS, writes the registry row.
+            .filter(|(tbl, _)| *tbl != "system.tenant_schemas" && (pki || !tbl.starts_with("pki.")))
+            .map(|(_, sql)| *sql)
+            .chain(EXTRAS);
         for sql in statements {
-            // Bind no more parameters than the statement has.
+            // The same ids throughout, so children find their parents.
             let mut q = sqlx::query(sql).bind(t);
             if sql.contains("$2") || sql.contains("$3") {
                 q = q.bind(secret);
@@ -411,13 +512,14 @@ mod tests {
                 "unredacted events",
                 "SELECT count(*) FROM system.replication_events
                  WHERE event_type <> 'tenant_erase' AND NOT payload ? 'redacted'
-                   AND (payload->>'tenant_id' = $1::text OR payload->>'id' = $1::text)",
+                   AND (lower(payload->>'tenant_id') = $1::text
+                        OR lower(payload->>'id') = $1::text)",
             ),
             (
                 "parked events",
                 "SELECT count(*) FROM system.replication_parked
-                 WHERE event->'payload'->>'tenant_id' = $1::text
-                    OR entity = 'tenant:' || $1::text",
+                 WHERE lower(event->'payload'->>'tenant_id') = $1::text
+                    OR lower(entity) = 'tenant:' || $1::text",
             ),
             (
                 "kept: audit events",
@@ -452,24 +554,24 @@ mod tests {
     }
 
     /// An erasure empties every table of the tenant's rows, drops its
-    /// dedicated schema, redacts its replication events and drops its parked
-    /// ones, keeps its audit record and revoked tokens, scrubs its row down
-    /// to a tombstone, and announces itself once. Another tenant keeps
-    /// everything. Running it again changes nothing but announces it again.
+    /// dedicated schema, redacts its replication events (an upper-cased id
+    /// too) and drops its parked ones, keeps its audit record and revoked
+    /// tokens, scrubs its row down to a tombstone, and announces itself once.
+    /// Another tenant keeps everything. Running it again changes nothing but
+    /// announces it again.
     #[tokio::test]
     async fn an_erasure_removes_what_the_tenant_owns_and_nothing_else() {
         let Some(pool) = pool().await else {
             return;
         };
+        let pki = may_seed_pki(&mut *pool.inner().acquire().await.unwrap()).await;
         let a = seed(&pool, true).await;
         let b = seed(&pool, true).await;
         let before = rows(&pool, a).await;
-        assert!(
-            before
-                .iter()
-                .all(|(k, n)| *n >= 1 || k.contains("tenant_erase")),
-            "the fixture misses a table: {before:?}"
-        );
+        for (k, n) in &before {
+            let seeded = !k.contains("tenant_erase") && (pki || !k.starts_with("pki."));
+            assert_eq!(*n >= 1, seeded, "the fixture misses {k}: {before:?}");
+        }
 
         let done = erase(&pool, a).await.unwrap();
         assert!(!done.already_erased);
@@ -521,56 +623,97 @@ mod tests {
         assert_eq!(again.erased_at, erased_at);
         assert!(again.counts.values().all(|n| *n == 0), "{:?}", again.counts);
         assert_eq!(rows(&pool, a).await["tenant_erase events"], 2);
+
+        // Re-announcing sends this erasure again, with the first one's time.
+        let mut scope = pool.begin_cross_tenant("test: reannounce").await.unwrap();
+        let sent: i64 = sqlx::query_scalar("SELECT system.reannounce_erasures()")
+            .fetch_one(scope.conn())
+            .await
+            .unwrap();
+        let resent: Option<serde_json::Value> = sqlx::query_scalar(
+            "SELECT payload FROM system.replication_events
+             WHERE event_type = 'tenant_erase' AND payload->>'tenant_id' = $1::text
+             ORDER BY txid DESC, seq DESC LIMIT 1",
+        )
+        .bind(a)
+        .fetch_optional(scope.conn())
+        .await
+        .unwrap();
+        scope.commit().await.unwrap();
+        assert!(sent >= 1);
+        let resent = resent.unwrap();
+        assert_eq!(
+            serde_json::from_value::<chrono::DateTime<chrono::Utc>>(resent["erased_at"].clone())
+                .unwrap(),
+            erased_at
+        );
+        assert_eq!(resent["tenant"]["slug"], done.slug);
+        assert_eq!(rows(&pool, a).await["tenant_erase events"], 3);
     }
 
-    /// Every table with a tenant_id column is emptied by an erasure or kept
-    /// on purpose, and every table an erasure empties refuses new rows for an
-    /// erased tenant. A table added later fails this until it is listed in
+    /// Every table that holds a tenant's rows, by a column naming a tenant or
+    /// a foreign key to system.tenants, in any schema but the dedicated
+    /// tenant_* ones, is emptied by an erasure or kept on purpose. Read from
+    /// pg_catalog: information_schema hides tables the role cannot use. A
+    /// table added later fails this until it is listed in
     /// `system.erasable_tables()` (migration 051) or below.
     #[tokio::test]
     async fn every_table_holding_tenant_rows_is_erased_or_kept_on_purpose() {
         let Some(pool) = pool().await else {
             return;
         };
-        const KEPT: [&str; 5] = [
+        const KEPT: [&str; 6] = [
             "shared.audit_events",
             "shared.audit_events_default",
             "system.revoked_tokens",
             // keyed by text: erased by their own statement
             "shared.scim_users",
             "shared.scim_groups",
+            // the tombstone itself (tenant_kind)
+            "system.tenants",
         ];
         let erasable: Vec<String> = sqlx::query_scalar("SELECT unnest(system.erasable_tables())")
             .fetch_all(pool.inner())
             .await
             .unwrap();
         let holding: Vec<String> = sqlx::query_scalar(
-            "SELECT c.table_schema || '.' || c.table_name
-             FROM information_schema.columns c
-             JOIN information_schema.tables t USING (table_schema, table_name)
-             WHERE c.column_name = 'tenant_id' AND t.table_type = 'BASE TABLE'
-               AND c.table_schema IN ('shared', 'system', 'pki')",
+            "SELECT DISTINCT n.nspname || '.' || c.relname
+             FROM pg_class c
+             JOIN pg_namespace n ON n.oid = c.relnamespace
+             JOIN pg_attribute a ON a.attrelid = c.oid
+             WHERE c.relkind IN ('r', 'p') AND a.attnum > 0 AND NOT a.attisdropped
+               AND a.attname LIKE '%tenant%'
+               AND n.nspname NOT IN ('pg_catalog', 'information_schema')
+               AND n.nspname NOT LIKE 'pg\\_%' AND n.nspname NOT LIKE 'tenant\\_%'
+             UNION
+             SELECT DISTINCT n.nspname || '.' || c.relname
+             FROM pg_constraint k
+             JOIN pg_class c ON c.oid = k.conrelid
+             JOIN pg_namespace n ON n.oid = c.relnamespace
+             WHERE k.contype = 'f' AND k.confrelid = 'system.tenants'::regclass
+               AND n.nspname NOT LIKE 'tenant\\_%'",
         )
         .fetch_all(pool.inner())
         .await
         .unwrap();
+        assert!(
+            holding.contains(&"shared.secrets".to_string()),
+            "{holding:?}"
+        );
         for tbl in &holding {
             assert!(
                 erasable.contains(tbl) || KEPT.contains(&tbl.as_str()),
                 "{tbl} holds tenant rows an erasure neither deletes nor keeps on purpose"
             );
         }
-        for tbl in &erasable {
-            let guarded: bool = sqlx::query_scalar(
-                "SELECT EXISTS (SELECT 1 FROM pg_trigger
-                 WHERE tgrelid = $1::regclass AND tgname = 'trg_refuse_erased_tenant')",
-            )
-            .bind(tbl)
-            .fetch_one(pool.inner())
-            .await
-            .unwrap();
-            assert!(guarded, "{tbl} takes rows for an erased tenant");
-        }
+        let mut guarded: Vec<&str> = GUARDED.iter().map(|(t, _)| *t).collect();
+        let mut listed: Vec<&str> = erasable.iter().map(String::as_str).collect();
+        guarded.sort_unstable();
+        listed.sort_unstable();
+        assert_eq!(
+            guarded, listed,
+            "the insert-guard test must cover every erasable table"
+        );
     }
 
     async fn add_policy(pool: &DbPool, t: Uuid, name: &str) -> Result<(), VaultError> {
@@ -590,8 +733,9 @@ mod tests {
     }
 
     /// Nothing lands behind an erasure: a write for the tenant started while
-    /// the erasure runs waits for it, then is refused, as is any later one.
-    /// Another tenant's writes go through.
+    /// the erasure runs waits for it, then is refused, as is any later one,
+    /// into every table an erasure empties, each by an enabled
+    /// BEFORE INSERT FOR EACH ROW trigger. Another tenant's writes go through.
     #[tokio::test]
     async fn an_erased_tenant_takes_no_new_rows() {
         let Some(pool) = pool().await else {
@@ -618,13 +762,42 @@ mod tests {
         let err = racing.await.unwrap().unwrap_err();
         assert!(err.to_string().contains("was erased"), "{err}");
 
-        let err = add_policy(&pool, a, "later").await.unwrap_err();
-        assert!(err.to_string().contains("was erased"), "{err}");
+        let pki = may_seed_pki(&mut *pool.inner().acquire().await.unwrap()).await;
+        for (tbl, sql) in GUARDED {
+            let guard: Option<(i16, String)> = sqlx::query_as(
+                "SELECT tgtype, tgenabled::text FROM pg_trigger
+                 WHERE tgrelid = $1::regclass AND tgname = 'trg_refuse_erased_tenant'
+                   AND tgfoid = 'system.refuse_erased_tenant'::regproc",
+            )
+            .bind(tbl)
+            .fetch_optional(pool.inner())
+            .await
+            .unwrap();
+            let (tgtype, enabled) = guard.unwrap_or_else(|| panic!("{tbl} has no guard"));
+            // ROW (1) | BEFORE (2) | INSERT (4); 'O' or 'A': fires on inserts.
+            assert_eq!(tgtype & 7, 7, "{tbl}: not BEFORE INSERT FOR EACH ROW");
+            assert!(
+                ["O", "A"].contains(&enabled.as_str()),
+                "{tbl}: guard disabled"
+            );
+            if tbl.starts_with("pki.") && !pki {
+                continue;
+            }
+            let mut scope = pool.begin_cross_tenant("test: late insert").await.unwrap();
+            sqlx::query("SELECT set_config('app.current_tenant_id', $1::text, true)")
+                .bind(a)
+                .execute(scope.conn())
+                .await
+                .unwrap();
+            let err = run(scope.conn(), sql, a).await.unwrap_err();
+            assert!(err.to_string().contains("was erased"), "{tbl}: {err}");
+        }
         add_policy(&pool, b, "fine").await.unwrap();
         assert_eq!(rows(&pool, a).await["shared.policies"], 0);
     }
 
-    /// Only a deleted tenant can be erased, never the system tenant.
+    /// Only a deleted tenant can be erased, never the system tenant, and an
+    /// erasure that cannot take the tenant's locks in time says so.
     #[tokio::test]
     async fn only_a_deleted_tenant_can_be_erased() {
         let Some(pool) = pool().await else {
@@ -642,5 +815,26 @@ mod tests {
         ));
         let err = erase(&pool, Uuid::nil()).await.unwrap_err();
         assert!(err.to_string().contains("system tenant"), "{err}");
+
+        let gone = seed(&pool, true).await;
+        let tid = TenantId(gone);
+        let mut holder = pool.begin_tenant(&tid).await.unwrap();
+        sqlx::query("SELECT 1 FROM shared.secrets WHERE tenant_id = $1 FOR UPDATE")
+            .bind(gone)
+            .execute(holder.conn())
+            .await
+            .unwrap();
+        let mut scope = pool.begin_tenant(&tid).await.unwrap();
+        sqlx::query("SET LOCAL lock_timeout = '200ms'")
+            .execute(scope.conn())
+            .await
+            .unwrap();
+        assert!(matches!(
+            erase_tenant(scope.conn(), &tid, "root", chrono::Utc::now()).await,
+            Err(VaultError::ServiceUnavailable { .. })
+        ));
+        drop(scope);
+        holder.rollback().await.unwrap();
+        assert_eq!(rows(&pool, gone).await["shared.secrets"], 1);
     }
 }

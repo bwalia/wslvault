@@ -508,6 +508,7 @@ mod tests {
         }
         let names: Vec<&str> = new.iter().map(|e| e.0.as_str()).collect();
         assert_eq!(names, ["before", "erase", "after"]);
+        let before = (new[0].1.unwrap(), new[0].2.unwrap());
         let held = || {
             crate::metrics::PEER_HELD
                 .with_label_values(&["old-peer"])
@@ -515,7 +516,9 @@ mod tests {
         };
         assert_eq!(held(), 0.0);
 
-        let old = ask(start, None).await.unwrap();
+        // Asked from just before "before", so no other test's erasure is
+        // served first.
+        let old = ask((before.0, before.1 - 1), None).await.unwrap();
         let names: Vec<&str> = old.iter().map(|e| e.0.as_str()).collect();
         assert_eq!(
             names,
@@ -523,7 +526,6 @@ mod tests {
             "an old agent was served a tenant erasure"
         );
         assert_eq!(held(), 1.0);
-        let before = (old[0].1.unwrap(), old[0].2.unwrap());
         let refused = ask(before, None).await.unwrap_err();
         assert_eq!(refused.0, StatusCode::BAD_REQUEST);
         assert!(refused.1.contains("old-peer"), "{}", refused.1);
