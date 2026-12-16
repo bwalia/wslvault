@@ -18,29 +18,42 @@
 -- HOW
 --   Each function that adds a version (write, rollback, initiate) first
 --   settles the secret's rotations with vault_settle_rotations: a rotation past
---   its expires_at is marked 'expired' and its pending version removed
---   (current_version never pointed at it). A write or rollback while a rotation
---   is still live fails with SQLSTATE 55000 (object_not_in_prerequisite_state),
---   which secret-engine answers with 409; a replicated write parks and retries.
+--   its expires_at is marked 'expired' and its pending version is kept as a
+--   deleted version (current_version never pointed at it). It stays readable
+--   by number, a rollback to it makes it current, and the version pruning
+--   removes it in time. While a rotation is still live, all three fail with
+--   SQLSTATE 55000 (object_not_in_prerequisite_state) and a DETAIL of
+--   {"rotation_id", "expires_at"}; secret-engine answers 409 with both, and a
+--   replicated write parks and retries.
+--
+--   A new version is numbered past every version the secret has (max + 1), not
+--   current_version + 1, so a kept candidate never collides with the next write.
+--   That also frees a secret whose pending version was orphaned by a hand fix
+--   before this migration. Numbers can therefore skip one; nothing compares
+--   them across regions (the replication applier's CAS is against its own
+--   region's current_version).
 --   A rotation's confirmation window is now bounded to a minute .. a week
 --   (timeout_secs was unbounded: 2^31 s locked a secret until 2095), and
 --   rotations already pending are capped at a week from when they started.
 --   p_grace_secs now defaults to NULL: a new secret gets 3600, an existing one
 --   keeps its own.
 --
---   Same signatures, so every caller, the replication applier included, is
---   unchanged. No table changes: 'expired' is already a rotation status (010).
+--   Same signatures for the write, rollback and initiate functions, so every
+--   caller, the replication applier included, is unchanged. No table changes:
+--   'expired' is already a rotation status (010).
 
 -- Expire this secret's rotations whose confirmation window has passed, and
--- report whether one is still pending. Callers hold the secret's row lock.
+-- refuse (SQLSTATE 55000) if one is still pending. Callers hold the secret's
+-- row lock.
 --
 -- A rotation that another transaction is confirming right now is locked: it is
 -- skipped rather than waited on, and so counts as pending. Waiting would
 -- deadlock, because confirm locks the rotation before the secret.
-CREATE OR REPLACE FUNCTION shared.vault_settle_rotations(p_secret_id UUID)
-RETURNS BOOLEAN AS $$
+CREATE OR REPLACE FUNCTION shared.vault_settle_rotations(p_secret_id UUID, p_path TEXT)
+RETURNS VOID AS $$
 DECLARE
     v_expired INTEGER[];
+    v_live    RECORD;
 BEGIN
     WITH due AS (
         SELECT r.id
@@ -58,19 +71,29 @@ BEGIN
     )
     SELECT array_agg(e.new_version) INTO v_expired FROM expired e;
 
+    -- Kept, deleted: the candidate may already be in use downstream.
     IF v_expired IS NOT NULL THEN
-        DELETE FROM shared.secret_versions sv
+        UPDATE shared.secret_versions sv
+        SET deleted_at = COALESCE(sv.deleted_at, now())
         WHERE sv.secret_id = p_secret_id
           AND sv.version = ANY (v_expired)
           AND sv.status = 'pending';
     END IF;
 
-    IF EXISTS (
-        SELECT 1 FROM shared.secret_rotations r
-        WHERE r.secret_id = p_secret_id
-          AND r.status = 'pending_activation'
-    ) THEN
-        RETURN true;
+    SELECT r.id, r.expires_at INTO v_live
+    FROM shared.secret_rotations r
+    WHERE r.secret_id = p_secret_id
+      AND r.status = 'pending_activation'
+    ORDER BY r.created_at DESC
+    LIMIT 1;
+    IF FOUND THEN
+        RAISE EXCEPTION 'rotation % of secret % is pending until %: confirm it or wait for it to expire',
+                v_live.id, p_path, v_live.expires_at
+            USING ERRCODE = 'object_not_in_prerequisite_state',
+                  DETAIL = json_build_object(
+                      'rotation_id', v_live.id,
+                      'expires_at', to_char(v_live.expires_at AT TIME ZONE 'UTC',
+                                            'YYYY-MM-DD"T"HH24:MI:SS.US"Z"'))::text;
     END IF;
 
     -- The rotation never happened: let the lease-manager's sweep, which picks
@@ -80,9 +103,18 @@ BEGIN
         SET rotation_status = 'none'
         WHERE id = p_secret_id AND rotation_status = 'pending';
     END IF;
-    RETURN false;
 END;
 $$ LANGUAGE plpgsql;
+
+-- The number for a secret's next version: past every version it has, so an
+-- expired rotation's kept candidate is never reused. Callers hold the secret's
+-- row lock.
+CREATE OR REPLACE FUNCTION shared.vault_next_version(p_secret_id UUID, p_current INTEGER)
+RETURNS INTEGER AS $$
+    SELECT GREATEST(p_current, COALESCE(max(sv.version), 0)) + 1
+    FROM shared.secret_versions sv
+    WHERE sv.secret_id = p_secret_id;
+$$ LANGUAGE sql STABLE;
 
 -- 039's write, plus the rotation check and the grace period kept.
 CREATE OR REPLACE FUNCTION shared.vault_upsert_secret(
@@ -158,12 +190,9 @@ BEGIN
             USING ERRCODE = '40001';
     END IF;
 
-    IF shared.vault_settle_rotations(v_secret_id) THEN
-        RAISE EXCEPTION 'rotation pending for secret %: confirm it or wait for it to expire', p_path
-            USING ERRCODE = 'object_not_in_prerequisite_state';
-    END IF;
+    PERFORM shared.vault_settle_rotations(v_secret_id, p_path);
 
-    v_new_version := v_current_ver + 1;
+    v_new_version := shared.vault_next_version(v_secret_id, v_current_ver);
 
     INSERT INTO shared.secret_versions
         (secret_id, version, ciphertext, dek_id, custom_metadata, status, created_by)
@@ -221,13 +250,10 @@ BEGIN
     END IF;
 
     -- Reject if there is already a live pending rotation
-    IF shared.vault_settle_rotations(v_secret_id) THEN
-        RAISE EXCEPTION 'rotation already pending for secret: %', p_path
-            USING ERRCODE = 'P0001';
-    END IF;
+    PERFORM shared.vault_settle_rotations(v_secret_id, p_path);
 
     -- Insert the new version in 'pending' status (not yet active)
-    v_new_version := v_old_version + 1;
+    v_new_version := shared.vault_next_version(v_secret_id, v_old_version);
     INSERT INTO shared.secret_versions
         (secret_id, version, ciphertext, dek_id, status, created_by)
     VALUES
@@ -283,10 +309,7 @@ BEGIN
         RAISE EXCEPTION 'secret not found: %', p_path USING ERRCODE = 'P0002';
     END IF;
 
-    IF shared.vault_settle_rotations(v_secret_id) THEN
-        RAISE EXCEPTION 'rotation pending for secret %: confirm it or wait for it to expire', p_path
-            USING ERRCODE = 'object_not_in_prerequisite_state';
-    END IF;
+    PERFORM shared.vault_settle_rotations(v_secret_id, p_path);
 
     -- Fetch the target version's encrypted data
     SELECT ciphertext, dek_id
@@ -301,7 +324,7 @@ BEGIN
             p_target_version, p_path USING ERRCODE = 'P0002';
     END IF;
 
-    v_new_version := v_current_ver + 1;
+    v_new_version := shared.vault_next_version(v_secret_id, v_current_ver);
 
     -- Copy the target version's ciphertext into a brand-new version row
     INSERT INTO shared.secret_versions

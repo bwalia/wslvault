@@ -10,7 +10,7 @@
 use std::collections::HashMap;
 
 use async_trait::async_trait;
-use wslvault_core::types::secret::{SecretEngine, SecretEnvironment};
+use wslvault_core::types::secret::{SecretEngine, SecretEnvironment, VersionStatus};
 use wslvault_core::types::tenant::TenantId;
 use wslvault_core::VaultError;
 use wslvault_storage::pool::DbPool;
@@ -150,6 +150,31 @@ impl PgSecretBackend {
             reason: format!("'{}' is not a valid UUID", tenant_id),
         })
     }
+}
+
+/// The version stubs `get_metadata` returns, in ascending order:
+/// `current_version_number()` scans in reverse and takes the first live hit.
+///
+/// A pending version is a rotation's candidate, not a version of the secret
+/// (an expired one is kept, deleted). Listed, it became `current_version`, and
+/// a CAS write sending that number was refused for as long as the rotation
+/// lasted, and after: the CAS check runs before an expired rotation is settled.
+fn metadata_stubs(history: Vec<wslvault_core::types::secret::VersionMeta>) -> Vec<VersionEntry> {
+    let mut versions: Vec<VersionEntry> = history
+        .into_iter()
+        .filter(|v| v.status != VersionStatus::Pending)
+        .map(|v| VersionEntry {
+            version: v.version,
+            ciphertext: String::new(),
+            dek_id: String::new(),
+            created_at: v.created_at,
+            deleted_at: v.deleted_at,
+            destroyed: v.destroyed,
+            custom_metadata: HashMap::new(),
+        })
+        .collect();
+    versions.sort_by_key(|v| v.version);
+    versions
 }
 
 #[async_trait]
@@ -400,22 +425,7 @@ impl SecretStoreBackend for PgSecretBackend {
         let history = secret_store::list_version_history(scope.conn(), &tid, path).await?;
         scope.commit().await?;
 
-        let mut versions: Vec<VersionEntry> = history
-            .into_iter()
-            .map(|v| VersionEntry {
-                version: v.version,
-                ciphertext: String::new(),
-                dek_id: String::new(),
-                created_at: v.created_at,
-                deleted_at: v.deleted_at,
-                destroyed: v.destroyed,
-                custom_metadata: HashMap::new(),
-            })
-            .collect();
-
-        // `current_version_number()` scans in reverse and takes the first live
-        // hit, so ascending order is part of the contract.
-        versions.sort_by_key(|v| v.version);
+        let versions = metadata_stubs(history);
 
         Ok(SecretEntry {
             secret_id: meta.id.to_string(),
@@ -556,6 +566,41 @@ mod tests {
     // empty array — so an unresolved empty slice makes the delete a silent
     // no-op that still answers 200. That shipped once; these tests exist so it
     // cannot ship again without turning red.
+
+    #[test]
+    fn metadata_does_not_count_a_rotation_candidate_as_a_version() {
+        let at = chrono::Utc::now();
+        let meta = |version, status| wslvault_core::types::secret::VersionMeta {
+            version,
+            status,
+            created_by: None,
+            created_at: at,
+            deleted_at: None,
+            deprecated_at: None,
+            revoked_at: None,
+            destroyed: false,
+        };
+        let stubs = metadata_stubs(vec![
+            meta(3, VersionStatus::Pending),
+            meta(2, VersionStatus::Active),
+            meta(1, VersionStatus::Deprecated),
+        ]);
+        assert_eq!(stubs.iter().map(|v| v.version).collect::<Vec<_>>(), [1, 2]);
+        let entry = SecretEntry {
+            secret_id: String::new(),
+            tenant_id: String::new(),
+            path: String::new(),
+            max_versions: 10,
+            cas_required: false,
+            created_at: at,
+            updated_at: at,
+            versions: stubs,
+            environment: String::new(),
+            tags: vec![],
+            custom_metadata: HashMap::new(),
+        };
+        assert_eq!(entry.current_version_number(), 2);
+    }
 
     #[test]
     fn soft_delete_empty_versions_targets_current_version() {

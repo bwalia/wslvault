@@ -50,10 +50,18 @@ pub enum VaultError {
     #[error("check-and-set conflict: expected version {expected}, got {actual}")]
     CasConflict { expected: u32, actual: u32 },
 
-    /// The resource is in a state that refuses this request until it changes,
-    /// e.g. a write to a secret with a rotation pending.
-    #[error("conflict: {reason}")]
-    Conflict { reason: String },
+    /// A write, rollback or new rotation of a secret while a rotation of it is
+    /// still pending: confirm that one, or wait for it to expire.
+    #[error(
+        "conflict: rotation {rotation_id} of secret {path} is pending until {}: \
+         confirm it or wait for it to expire",
+        expires_at.to_rfc3339()
+    )]
+    RotationPending {
+        path: String,
+        rotation_id: String,
+        expires_at: chrono::DateTime<chrono::Utc>,
+    },
 
     #[error("secret version {version} has been destroyed")]
     VersionDestroyed { version: u32 },
@@ -111,7 +119,7 @@ impl VaultError {
             VaultError::KeyRotationFailed { .. } => "key_rotation_failed",
             VaultError::InvalidPath { .. } => "invalid_path",
             VaultError::CasConflict { .. } => "cas_conflict",
-            VaultError::Conflict { .. } => "conflict",
+            VaultError::RotationPending { .. } => "conflict",
             VaultError::VersionDestroyed { .. } => "version_destroyed",
             VaultError::ValidationError { .. } => "validation_error",
             VaultError::InvalidOperation { .. } => "invalid_operation",
@@ -138,7 +146,7 @@ impl VaultError {
             | VaultError::TenantNotFound { .. }
             | VaultError::KeyNotFound { .. }
             | VaultError::LeaseNotFound { .. } => 404,
-            VaultError::CasConflict { .. } | VaultError::Conflict { .. } => 409,
+            VaultError::CasConflict { .. } | VaultError::RotationPending { .. } => 409,
             VaultError::VersionDestroyed { .. } => 410,
             VaultError::QuotaExceeded { .. } => 429,
             VaultError::ValidationError { .. }

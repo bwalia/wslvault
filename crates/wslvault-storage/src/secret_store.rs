@@ -446,12 +446,11 @@ pub async fn initiate_rotation(
     .fetch_one(&mut *conn)
     .await
     .map_err(|e| {
+        if let Some(conflict) = rotation_pending(&e, path) {
+            return conflict;
+        }
         let msg = e.to_string();
-        if msg.contains("rotation already pending") {
-            VaultError::InvalidOperation {
-                reason: format!("rotation already pending for secret: {path}"),
-            }
-        } else if msg.contains("secret not found") {
+        if msg.contains("secret not found") {
             VaultError::SecretNotFound {
                 path: path.to_string(),
                 version: None,
@@ -582,16 +581,30 @@ pub async fn rollback_secret(
     Ok(row.get::<i32, _>("new_version") as u32)
 }
 
-/// The write or rollback was refused because a rotation of the secret is still
-/// pending: SQLSTATE 55000, raised by `shared.vault_upsert_secret` and
-/// `shared.vault_rollback_secret` (migration 047). It used to surface as a
-/// duplicate-key database error.
+/// The write, rollback or new rotation was refused because a rotation of the
+/// secret is still pending: SQLSTATE 55000 with a DETAIL of `{"rotation_id",
+/// "expires_at"}`, raised by `shared.vault_settle_rotations` (migration 047).
+/// A write used to fail as a duplicate-key database error. Anything else is
+/// left to the caller's mapping.
 fn rotation_pending(e: &sqlx::Error, path: &str) -> Option<VaultError> {
-    let code = e.as_database_error()?.code()?;
-    (code == "55000").then(|| VaultError::Conflict {
-        reason: format!(
-            "a rotation of secret {path} is pending: confirm it or wait for it to expire"
-        ),
+    #[derive(serde::Deserialize)]
+    struct Detail {
+        rotation_id: String,
+        expires_at: String,
+    }
+    let db = e
+        .as_database_error()?
+        .try_downcast_ref::<sqlx::postgres::PgDatabaseError>()?;
+    if db.code() != "55000" {
+        return None;
+    }
+    let detail: Detail = serde_json::from_str(db.detail()?).ok()?;
+    Some(VaultError::RotationPending {
+        path: path.to_string(),
+        rotation_id: detail.rotation_id,
+        expires_at: chrono::DateTime::parse_from_rfc3339(&detail.expires_at)
+            .ok()?
+            .with_timezone(&chrono::Utc),
     })
 }
 
@@ -740,10 +753,11 @@ mod tests {
     }
 
     /// A rotation nobody confirms blocks the secret only until it expires
-    /// (migration 047): while it is live a write or rollback is a 409-mapped
-    /// Conflict, not a duplicate-key error; once it has expired the next write
-    /// settles it and lands, and a new rotation can start. A write also keeps
-    /// the secret's grace period.
+    /// (migration 047): while it is live a write, rollback or new rotation is a
+    /// 409 naming it, not a duplicate-key error; once it has expired the next
+    /// write settles it, keeps its value as a deleted version and lands past
+    /// it, and a new rotation can start. A write also keeps the secret's grace
+    /// period.
     #[tokio::test]
     async fn an_unconfirmed_rotation_blocks_writes_only_until_it_expires() {
         let Ok(url) = std::env::var("DATABASE_URL") else {
@@ -861,36 +875,59 @@ mod tests {
         assert_eq!(write(&pool, &tid).await.unwrap(), 2);
         assert_eq!(sql(&pool, &tid, grace).await, "120");
 
-        // A live rotation refuses writes, rollbacks and a second rotation.
-        // A plain read still serves the confirmed value; naming the pending
-        // version reads it.
-        assert_eq!(rotate(&pool, &tid, None).await.unwrap().1, 3);
+        // A live rotation refuses writes, rollbacks and a second rotation,
+        // naming itself and when it expires. A plain read still serves the
+        // confirmed value; naming the pending version reads it.
+        let (rotation, pending) = rotate(&pool, &tid, None).await.unwrap();
+        assert_eq!(pending, 3);
         assert_eq!(read(&pool, &tid, None).await, (2, "ciphertext".into()));
         assert_eq!(read(&pool, &tid, Some(3)).await, (3, "next".into()));
+        let refused_by_it = |err: &VaultError| match err {
+            VaultError::RotationPending {
+                rotation_id,
+                expires_at,
+                ..
+            } => {
+                let left = *expires_at - chrono::Utc::now();
+                rotation_id == &rotation
+                    && left > chrono::Duration::hours(23)
+                    && left <= chrono::Duration::hours(24)
+            }
+            _ => false,
+        };
         let err = write(&pool, &tid).await.unwrap_err();
-        assert!(matches!(err, VaultError::Conflict { .. }), "{err:?}");
+        assert!(refused_by_it(&err), "{err:?}");
         assert_eq!(err.http_status(), 409);
         let mut scope = pool.begin_tenant(&tid).await.unwrap();
         let err = rollback_secret(scope.conn(), &tid, path, 1, "test")
             .await
             .unwrap_err();
         drop(scope);
-        assert!(matches!(err, VaultError::Conflict { .. }), "{err:?}");
+        assert!(refused_by_it(&err), "{err:?}");
         let err = rotate(&pool, &tid, None).await.unwrap_err();
-        assert!(
-            matches!(err, VaultError::InvalidOperation { .. }),
-            "{err:?}"
-        );
+        assert!(refused_by_it(&err), "{err:?}");
 
-        // Expired: the next write settles it and takes the version it held.
+        // Expired: the next write settles it. The candidate is kept, deleted,
+        // under its number, and the write is numbered past it.
         assert_eq!(sql(&pool, &tid, expire).await, "x");
-        assert_eq!(write(&pool, &tid).await.unwrap(), 3);
+        assert_eq!(write(&pool, &tid).await.unwrap(), 4);
         let state = "SELECT r.status || '/' || s.rotation_status || '/' ||
                             (SELECT count(*) FROM shared.secret_versions v
-                             WHERE v.secret_id = s.id AND v.status = 'pending')
+                             WHERE v.secret_id = s.id AND v.status = 'pending'
+                               AND v.deleted_at IS NOT NULL)
                      FROM shared.secret_rotations r JOIN shared.secrets s ON s.id = r.secret_id
                      WHERE r.tenant_id = $1 ORDER BY r.created_at DESC LIMIT 1";
-        assert_eq!(sql(&pool, &tid, state).await, "expired/none/0");
+        assert_eq!(sql(&pool, &tid, state).await, "expired/none/1");
+        assert_eq!(read(&pool, &tid, None).await, (4, "ciphertext".into()));
+        assert_eq!(read(&pool, &tid, Some(3)).await, (3, "next".into()));
+        // A rollback to it makes it current.
+        let mut scope = pool.begin_tenant(&tid).await.unwrap();
+        let restored = rollback_secret(scope.conn(), &tid, path, 3, "test")
+            .await
+            .unwrap();
+        scope.commit().await.unwrap();
+        assert_eq!(restored, 5);
+        assert_eq!(read(&pool, &tid, None).await, (5, "next".into()));
 
         // A rotation can start again after one expired, settle on its own
         // expiry, and still be confirmed normally. Its window is clamped to a
@@ -898,20 +935,20 @@ mod tests {
         let window = "SELECT round(extract(epoch FROM expires_at - created_at))::text
                       FROM shared.secret_rotations
                       WHERE tenant_id = $1 AND status = 'pending_activation'";
-        rotate(&pool, &tid, Some(1)).await.unwrap();
+        assert_eq!(rotate(&pool, &tid, Some(1)).await.unwrap().1, 6);
         assert_eq!(sql(&pool, &tid, window).await, "60");
         assert_eq!(sql(&pool, &tid, expire).await, "x");
         let (rotation, pending) = rotate(&pool, &tid, Some(i32::MAX)).await.unwrap();
-        assert_eq!(pending, 4);
+        assert_eq!(pending, 7);
         assert_eq!(sql(&pool, &tid, window).await, "604800");
         let mut scope = pool.begin_tenant(&tid).await.unwrap();
         let (old, new, _) = confirm_rotation(scope.conn(), &tid, path, &rotation, "test")
             .await
             .unwrap();
         scope.commit().await.unwrap();
-        assert_eq!((old, new), (3, 4));
-        assert_eq!(read(&pool, &tid, None).await, (4, "next".into()));
-        assert_eq!(write(&pool, &tid).await.unwrap(), 5);
+        assert_eq!((old, new), (5, 7));
+        assert_eq!(read(&pool, &tid, None).await, (7, "next".into()));
+        assert_eq!(write(&pool, &tid).await.unwrap(), 8);
         assert_eq!(sql(&pool, &tid, grace).await, "120");
     }
 }

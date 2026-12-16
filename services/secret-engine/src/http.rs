@@ -213,10 +213,20 @@ async fn validate_secret_environment(
 fn vault_err_to_response(err: VaultError) -> Response {
     let status =
         StatusCode::from_u16(err.http_status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-    let body = ApiError {
+    let mut body = serde_json::json!(ApiError {
         code: err.code(),
         message: err.to_string(),
-    };
+    });
+    // So a client can confirm the rotation, or retry once it expires.
+    if let VaultError::RotationPending {
+        rotation_id,
+        expires_at,
+        ..
+    } = &err
+    {
+        body["rotation_id"] = rotation_id.as_str().into();
+        body["expires_at"] = expires_at.to_rfc3339().into();
+    }
     (status, Json(body)).into_response()
 }
 
@@ -679,7 +689,7 @@ pub async fn get_secret(
         (status = 200, description = "Secret version written", body = PutSecretResponseBody),
         (status = 400, description = "Missing or invalid header, or invalid base64 data"),
         (status = 403, description = "Authorization denied by policy-engine"),
-        (status = 409, description = "CAS version mismatch"),
+        (status = 409, description = "CAS version mismatch, or a rotation of the secret is pending (`rotation_id` and `expires_at` in the body)"),
         (status = 503, description = "Crypto-service or policy-engine unavailable"),
     ),
     tag = "secrets"
@@ -2417,6 +2427,41 @@ mod label_tests {
             let err = super::check_rotation_timeout(Some(bad)).unwrap_err();
             assert_eq!(err.http_status(), 400, "{bad}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_pending_rotation_is_named_in_the_409() {
+        async fn body(err: super::VaultError) -> (u16, serde_json::Value) {
+            let resp = super::vault_err_to_response(err);
+            let status = resp.status().as_u16();
+            let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            (status, serde_json::from_slice(&bytes).unwrap())
+        }
+        let expires_at = chrono::DateTime::parse_from_rfc3339("2026-12-17T10:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let (status, json) = body(super::VaultError::RotationPending {
+            path: "app/db".into(),
+            rotation_id: "r-1".into(),
+            expires_at,
+        })
+        .await;
+        assert_eq!(status, 409);
+        assert_eq!(json["code"], "conflict");
+        assert_eq!(json["rotation_id"], "r-1");
+        assert_eq!(json["expires_at"], "2026-12-17T10:00:00+00:00");
+        assert!(json["message"].as_str().unwrap().contains("r-1"), "{json}");
+
+        // Every other error keeps exactly the shape clients parse.
+        let (_, json) = body(super::VaultError::CasConflict {
+            expected: 1,
+            actual: 2,
+        })
+        .await;
+        let keys: Vec<_> = json.as_object().unwrap().keys().cloned().collect();
+        assert_eq!(keys, ["code", "message"]);
     }
 
     use super::write_labels;
