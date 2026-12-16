@@ -12,8 +12,8 @@
 //!
 //! - `InMemoryTransitKeyStore`: pure in-memory map, used when `DATABASE_URL`
 //!   is not set (development / testing).
-//! - `PgTransitKeyBackend` (in `pg_store`): hybrid PostgreSQL + in-memory
-//!   cache; metadata is persisted in PG while key material lives in the cache.
+//! - `PgTransitKeyBackend` (in `pg_store`): PostgreSQL, read on every call so
+//!   that every replica sees the same keys.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -27,9 +27,8 @@ use wslvault_core::VaultError;
 
 /// Type alias for the raw, shared in-memory key map.
 ///
-/// Used internally by `InMemoryTransitKeyStore` and the `PgTransitKeyBackend`
-/// cache layer.  Consumers outside this module should program to the
-/// `TransitKeyStoreBackend` trait instead.
+/// Used internally by `InMemoryTransitKeyStore`.  Consumers outside this
+/// module should program to the `TransitKeyStoreBackend` trait instead.
 pub type SharedKeyStore = Arc<RwLock<HashMap<(String, String), TransitKey>>>;
 
 #[allow(dead_code)] // wire/DTO type: fields exist for serde and validation, not direct reads

@@ -1,6 +1,7 @@
 //! Key descriptor storage operations.
 
-use sqlx::Row;
+use chrono::{DateTime, Utc};
+use sqlx::{PgConnection, Row};
 use uuid::Uuid;
 
 use crate::pool::DbPool;
@@ -143,7 +144,31 @@ pub async fn insert_key_descriptor(
     wrapped_key: &str,
     parent_key_id: Option<&Uuid>,
 ) -> Result<(), VaultError> {
-    insert_named_key_descriptor(pool, desc, wrapped_key, parent_key_id, None).await
+    sqlx::query(
+        "INSERT INTO system.key_descriptors
+         (id, version, algorithm, purpose, state, tenant_id, wrapped_key, parent_key_id, expires_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+    )
+    .bind(desc.id.0)
+    .bind(desc.version as i32)
+    .bind(algorithm_str(&desc.algorithm))
+    .bind(purpose_str(&desc.purpose))
+    .bind(state_str(&desc.state))
+    .bind(
+        desc.tenant_id
+            .as_ref()
+            .and_then(|s| Uuid::parse_str(s).ok()),
+    )
+    .bind(wrapped_key)
+    .bind(parent_key_id)
+    .bind(desc.expires_at)
+    .execute(pool.inner())
+    .await
+    .map_err(|e| VaultError::Database {
+        reason: e.to_string(),
+    })?;
+
+    Ok(())
 }
 
 /// Emit a `dek_upsert` replication event carrying a data-encryption key wrapped
@@ -189,19 +214,22 @@ pub async fn emit_dek_upsert_event(
 /// Insert a descriptor for a key addressed by NAME rather than by id.
 ///
 /// Transit keys are looked up as `/v1/transit/keys/:name`, so the name has to
-/// be persisted or the key cannot be found again after a restart. DEKs and
-/// KEKs pass `None` and keep being addressed by id.
+/// be persisted or the key cannot be found again after a restart.
+///
+/// `Ok(false)` when that tenant already holds this version of the name
+/// (`uq_key_descriptors_tenant_name_version`): the key exists, or another
+/// replica rotated it first. Nothing is written then.
 pub async fn insert_named_key_descriptor(
-    pool: &DbPool,
+    conn: &mut PgConnection,
     desc: &KeyDescriptor,
     wrapped_key: &str,
-    parent_key_id: Option<&Uuid>,
-    key_name: Option<&str>,
-) -> Result<(), VaultError> {
-    sqlx::query(
+    key_name: &str,
+) -> Result<bool, VaultError> {
+    let inserted = sqlx::query(
         "INSERT INTO system.key_descriptors
-         (id, version, algorithm, purpose, state, tenant_id, wrapped_key, parent_key_id, expires_at, key_name)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+         (id, version, algorithm, purpose, state, tenant_id, wrapped_key, expires_at, key_name)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+         ON CONFLICT DO NOTHING",
     )
     .bind(desc.id.0)
     .bind(desc.version as i32)
@@ -214,15 +242,107 @@ pub async fn insert_named_key_descriptor(
             .and_then(|s| Uuid::parse_str(s).ok()),
     )
     .bind(wrapped_key)
-    .bind(parent_key_id)
     .bind(desc.expires_at)
     .bind(key_name)
-    .execute(pool.inner())
+    .execute(conn)
+    .await
+    .map_err(|e| VaultError::Database {
+        reason: e.to_string(),
+    })?
+    .rows_affected();
+
+    Ok(inserted == 1)
+}
+
+/// One stored version of a key addressed by name.
+#[derive(Debug)]
+pub struct NamedKeyVersion {
+    pub key_name: String,
+    pub version: u32,
+    pub algorithm: KeyAlgorithm,
+    /// The material, wrapped by its owner.
+    pub wrapped_key: String,
+    pub created_at: DateTime<Utc>,
+}
+
+/// Every usable version (`active` or `rotating_out`) of a tenant's named keys
+/// of one purpose, or of the one key `name`, ordered by name then version.
+pub async fn list_named_key_versions(
+    conn: &mut PgConnection,
+    tenant_id: &Uuid,
+    purpose: &KeyPurpose,
+    name: Option<&str>,
+) -> Result<Vec<NamedKeyVersion>, VaultError> {
+    let rows = sqlx::query(
+        "SELECT key_name, version, algorithm, wrapped_key, created_at
+         FROM system.key_descriptors
+         WHERE tenant_id = $1 AND purpose = $2 AND key_name IS NOT NULL
+           AND ($3::text IS NULL OR key_name = $3)
+           AND state IN ('active', 'rotating_out')
+         ORDER BY key_name, version",
+    )
+    .bind(tenant_id)
+    .bind(purpose_str(purpose))
+    .bind(name)
+    .fetch_all(conn)
     .await
     .map_err(|e| VaultError::Database {
         reason: e.to_string(),
     })?;
 
+    Ok(rows
+        .into_iter()
+        .map(|row| NamedKeyVersion {
+            key_name: row.get("key_name"),
+            version: row.get::<i32, _>("version") as u32,
+            algorithm: parse_algorithm(row.get("algorithm")),
+            wrapped_key: row.get("wrapped_key"),
+            created_at: row.get("created_at"),
+        })
+        .collect())
+}
+
+/// The highest version ever stored under a tenant's key name, in any state:
+/// a new version must not reuse a retired or destroyed one's number.
+pub async fn max_named_key_version(
+    conn: &mut PgConnection,
+    tenant_id: &Uuid,
+    name: &str,
+) -> Result<Option<u32>, VaultError> {
+    let max: Option<i32> = sqlx::query_scalar(
+        "SELECT max(version) FROM system.key_descriptors
+         WHERE tenant_id = $1 AND key_name = $2",
+    )
+    .bind(tenant_id)
+    .bind(name)
+    .fetch_one(conn)
+    .await
+    .map_err(|e| VaultError::Database {
+        reason: e.to_string(),
+    })?;
+    Ok(max.map(|v| v as u32))
+}
+
+/// Move a named key's `active` version(s) to `rotating_out`, ahead of
+/// inserting the next one in the same transaction.
+pub async fn retire_active_named_key(
+    conn: &mut PgConnection,
+    tenant_id: &Uuid,
+    purpose: &KeyPurpose,
+    name: &str,
+) -> Result<(), VaultError> {
+    sqlx::query(
+        "UPDATE system.key_descriptors SET state = 'rotating_out', rotated_at = now()
+         WHERE tenant_id = $1 AND purpose = $2 AND key_name = $3 AND state = 'active'",
+    )
+    .bind(tenant_id)
+    .bind(purpose_str(purpose))
+    .bind(name)
+    .execute(conn)
+    .await
+    .map_err(|e| VaultError::Database {
+        reason: e.to_string(),
+    })?;
     Ok(())
 }
 

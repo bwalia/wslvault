@@ -9,9 +9,9 @@
 //! The backend is chosen at startup based on the `DATABASE_URL` environment
 //! variable:
 //!
-//! - **`DATABASE_URL` is set**: `PgTransitKeyBackend` is used.  Key metadata
-//!   is persisted in `system.key_descriptors`; raw key material lives in an
-//!   in-process cache that is populated from PG on startup.
+//! - **`DATABASE_URL` is set**: `PgTransitKeyBackend` is used.  Keys live in
+//!   `system.key_descriptors`, wrapped under `VAULT_ROOT_KEY`, and are read
+//!   from there on every request, so every replica agrees.
 //! - **`DATABASE_URL` is absent**: `InMemoryTransitKeyStore` is used.  All
 //!   state is lost when the process exits.  Suitable for development and CI.
 //!
@@ -105,7 +105,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             // Without this, a revoked token keeps working here until it expires.
             wslvault_storage::revocation_store::install_auth_revocation_checker(pool.clone());
             let backend = PgTransitKeyBackend::new(pool)
-                .await
                 .map_err(|e| format!("failed to initialise PG transit key backend: {}", e))?;
 
             Arc::new(backend)
