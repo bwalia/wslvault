@@ -564,6 +564,10 @@ pub async fn handle_ldap_login(
                     )
                         .into_response()
                 }
+                // Answered like a user no tenant could be resolved for.
+                Err(crate::signing_keys::IssueError::TenantInactive) => {
+                    LdapError::NoTenantResolved.into_response()
+                }
                 Err(e) => {
                     let err = LdapError::TokenIssuance(e.to_string());
                     err.into_response()

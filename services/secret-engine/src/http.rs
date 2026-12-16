@@ -134,7 +134,7 @@ fn write_labels(
 /// Project tenants (INT/TEST/ACC) cannot write PROD — keep production in a
 /// separate tenancy. When no DB pool is configured (in-memory/dev), the check
 /// is skipped so local tests keep working.
-async fn validate_secret_environment(
+pub(crate) async fn validate_secret_environment(
     state: &AppState,
     tenant_id: &str,
     env: Option<wslvault_core::SecretEnvironment>,

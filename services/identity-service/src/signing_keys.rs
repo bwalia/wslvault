@@ -38,8 +38,11 @@ use tracing::{info, warn};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
+use wslvault_core::types::tenant::TenantId;
+use wslvault_core::VaultError;
 use wslvault_storage::pool::DbPool;
 use wslvault_storage::signing_key_store::{self, SigningKeyRecord};
+use wslvault_storage::tenant_store;
 
 use crate::crypto_client::CryptoClient;
 
@@ -322,6 +325,26 @@ impl SigningKeys {
 /// model instead of carving an exception through it.
 const SYSTEM_WRAP_TENANT: &str = "00000000-0000-0000-0000-000000000000";
 
+/// Why [`issue`] refused to mint a token.
+#[derive(Debug)]
+pub enum IssueError {
+    /// The token's tenant does not exist or has been deleted. Each login path
+    /// answers this as it answers any other credential for no live tenant,
+    /// never as a server error.
+    TenantInactive,
+    /// Anything else: a key that would not load, the crypto-service, the database.
+    Failed(String),
+}
+
+impl std::fmt::Display for IssueError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            IssueError::TenantInactive => f.write_str("tenant is not active"),
+            IssueError::Failed(reason) => f.write_str(reason),
+        }
+    }
+}
+
 /// Sign a session token. Every login method mints through here.
 ///
 /// With per-tenant keys configured, the token is signed with the tenant's own
@@ -333,6 +356,11 @@ const SYSTEM_WRAP_TENANT: &str = "00000000-0000-0000-0000-000000000000";
 /// is why verifiers refuse a superuser claim or the platform-administrator
 /// policy on it. This refuses to mint them too, rather than hand out a token
 /// nothing will accept.
+///
+/// A deleted tenant gets no token from any login method. API keys are already
+/// filtered at lookup; Kubernetes, LDAP, OIDC, device flow, mTLS and the cloud
+/// logins hold their tenant in configuration, so this is the one place they
+/// all pass through.
 pub async fn issue(
     token_manager: &crate::token::TokenManager,
     keys: Option<&SigningKeys>,
@@ -341,37 +369,47 @@ pub async fn issue(
     policies: Vec<String>,
     ttl_seconds: i64,
     superuser: bool,
-) -> Result<(String, chrono::DateTime<chrono::Utc>), String> {
+) -> Result<(String, chrono::DateTime<chrono::Utc>), IssueError> {
     let Some(keys) = keys else {
         if superuser {
-            return Err(
+            return Err(IssueError::Failed(
                 "per-tenant signing keys are required to issue a superuser token".to_string(),
-            );
+            ));
         }
         let admin = wslvault_core::auth::admin_policy_name();
         if policies.contains(&admin) {
-            return Err(format!(
+            return Err(IssueError::Failed(format!(
                 "per-tenant signing keys are required to issue a token carrying the \
                  '{admin}' policy"
-            ));
+            )));
         }
+        // ponytail: no tenant check on this legacy path; it has no database
+        // handle, and signing keys (on in Helm) need the database anyway.
         warn!(
             "issuing a legacy HS256 token: per-tenant signing keys are not configured, \
              so any service holding VAULT_JWT_SECRET can forge it"
         );
         return token_manager
             .issue_token(subject, tenant_id, policies, ttl_seconds)
-            .map_err(|e| e.to_string());
+            .map_err(|e| IssueError::Failed(e.to_string()));
     };
+
+    let tenant = Uuid::parse_str(tenant_id)
+        .map_err(|e| IssueError::Failed(format!("tenant_id is not a UUID: {e}")))?;
+    // Before `signer_for`, which would otherwise mint a deleted tenant a key.
+    match tenant_store::get_tenant(&keys.pool, &TenantId(tenant)).await {
+        Ok(_) => {}
+        Err(VaultError::TenantNotFound { .. }) => return Err(IssueError::TenantInactive),
+        Err(e) => return Err(IssueError::Failed(e.to_string())),
+    }
 
     // Superuser tokens are signed by the system key rather than any tenant's,
     // so no tenant key can mint cross-tenant authority.
-    let key_tenant = if superuser {
-        None
-    } else {
-        Some(Uuid::parse_str(tenant_id).map_err(|e| format!("tenant_id is not a UUID: {e}"))?)
-    };
-    let signer = keys.signer_for(key_tenant.as_ref()).await?;
+    let key_tenant = (!superuser).then_some(tenant);
+    let signer = keys
+        .signer_for(key_tenant.as_ref())
+        .await
+        .map_err(IssueError::Failed)?;
     token_manager
         .issue_token_with_key(
             subject,
@@ -382,7 +420,7 @@ pub async fn issue(
             SigningKeys::header(&signer.kid),
             superuser,
         )
-        .map_err(|e| e.to_string())
+        .map_err(|e| IssueError::Failed(e.to_string()))
 }
 
 /// Verify a token this service issued, under whichever scheme signed it.
@@ -395,7 +433,6 @@ pub async fn verify(
     keys: Option<&SigningKeys>,
     token: &str,
 ) -> Result<crate::token::TokenClaims, wslvault_core::VaultError> {
-    use wslvault_core::VaultError;
     let header = decode_header(token).map_err(|e| VaultError::Unauthenticated {
         reason: format!("malformed token header: {e}"),
     })?;
@@ -443,6 +480,75 @@ mod tests {
         assert!(
             !pkcs8.as_ref().windows(32).all(|w| w != decoded.as_slice()),
             "sanity: the public key is derived from this keypair"
+        );
+    }
+
+    /// A deleted tenant gets no token from any login method: `issue` refuses
+    /// it before a signing key is loaded or minted. Needs Postgres.
+    #[tokio::test]
+    async fn a_deleted_tenant_is_refused_a_token() {
+        let Ok(url) = std::env::var("DATABASE_URL") else {
+            return;
+        };
+        let config = wslvault_core::config::DatabaseConfig {
+            url,
+            ..Default::default()
+        };
+        let pool = DbPool::connect(&config)
+            .await
+            .expect("connect to DATABASE_URL");
+        let (deleted, live) = (Uuid::now_v7(), Uuid::now_v7());
+        for (tenant, is_deleted) in [(deleted, true), (live, false)] {
+            sqlx::query(
+                "INSERT INTO system.tenants
+                     (id, slug, display_name, tier, root_key_id, tenant_kind,
+                      allowed_environments, default_environment, deleted_at)
+                 VALUES ($1, $2, 'issue test', 'shared', 'test', 'project',
+                         ARRAY['INT'], 'INT', CASE WHEN $3 THEN now() END)",
+            )
+            .bind(tenant)
+            .bind(format!("issue-{tenant}"))
+            .bind(is_deleted)
+            .execute(pool.inner())
+            .await
+            .unwrap();
+        }
+
+        // The crypto-service is unreachable, so a tenant that passes the check
+        // fails at its key instead, which tells the two outcomes apart.
+        let keys = &SigningKeys::new(pool, CryptoClient::new("http://127.0.0.1:1"));
+        let tokens = &crate::token::TokenManager::new(b"test-secret-that-is-at-least-32-bytes!!");
+        let mint = |tenant: Uuid, superuser: bool| async move {
+            issue(
+                tokens,
+                Some(keys),
+                "sub",
+                &tenant.to_string(),
+                vec![],
+                60,
+                superuser,
+            )
+            .await
+        };
+
+        assert!(matches!(
+            mint(deleted, false).await,
+            Err(IssueError::TenantInactive)
+        ));
+        assert!(matches!(
+            mint(deleted, true).await,
+            Err(IssueError::TenantInactive)
+        ));
+        assert!(matches!(
+            mint(live, false).await,
+            Err(IssueError::Failed(_))
+        ));
+        assert!(
+            signing_key_store::active_for_tenant(&keys.pool, &deleted)
+                .await
+                .unwrap()
+                .is_none(),
+            "no signing key is minted for a deleted tenant"
         );
     }
 

@@ -145,9 +145,14 @@ impl IdentityServiceImpl {
             false,
         )
         .await
-        .map_err(|e| {
-            error!(error = %e, "token issuance failed");
-            Status::internal(format!("token issuance failed: {e}"))
+        .map_err(|e| match e {
+            crate::signing_keys::IssueError::TenantInactive => {
+                Status::permission_denied("tenant is not active")
+            }
+            crate::signing_keys::IssueError::Failed(e) => {
+                error!(error = %e, "token issuance failed");
+                Status::internal(format!("token issuance failed: {e}"))
+            }
         })
     }
 

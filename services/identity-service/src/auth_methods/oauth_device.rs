@@ -96,6 +96,9 @@ pub enum DeviceFlowError {
 
     #[error("wslvault token issuance failed: {0}")]
     TokenIssuance(String),
+
+    #[error("tenant is not active")]
+    TenantInactive,
 }
 
 impl DeviceFlowError {
@@ -109,6 +112,7 @@ impl DeviceFlowError {
             DeviceFlowError::TokenExchangeFailed(_) => StatusCode::BAD_GATEWAY,
             DeviceFlowError::IdTokenValidation(_) => StatusCode::UNAUTHORIZED,
             DeviceFlowError::TokenIssuance(_) => StatusCode::INTERNAL_SERVER_ERROR,
+            DeviceFlowError::TenantInactive => StatusCode::FORBIDDEN,
         }
     }
 
@@ -122,6 +126,7 @@ impl DeviceFlowError {
             DeviceFlowError::TokenExchangeFailed(_) => "token_exchange_failed",
             DeviceFlowError::IdTokenValidation(_) => "id_token_validation_failed",
             DeviceFlowError::TokenIssuance(_) => "token_issuance_failed",
+            DeviceFlowError::TenantInactive => "tenant_inactive",
         }
     }
 }
@@ -437,7 +442,10 @@ impl DeviceFlowManager {
             false,
         )
         .await
-        .map_err(DeviceFlowError::TokenIssuance)?;
+        .map_err(|e| match e {
+            crate::signing_keys::IssueError::TenantInactive => DeviceFlowError::TenantInactive,
+            crate::signing_keys::IssueError::Failed(e) => DeviceFlowError::TokenIssuance(e),
+        })?;
 
         info!(
             provider = %state.provider_name,

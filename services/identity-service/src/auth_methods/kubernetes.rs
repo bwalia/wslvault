@@ -102,6 +102,9 @@ pub enum KubernetesError {
 
     #[error("token issuance failed: {0}")]
     TokenIssuance(String),
+
+    #[error("tenant is not active")]
+    TenantInactive,
 }
 
 impl KubernetesError {
@@ -114,6 +117,7 @@ impl KubernetesError {
             KubernetesError::JwtValidation(_) => StatusCode::UNAUTHORIZED,
             KubernetesError::JwksFetch(_) => StatusCode::BAD_GATEWAY,
             KubernetesError::TokenIssuance(_) => StatusCode::INTERNAL_SERVER_ERROR,
+            KubernetesError::TenantInactive => StatusCode::FORBIDDEN,
         }
     }
 
@@ -126,6 +130,7 @@ impl KubernetesError {
             KubernetesError::JwtValidation(_) => "jwt_validation_failed",
             KubernetesError::JwksFetch(_) => "jwks_fetch_failed",
             KubernetesError::TokenIssuance(_) => "token_issuance_failed",
+            KubernetesError::TenantInactive => "tenant_inactive",
         }
     }
 }
@@ -766,7 +771,7 @@ async fn issue_k8s_token(
     subject: &str,
     tenant_id: &str,
     policies: Vec<String>,
-) -> Result<(String, chrono::DateTime<chrono::Utc>), String> {
+) -> Result<(String, chrono::DateTime<chrono::Utc>), crate::signing_keys::IssueError> {
     crate::signing_keys::issue(
         &state.token_manager,
         state.signing_keys.as_ref(),
@@ -903,6 +908,9 @@ pub async fn handle_kubernetes_login(
                         }),
                     )
                         .into_response()
+                }
+                Err(crate::signing_keys::IssueError::TenantInactive) => {
+                    KubernetesError::TenantInactive.into_response()
                 }
                 Err(e) => {
                     let err = KubernetesError::TokenIssuance(e.to_string());
