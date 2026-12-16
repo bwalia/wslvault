@@ -396,11 +396,16 @@ pub async fn issue(
     // Under either scheme, wherever tenants live in a database. First:
     // `signer_for` would otherwise mint a deleted tenant a key.
     if let Some(pool) = keys.map(|k| &k.pool).or(token_manager.tenant_pool.as_ref()) {
+        // The callers answer 403 without detail, so the reason is logged here.
+        let refused = || {
+            warn!(%tenant_id, superuser, "token refused: tenant id is not a UUID, or the tenant is missing or deleted");
+            IssueError::TenantInactive
+        };
         // No live tenant has an id that is not a UUID.
-        let tenant = Uuid::parse_str(tenant_id).map_err(|_| IssueError::TenantInactive)?;
+        let tenant = Uuid::parse_str(tenant_id).map_err(|_| refused())?;
         match tenant_store::get_tenant(pool, &TenantId(tenant)).await {
             Ok(_) => {}
-            Err(VaultError::TenantNotFound { .. }) => return Err(IssueError::TenantInactive),
+            Err(VaultError::TenantNotFound { .. }) => return Err(refused()),
             Err(e @ VaultError::Database { .. }) => {
                 error!(error = %e, %tenant_id, "tenant lookup failed during token issuance");
                 return Err(IssueError::Unavailable);

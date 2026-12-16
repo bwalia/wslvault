@@ -2508,8 +2508,8 @@ mod tenant_guard_tests {
 
     /// A deleted tenant's still-valid token cannot change its secrets through
     /// the routes that skipped the guard: rotate then confirm wrote a new
-    /// current version. The guard runs before the policy check, so the
-    /// unreachable policy-engine here would answer 503 without it.
+    /// current version, and KV v2 write. The guard runs before the policy
+    /// check, so the unreachable policy-engine here would answer without it.
     #[tokio::test]
     async fn a_deleted_tenant_cannot_rotate_roll_back_or_delete() {
         let Some((pool, tenant)) = deleted_tenant().await else {
@@ -2527,6 +2527,7 @@ mod tenant_guard_tests {
             ("/v1/secret/rollback/a/b", r#"{"target_version":1}"#),
             ("/v1/secret/delete/a/b", "{}"),
             ("/v1/secret/destroy/a/b", "{}"),
+            ("/v1/kv/data/a/b", r#"{"data":{"k":"v"}}"#),
         ] {
             let router = super::build_router(
                 crate::kv_store::KvStore::new(),
@@ -2544,11 +2545,21 @@ mod tenant_guard_tests {
                 .header("content-type", "application/json")
                 .body(Body::from(body))
                 .unwrap();
-            answers.push((uri, router.oneshot(req).await.unwrap().status()));
+            let resp = router.oneshot(req).await.unwrap();
+            let status = resp.status();
+            let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            answers.push((uri, status, String::from_utf8_lossy(&body).into_owned()));
         }
         std::env::remove_var("VAULT_TRUST_GATEWAY_HEADERS");
-        for (uri, status) in answers {
+        // KV v2 answers a policy refusal with 403 too, so check the reason.
+        for (uri, status, body) in answers {
             assert_eq!(status, StatusCode::FORBIDDEN, "{uri}");
+            assert!(
+                body.contains("this tenant has been deleted"),
+                "{uri}: {body}"
+            );
         }
     }
 }
