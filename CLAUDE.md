@@ -23,7 +23,7 @@ Facts and line numbers are as of 2026-12-15. Check a line before acting on it.
   - `pool.rs`: `DbPool`.
 - `crates/wslvault-cluster`, `crates/wslvault-connectors`: replication and region support; sync connectors.
 - `proto/wslvault/<svc>/*.proto`: gRPC contracts.
-- `storage/postgres/init/NNN_*.sql`: migrations 001–049. **Mirror** in `deploy/helm/wslvault/files/migrations/`, and keep both identical. The only intended difference is `019_rls_enforce.sql.disabled`.
+- `storage/postgres/init/NNN_*.sql`: migrations 001–050. **Mirror** in `deploy/helm/wslvault/files/migrations/`, and keep both identical. The only intended difference is `019_rls_enforce.sql.disabled`.
 - `ui/apps/vault-ui`: Next 15, Tailwind v4, SWR.
 - `gateway/`: OpenResty (compose only).
 - `deploy/helm/wslvault`: the real deploy.
@@ -347,7 +347,7 @@ Ports 8088, 3011 and 6379 are often held by the user's **other** projects' conta
   - API keys (045): the key's own fields are last-write-wins on `updated_at`, the time of the last edit of those fields. Revocation, `mfa_required`, `is_superuser` and the enrolment only move one way: a peer never undoes them. Only confirmed enrolments replicate (a pending one is confirmed where it was started), and between two confirmed ones the first confirmed wins, logged as an error. So an authenticator removed, or a key demoted, by hand in one region comes back with the next event for that key from a peer. Do it in every region at once, with replication stopped, or revoke the key and mint a new one. Nothing in the product removes an authenticator (`mfa_store::delete` has no caller) or demotes a key. These guarantees hold only between regions running 045: a 042 peer's events are ordered by when they were written, and its recovery codes only fill an empty set, so don't regenerate codes until every region runs 045.
   - A peer's key whose name (or new name) an active key already holds here is renamed `<name>-<first 8 chars of its id>` here, and takes its name back with a later event for the key once the name is free.
   - MFA `last_used_step` is per region, so a TOTP code can be replayed once in the other region within its window.
-- **Secret rotation reminders fire once per secret.** The lease-manager sweep notifies only secrets with `rotation_status='none'`. Nothing resets it after a confirmed rotation (`'confirmed'`) or a notification nobody acted on (the sweep's own `'pending'`). An expired rotation resets it only when something next writes, rolls back or rotates the secret.
+- **Secret rotation reminders** (050): the lease-manager sweep reminds a `ROTATION_REQUIRED` secret when `next_rotation_at` passes, then every `ROTATION_RENOTIFY_SECS` (a day) until a rotation is under way. Nothing in the API sets `secret_type = ROTATION_REQUIRED`, `next_rotation_at` or `shared.secrets.webhook_url` yet, so the sweep acts only on rows configured by hand in SQL.
 - **`cargo audit`** still fails:
   - fixes need major upgrades: zip 2→9, kube-client 0.98→4.2/5.2, crypto-bigint 0.5→0.7, libsqlite3-sys;
   - no fix exists: chrono RUSTSEC-2026-0543, and the unmaintained backoff, instant, pin-utils, rustls-pemfile and unsafe-libyaml.
