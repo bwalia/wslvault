@@ -732,6 +732,7 @@ pub async fn get_tenant(
         (status = 204, description = "Tenant soft-deleted"),
         (status = 400, description = "Invalid UUID format"),
         (status = 404, description = "Tenant not found or already deleted"),
+        (status = 409, description = "The tenant holds an active superuser API key"),
         (status = 500, description = "Internal store error"),
     ),
     tag = "tenants"
@@ -764,6 +765,14 @@ pub async fn delete_tenant(
             Json(serde_json::json!({
                 "code": "not_found",
                 "message": format!("tenant '{}' not found", id_str),
+            })),
+        )
+            .into_response(),
+        Err(VaultError::InvalidOperation { reason }) => (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "code": "tenant_holds_superuser_key",
+                "message": reason,
             })),
         )
             .into_response(),
@@ -1116,6 +1125,96 @@ mod tests {
             .unwrap();
         let resp = app.oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    }
+
+    /// Deleting the tenant that holds a superuser key would lock every
+    /// superuser out, in every region, and nothing restores a deleted tenant.
+    /// Refused with 409 until the key is revoked. Needs DATABASE_URL.
+    #[tokio::test]
+    async fn a_tenant_holding_a_superuser_key_is_not_deleted() {
+        let Ok(url) = std::env::var("DATABASE_URL") else {
+            return;
+        };
+        let config = wslvault_core::config::DatabaseConfig {
+            url,
+            ..Default::default()
+        };
+        let pool = DbPool::connect(&config).await.expect("connect");
+        let tenant = Uuid::now_v7();
+        let mut setup = pool.begin_cross_tenant("test setup").await.unwrap();
+        sqlx::query(
+            "INSERT INTO system.tenants (id, slug, display_name, tier, root_key_id)
+             VALUES ($1, $2, 'superuser home', 'shared', 'test')",
+        )
+        .bind(tenant)
+        .bind(format!("su-home-{tenant}"))
+        .execute(setup.conn())
+        .await
+        .unwrap();
+        setup.commit().await.unwrap();
+        let keys = crate::api_keys::ApiKeyManager::with_pool(pool.clone());
+        let key = |name: &str, superuser: bool| crate::api_keys::ApiKeyCreateRequest {
+            name: name.into(),
+            tenant_id: tenant.to_string(),
+            policies: None,
+            path_prefixes: None,
+            expires_in_seconds: None,
+            rate_limit_per_minute: None,
+            is_superuser: superuser,
+            mfa_required: superuser,
+        };
+        let root = keys.create_key(key("root", true), "op").await.unwrap();
+        // An ordinary key does not hold the delete back.
+        keys.create_key(key("plain", false), "op").await.unwrap();
+
+        let store = TenantStoreState {
+            inner: TenantStoreInner::Database(pool.clone()),
+        };
+        let app = router(store, test_admin());
+        let delete = || {
+            let req = Request::builder()
+                .method("DELETE")
+                .uri(format!("/v1/tenants/{tenant}"))
+                .header("X-Admin-Token", "test-admin-token")
+                .body(Body::empty())
+                .unwrap();
+            app.clone().oneshot(req)
+        };
+        let refused = delete().await.unwrap();
+        assert_eq!(refused.status(), StatusCode::CONFLICT);
+        let body = axum::body::to_bytes(refused.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["code"], "tenant_holds_superuser_key");
+        let live: bool =
+            sqlx::query_scalar("SELECT deleted_at IS NULL FROM system.tenants WHERE id = $1")
+                .bind(tenant)
+                .fetch_one(pool.inner())
+                .await
+                .unwrap();
+        assert!(live, "the refused delete changed nothing");
+
+        keys.revoke_key(root.id, &tenant.to_string()).await.unwrap();
+        let deleted = delete().await.unwrap().status();
+
+        let mut cleanup = pool.begin_cross_tenant("test cleanup").await.unwrap();
+        for sql in [
+            "DELETE FROM shared.api_keys WHERE tenant_id = $1",
+            "DELETE FROM system.tenants WHERE id = $1",
+        ] {
+            sqlx::query(sql)
+                .bind(tenant)
+                .execute(cleanup.conn())
+                .await
+                .unwrap();
+        }
+        cleanup.commit().await.unwrap();
+        assert_eq!(
+            deleted,
+            StatusCode::NO_CONTENT,
+            "deleted once it is revoked"
+        );
     }
 
     /// The routes had no guard at all: `GET /v1/tenants` returned every tenant

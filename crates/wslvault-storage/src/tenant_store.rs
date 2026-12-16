@@ -144,9 +144,13 @@ pub async fn create_tenant(pool: &DbPool, tenant: &Tenant) -> Result<(), VaultEr
 /// Only affects rows that are not already deleted; returns `TenantNotFound`
 /// when no active row matches so callers can distinguish a no-op from success.
 ///
-/// Every service refuses the tenant's existing tokens from the next request
-/// (`revocation_store::is_revoked`). Retiring the keys also takes them out of
-/// the JWKS, for verifiers that have no revocation check.
+/// Every service with a revocation check refuses each of the tenant's existing
+/// tokens from the next request (`revocation_store::is_revoked`). Retiring the
+/// keys also takes them out of the JWKS, for verifiers that have no
+/// revocation check.
+///
+/// Refused with `InvalidOperation` while the tenant holds an active superuser
+/// API key.
 pub async fn soft_delete_tenant(pool: &DbPool, tenant_id: &TenantId) -> Result<(), VaultError> {
     // The tenant's own scope: its signing keys are under RLS.
     let mut scope = pool.begin_tenant(tenant_id).await?;
@@ -164,6 +168,31 @@ pub async fn soft_delete_tenant(pool: &DbPool, tenant_id: &TenantId) -> Result<(
     if result.rows_affected() == 0 {
         return Err(VaultError::TenantNotFound {
             tenant_id: tenant_id.to_string(),
+        });
+    }
+
+    // Its superuser keys would stop working with it, in every region, and
+    // nothing restores a deleted tenant. If they are the platform's only
+    // ones, no one could administer it again. The caller revokes them first.
+    // Checked after the update, which holds the tenant's row.
+    let holds_superuser: bool = sqlx::query_scalar(
+        "SELECT EXISTS (
+             SELECT 1 FROM shared.api_keys
+             WHERE tenant_id = $1 AND is_superuser AND revoked_at IS NULL
+               AND (expires_at IS NULL OR expires_at >= now()))",
+    )
+    .bind(tenant_id.as_uuid())
+    .fetch_one(scope.conn())
+    .await
+    .map_err(|e| VaultError::Database {
+        reason: e.to_string(),
+    })?;
+    if holds_superuser {
+        return Err(VaultError::InvalidOperation {
+            reason: "this tenant holds an active superuser API key; deleting it would lock \
+                     every superuser out, and a deleted tenant cannot be restored. Revoke its \
+                     superuser keys first"
+                .into(),
         });
     }
 

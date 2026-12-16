@@ -542,8 +542,9 @@ impl IdentityService for IdentityServiceImpl {
 
     /// Validates a JWT and returns the embedded principal information.
     ///
-    /// Also checks the in-memory revocation set so that explicitly revoked
-    /// tokens are rejected even before their natural expiry.
+    /// Then, with a database, refuses a token that was revoked or whose tenant
+    /// is deleted (`revocation_store::is_revoked`). Without one, only a token
+    /// revoked through this process is refused.
     async fn validate_token(
         &self,
         request: Request<ValidateTokenRequest>,

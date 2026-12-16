@@ -161,9 +161,9 @@ type PublishedKey = (Vec<u8>, Option<String>);
 /// [`JWKS_MAX_STALE`]: an unreachable identity-service must not reject every
 /// token at once.
 ///
-/// A miss re-fetches at most once every [`JWKS_MIN_REFETCH`], so an
-/// unrecognised `kid` — which is what a forged token looks like — cannot be
-/// used to hammer the identity-service.
+/// Every fetch, for a stale set or an unknown `kid`, is at most once every
+/// [`JWKS_MIN_REFETCH`], so an unrecognised `kid` — which is what a forged
+/// token looks like — cannot be used to hammer the identity-service.
 struct JwksCache {
     /// `None` reads [`JWKS_URL_ENV`] at each fetch.
     url: Option<String>,
@@ -177,7 +177,7 @@ struct Published {
     fetched_at: Option<std::time::Instant>,
 }
 
-/// Floor on how often an unknown `kid` may trigger a JWKS fetch.
+/// Floor on how often the JWKS is fetched, whatever triggers the fetch.
 const JWKS_MIN_REFETCH: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// How long a fetched key set is trusted before it is fetched again.

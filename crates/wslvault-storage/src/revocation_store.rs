@@ -138,10 +138,13 @@ pub async fn is_revoked(pool: &DbPool, token: &str, tenant_id: &str) -> Result<b
     let Ok(tenant) = uuid::Uuid::parse_str(tenant_id) else {
         return Ok(true);
     };
+    // `token_hash` is `char(64)` and the hash is bound as `text`: without the
+    // cast Postgres compares `token_hash::text` and scans the whole table on
+    // every authenticated request (376 ms at 200k rows, 0.1 ms with it).
     let row = sqlx::query(
         "SELECT EXISTS (
              SELECT 1 FROM system.revoked_tokens
-             WHERE token_hash = $1 AND expires_at > now()
+             WHERE token_hash = $1::bpchar AND expires_at > now()
          ) OR NOT EXISTS (
              SELECT 1 FROM system.tenants
              WHERE id = $2 AND deleted_at IS NULL
@@ -177,31 +180,31 @@ pub async fn reap_expired(pool: &DbPool) -> Result<i64, VaultError> {
 /// rejects revoked JWTs and those of deleted tenants. Call once at service
 /// startup when DATABASE_URL is set.
 pub fn install_auth_revocation_checker(pool: DbPool) {
-    struct Checker(DbPool);
+    wslvault_core::auth::set_token_revocation(std::sync::Arc::new(Checker(pool)));
+}
 
-    #[async_trait::async_trait]
-    impl wslvault_core::auth::TokenRevocation for Checker {
-        async fn is_revoked(
-            &self,
-            token: &str,
-            tenant_id: &str,
-        ) -> Result<bool, wslvault_core::auth::AuthFailure> {
-            match is_revoked(&self.0, token, tenant_id).await {
-                Ok(v) => Ok(v),
-                Err(e) => {
-                    tracing::error!(
-                        error = %e,
-                        "revocation lookup failed — denying (fail-closed)"
-                    );
-                    Err(wslvault_core::auth::AuthFailure(
-                        "token revocation list is unavailable".into(),
-                    ))
-                }
+struct Checker(DbPool);
+
+#[async_trait::async_trait]
+impl wslvault_core::auth::TokenRevocation for Checker {
+    async fn is_revoked(
+        &self,
+        token: &str,
+        tenant_id: &str,
+    ) -> Result<bool, wslvault_core::auth::AuthFailure> {
+        match is_revoked(&self.0, token, tenant_id).await {
+            Ok(v) => Ok(v),
+            Err(e) => {
+                tracing::error!(
+                    error = %e,
+                    "revocation lookup failed — denying (fail-closed)"
+                );
+                Err(wslvault_core::auth::AuthFailure(
+                    "token revocation list is unavailable".into(),
+                ))
             }
         }
     }
-
-    wslvault_core::auth::set_token_revocation(std::sync::Arc::new(Checker(pool)));
 }
 
 #[cfg(test)]
@@ -298,12 +301,46 @@ mod tests {
         assert!(!checked(live).await);
         assert!(checked(deleted).await);
 
+        // An explicit revocation of a live tenant's token. Last: the app role
+        // cannot see `system.revoked_tokens` yet (RLS, not fixed here).
+        revoke(&pool, &token, &live.to_string(), "ci", i64::from(i32::MAX))
+            .await
+            .expect("revoke");
+        assert!(refused(live.to_string()).await, "a revoked token");
+        assert!(checked(live).await);
+        assert!(
+            !is_revoked(&pool, "another token", &live.to_string())
+                .await
+                .unwrap(),
+            "only that token"
+        );
+
         let mut scope = pool.begin_cross_tenant("test cleanup").await.unwrap();
         sqlx::query("DELETE FROM system.tenants WHERE id = ANY($1)")
             .bind(vec![live, deleted])
             .execute(scope.conn())
             .await
             .expect("clean up");
+        sqlx::query("DELETE FROM system.revoked_tokens WHERE token_hash = $1::bpchar")
+            .bind(token_hash(&token))
+            .execute(scope.conn())
+            .await
+            .expect("clean up");
         scope.commit().await.unwrap();
+    }
+
+    /// A lookup that fails refuses the token. An unreachable database must not
+    /// read as "not revoked". Needs no database: the pool points at a closed
+    /// port.
+    #[tokio::test]
+    async fn the_checker_refuses_when_the_lookup_fails() {
+        use wslvault_core::auth::TokenRevocation;
+        let unreachable = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(std::time::Duration::from_secs(2))
+            .connect_lazy("postgres://nobody:nothing@127.0.0.1:1/none")
+            .unwrap();
+        let checker = Checker(DbPool::from_pool(unreachable));
+        let tenant = uuid::Uuid::now_v7().to_string();
+        assert!(checker.is_revoked("token", &tenant).await.is_err());
     }
 }

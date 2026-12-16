@@ -1523,6 +1523,11 @@ mod tests {
             .execute(db)
             .await
             .unwrap();
+        sqlx::query("DELETE FROM system.tenants WHERE id = $1")
+            .bind(other)
+            .execute(db)
+            .await
+            .unwrap();
     }
 
     /// A local policy delete emits `policy_delete`; applying a peer's
