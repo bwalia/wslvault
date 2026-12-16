@@ -147,13 +147,23 @@ pub async fn confirm(
         });
     }
 
-    sqlx::query("UPDATE shared.api_keys SET mfa_required = true WHERE id = $1")
-        .bind(api_key_id)
-        .execute(&mut *conn)
-        .await
-        .map_err(|e| VaultError::Database {
-            reason: format!("could not enable MFA on the key: {e}"),
-        })?;
+    // Not on a revoked key: a confirm that waited for a rotation would
+    // otherwise leave the holder's authenticator on the key it replaced.
+    let required = sqlx::query(
+        "UPDATE shared.api_keys SET mfa_required = true WHERE id = $1 AND revoked_at IS NULL",
+    )
+    .bind(api_key_id)
+    .execute(&mut *conn)
+    .await
+    .map_err(|e| VaultError::Database {
+        reason: format!("could not enable MFA on the key: {e}"),
+    })?;
+    if required.rows_affected() != 1 {
+        return Err(VaultError::ValidationError {
+            field: "api_key".into(),
+            reason: "the key has been revoked".into(),
+        });
+    }
 
     Ok(())
 }
