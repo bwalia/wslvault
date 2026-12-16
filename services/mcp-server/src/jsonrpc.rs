@@ -332,7 +332,7 @@ mod tests {
             // Using high ephemeral-range ports that are never bound in CI.
             secret_engine_url: "http://127.0.0.1:19981".into(),
             transit_engine_url: "http://127.0.0.1:19982".into(),
-            audit_engine_url: "http://127.0.0.1:19983".into(),
+            audit: crate::audit::AuditClient::new("http://127.0.0.1:1").unwrap(),
             lease_manager_url: "http://127.0.0.1:19984".into(),
             http: crate::http_client(crate::REQUEST_TIMEOUT).unwrap(),
             auth_required: false,

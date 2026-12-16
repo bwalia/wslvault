@@ -440,16 +440,11 @@ identityService:
     tag: ""
   httpPort: 8082
   grpcPort: 50054
-  # -- Policy a JWT must carry to manage API keys (tenants + api-keys admin
-  # endpoints the dashboard reads). Empty falls back to the service's compiled
-  # default, which is "wslvault:platform-admin" — but every key issued in this
-  # deployment carries the legacy {root, admin, default} set and none carry
-  # platform-admin, so an empty value makes the dashboard 401 with
-  # "admin credential required". Pin it to "admin", a policy the operator keys
-  # actually hold. The bootstrap token in secrets.adminToken bypasses this and
-  # is the only way to mint the first key.
   # -- Policy a JWT must carry to manage tenants and API keys. Empty uses the
-  # compiled default, `wslvault:platform-admin`, which is what you want.
+  # compiled default, `wslvault:platform-admin`, which is what you want. Set,
+  # it goes to every service that verifies tokens, as VAULT_ADMIN_POLICY: each
+  # refuses a shared-secret token carrying it, and some gate operator routes on
+  # it.
   #
   # This was pinned to "admin" because no key carried the namespaced policy and
   # an empty value 401'd the dashboard. The cost was severe: `admin` is the

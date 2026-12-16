@@ -86,6 +86,10 @@ spec:
                   optional: false
             - name: VAULT_JWKS_URL
               value: "http://{{ include "wslvault.componentFullname" (dict "component" "identity-service" "context" $) }}:8082/v1/identity/.well-known/jwks.json"
+            {{- with $.Values.identityService.adminPolicy }}
+            - name: VAULT_ADMIN_POLICY
+              value: {{ . | quote }}
+            {{- end }}
             - name: IDENTITY_SERVICE_GRPC
               value: {{ printf "http://%s:%s"
                           (include "wslvault.componentFullname" (dict "component" "identity-service" "context" $))

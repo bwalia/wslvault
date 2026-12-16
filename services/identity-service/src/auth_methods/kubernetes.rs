@@ -933,7 +933,10 @@ pub async fn handle_kubernetes_login(
         .await
     {
         Ok(result) => {
-            let subject = format!("{}:{}", result.namespace, result.service_account_name);
+            // Prefixed like every other method's (`aws:`, `azure:`, `mtls:`,
+            // `oidc:`): a bare `ns:sa` from a namespace named `azure` was
+            // another method's principal.
+            let subject = format!("k8s:{}:{}", result.namespace, result.service_account_name);
             match issue_k8s_token(&state, &subject, &result.tenant_id, result.policies.clone())
                 .await
             {
@@ -1490,6 +1493,29 @@ mod tests {
         let body: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(body["tenant_id"], GOOD_TENANT);
         assert_eq!(login(&state, "slug").await.0, StatusCode::FORBIDDEN);
+    }
+
+    /// A service account in a namespace named after another login method gets
+    /// a principal of its own, not that method's (`azure:<object id>`).
+    #[tokio::test]
+    async fn the_principal_names_the_login_method() {
+        let oid = "3f2b8c1e-7d4a-4e2b-9c1f-0a5b6c7d8e9f";
+        let roles = format!(
+            r#"{{"r":{{"bound_service_account_namespaces":["azure"],
+                "bound_service_account_names":["{oid}"],
+                "tenant_id":"{GOOD_TENANT}","policies":["p"]}}}}"#
+        );
+        let review = serde_json::json!({"status": {"authenticated": true,
+            "user": {"username": format!("system:serviceaccount:azure:{oid}")}}});
+        let state = state_with_review(review, &roles).await;
+        let (status, _, body) = login(&state, "r").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let claims = state
+            .token_manager
+            .validate_token(body["token"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(claims.sub, format!("k8s:azure:{oid}"));
     }
 
     /// A role no login could use, or one carrying a field this service does

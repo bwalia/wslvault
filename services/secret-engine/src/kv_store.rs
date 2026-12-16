@@ -17,6 +17,7 @@ use tokio::sync::RwLock;
 use uuid::Uuid;
 use wslvault_core::types::secret::{SecretMetadata, VersionStatus};
 use wslvault_core::VaultError;
+use wslvault_storage::secret_store::ListedSecret;
 
 /// Version metadata without ciphertext — safe to return to admin callers.
 #[derive(Debug, Clone)]
@@ -93,8 +94,12 @@ pub trait SecretStoreBackend: Send + Sync + std::fmt::Debug {
         versions: &[u32],
     ) -> Result<u32, VaultError>;
 
-    /// List all secret paths under a given prefix within a tenant.
-    async fn list(&self, tenant_id: &str, prefix: &str) -> Vec<String>;
+    /// List the secrets under a given prefix within a tenant, with their
+    /// environment and tags, in one read.
+    ///
+    /// A failure is an error, never an empty list: "no secrets" during an
+    /// outage reads as an empty tenant.
+    async fn list(&self, tenant_id: &str, prefix: &str) -> Result<Vec<ListedSecret>, VaultError>;
 
     /// Retrieve metadata for a secret path without reading any version data.
     async fn get_metadata(&self, tenant_id: &str, path: &str) -> Result<SecretEntry, VaultError>;
@@ -545,7 +550,7 @@ impl KvStore {
     ///
     /// Returns only paths that have at least one live (non-destroyed) version.
     /// The prefix should be a normalized path segment, e.g. "prod/database".
-    pub async fn list(&self, tenant_id: &str, prefix: &str) -> Vec<String> {
+    pub async fn list(&self, tenant_id: &str, prefix: &str) -> Vec<ListedSecret> {
         let store = self.inner.read().await;
 
         store
@@ -555,7 +560,11 @@ impl KvStore {
                     && (prefix.is_empty() || k.path.starts_with(prefix))
                     && entry.versions.iter().any(|v| !v.destroyed)
             })
-            .map(|(k, _)| k.path.clone())
+            .map(|(k, entry)| ListedSecret {
+                path: k.path.clone(),
+                environment: entry.environment.parse().unwrap_or_default(),
+                tags: entry.tags.clone(),
+            })
             .collect()
     }
 
@@ -639,8 +648,8 @@ impl SecretStoreBackend for KvStore {
         self.destroy(tenant_id, path, versions).await
     }
 
-    async fn list(&self, tenant_id: &str, prefix: &str) -> Vec<String> {
-        self.list(tenant_id, prefix).await
+    async fn list(&self, tenant_id: &str, prefix: &str) -> Result<Vec<ListedSecret>, VaultError> {
+        Ok(self.list(tenant_id, prefix).await)
     }
 
     async fn get_metadata(&self, tenant_id: &str, path: &str) -> Result<SecretEntry, VaultError> {
