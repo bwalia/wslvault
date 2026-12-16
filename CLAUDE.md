@@ -231,7 +231,7 @@ transit and pki keep their own keys outside the seal.
   - Never use `middleware::TenantContext`. It trusts raw headers; it is dead code and a foot-gun.
 - **Every new DB call** goes through a `ScopedTx`, following the RLS pattern above.
 - **Don't swallow errors.** The dominant bug class here is reporting success while doing nothing: a trait returns `Option`/`Vec`/`()`, so the Postgres impl logs and drops the error. Return `Result`. Postgres paths run only in prod; in-memory paths are the only ones with tests.
-- **New migration**: give it the next `NNN_` number and put it in **both** migration dirs. Helm's `migrate.sh` keeps a ledger in `system.schema_migrations`. Don't add `FORCE ROW LEVEL SECURITY` yet.
+- **New migration**: give it the next `NNN_` number and put it in **both** migration dirs. Helm's `migrate.sh` keeps a ledger in `system.schema_migrations`. Every pod that uses the database waits in an init container until the ledger holds the chart's newest migration, and the old pods keep serving until then, so a migration must keep the previous release's code working. Don't add `FORCE ROW LEVEL SECURITY` yet.
 - **Secrets**: never read or print `.env.local` (from `scripts/gen-local-secrets.sh`) or `.local-login` (from `scripts/seed-local.sh`).
 - **Commits**: don't commit or push unless asked. Branch off `main`.
 

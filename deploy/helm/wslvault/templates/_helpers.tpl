@@ -450,6 +450,63 @@ unrelated `helm upgrade`.
 {{- end }}
 
 {{/*
+Init container that holds a pod until the migrations Job has applied this
+chart's newest migration. The Job is an ordinary resource, so `helm upgrade`
+starts the new pods alongside it, and new code would otherwise run against
+the old schema until the Job finishes. While a new pod waits, the old ones
+keep serving; if a migration fails, the rollout stops here instead of
+shipping code the schema cannot carry. Files apply in order and the Job stops
+at the first failure, so the newest one in the ledger means all of them are.
+Uses the pod's own database credentials.
+*/}}
+{{- define "wslvault.waitForMigrations" -}}
+{{- if .Values.migrations.enabled }}
+{{- $latest := "" }}
+{{- range $path, $_ := .Files.Glob "files/migrations/[0-9]*.sql" }}
+{{- $latest = base $path }}
+{{- end }}
+initContainers:
+  - name: wait-for-migrations
+    image: {{ printf "%s:%s" .Values.migrations.image.repository .Values.migrations.image.tag }}
+    imagePullPolicy: {{ .Values.global.imagePullPolicy }}
+    {{- include "wslvault.containerSecurityContext" . | nindent 4 }}
+    command: ["/bin/sh", "-c"]
+    args:
+      - |
+        n=0
+        while :; do
+          out=$(psql --no-psqlrc -tAc "SELECT 1 FROM system.schema_migrations WHERE filename = '$LATEST'" 2>&1)
+          [ "$out" = 1 ] && break
+          [ $((n % 20)) = 0 ] && echo "waiting for the migrations Job to apply $LATEST: $(echo "${out:-not yet}" | head -n 1)"
+          n=$((n + 1))
+          sleep 3
+        done
+        echo "schema has $LATEST"
+    env:
+      - name: LATEST
+        value: {{ $latest | quote }}
+      - name: PGHOST
+        value: {{ include "wslvault.postgresHost" . | quote }}
+      - name: PGPORT
+        value: {{ include "wslvault.postgresPort" . | quote }}
+      - name: PGUSER
+        value: {{ include "wslvault.dbAppUser" . | quote }}
+      - name: PGDATABASE
+        value: {{ .Values.postgresql.auth.database | quote }}
+      - name: PGPASSWORD
+        valueFrom:
+          secretKeyRef:
+            name: {{ include "wslvault.dbCredentialsSecretName" . }}
+            key: {{ include "wslvault.dbAppPasswordSecretKey" . }}
+            optional: false
+      - name: PGCONNECT_TIMEOUT
+        value: "5"
+    resources:
+      {{- toYaml .Values.migrations.resources | nindent 6 }}
+{{- end }}
+{{- end }}
+
+{{/*
 Render a value as a PostgreSQL string literal.
 `quote` produces DOUBLE quotes, which PostgreSQL parses as an identifier — a
 region id rendered that way fails with `column "region-a" does not exist`.
