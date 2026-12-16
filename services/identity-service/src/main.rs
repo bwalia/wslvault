@@ -14,6 +14,7 @@ use tracing::{error, info, warn};
 use tracing_subscriber::{fmt, layer::SubscriberExt, util::SubscriberInitExt, EnvFilter};
 
 mod api_keys;
+mod audit_client;
 mod auth_methods;
 mod aws_iam;
 mod azure_workload;
@@ -729,7 +730,15 @@ async fn main() -> Result<(), anyhow::Error> {
     // Fold optional auth-method routers into the protected route set.
     // Each is `Option<Router>` — absent when the feature is not configured.
     let mut protected_routes: Router =
-        tenant_handlers::router(tenant_store, admin_auth.clone())
+        tenant_handlers::router(tenant_store.clone(), admin_auth.clone())
+            .merge(tenant_handlers::erase_router(
+                tenant_store,
+                admin_auth.clone(),
+                audit_client::AuditClient::new(
+                    &std::env::var("AUDIT_SERVICE_ENDPOINT")
+                        .unwrap_or_else(|_| "http://audit-service:50056".into()),
+                ),
+            ))
             .merge(api_keys::router(api_key_state, admin_auth.clone()))
             // Quotas are platform administration. They relied on the gateway
             // secret alone, which is unset in Helm, so they were open to anyone

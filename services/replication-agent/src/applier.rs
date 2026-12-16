@@ -58,7 +58,16 @@ async fn apply_event_inner(
     conflict_strategy: &str,
     local_region: &str,
 ) -> anyhow::Result<()> {
+    if event.event_type != "tenant_erase" && erased_or_redacted(pool, event).await? {
+        debug!(
+            event_id = %event.id,
+            event_type = %event.event_type,
+            "skipped an event of an erased tenant"
+        );
+        return Ok(());
+    }
     match event.event_type.as_str() {
+        "tenant_erase" => apply_tenant_erase(pool, event).await,
         "dek_upsert" => apply_dek_upsert(pool, event).await,
         "secret_upsert" => apply_secret_upsert(pool, event, conflict_strategy, local_region).await,
         "secret_delete" => apply_secret_delete(pool, event).await,
@@ -84,6 +93,92 @@ async fn apply_event_inner(
             Ok(())
         }
     }
+}
+
+/// The event was redacted by an erasure at its origin, or names a tenant
+/// erased here (051). Either way nothing of it may be written: a late event
+/// must not bring an erased tenant's data back.
+async fn erased_or_redacted(
+    pool: &mut PgConnection,
+    event: &ReplicationEvent,
+) -> anyhow::Result<bool> {
+    if event.payload.get("redacted").is_some() {
+        return Ok(true);
+    }
+    let key = if event.event_type == "tenant_update" {
+        "id"
+    } else {
+        "tenant_id"
+    };
+    let Some(tenant) = event.payload[key]
+        .as_str()
+        .and_then(|t| uuid::Uuid::parse_str(t).ok())
+    else {
+        return Ok(false);
+    };
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM system.tenants WHERE id = $1 AND erased_at IS NOT NULL)",
+    )
+    .bind(tenant)
+    .fetch_one(&mut *pool)
+    .await?)
+}
+
+/// Apply a `tenant_erase` event (051): erase the tenant here as its origin
+/// did. A tenant this region never heard of gets its row too, as a
+/// tombstone, so no late event can recreate it. Applying it again is
+/// harmless.
+async fn apply_tenant_erase(
+    pool: &mut PgConnection,
+    event: &ReplicationEvent,
+) -> anyhow::Result<()> {
+    let field = |k: &str| {
+        event.payload[k]
+            .as_str()
+            .ok_or_else(|| anyhow::anyhow!("missing {k} in tenant_erase payload"))
+    };
+    let tenant_id = field("tenant_id")?;
+    let erased_by = field("erased_by")?;
+    let erased_at: chrono::DateTime<chrono::Utc> =
+        serde_json::from_value(event.payload["erased_at"].clone())?;
+    let row = &event.payload["tenant"];
+    let slug = row["slug"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("missing tenant.slug in tenant_erase payload"))?;
+
+    // The tenant_update this would emit is announced by the erasure itself.
+    sqlx::query("SET LOCAL app.replication_agent = 'true'")
+        .execute(&mut *pool)
+        .await?;
+    // erase_tenant erases only a deleted tenant, as at the origin.
+    sqlx::query(
+        "INSERT INTO system.tenants (id, slug, display_name, tier, root_key_id, deleted_at)
+         VALUES ($1::uuid, $2, $2, $3, '', $4)
+         ON CONFLICT (id) DO UPDATE
+         SET deleted_at = COALESCE(system.tenants.deleted_at, EXCLUDED.deleted_at)",
+    )
+    .bind(tenant_id)
+    .bind(slug)
+    .bind(row["tier"].as_str().unwrap_or("shared"))
+    .bind(serde_json::from_value(row["deleted_at"].clone()).unwrap_or(erased_at))
+    .execute(&mut *pool)
+    .await?;
+    let counts: serde_json::Value =
+        sqlx::query_scalar("SELECT system.erase_tenant($1::uuid, $2, $3) -> 'counts'")
+            .bind(tenant_id)
+            .bind(erased_by)
+            .bind(erased_at)
+            .fetch_one(&mut *pool)
+            .await?;
+    warn!(
+        tenant_id,
+        slug,
+        erased_by,
+        source = %event.source_region,
+        %counts,
+        "erased a tenant, as its origin region did"
+    );
+    Ok(())
 }
 
 /// When the write an event announces took effect at its origin: the time in
@@ -1946,6 +2041,143 @@ mod tests {
                 }),
                 env_only,
             )
+        );
+    }
+
+    /// A peer's erasure erases the tenant here, without announcing it again,
+    /// and applies twice harmlessly; a tenant never heard of here gets a
+    /// tombstone. Afterwards the tenant's late events, and any event a peer
+    /// redacted, are skipped rather than writing anything.
+    #[tokio::test]
+    async fn a_peers_erasure_applies_and_nothing_comes_back() {
+        let Ok(url) = std::env::var("DATABASE_URL") else {
+            return;
+        };
+        let pool = DbPool::connect(&wslvault_core::config::DatabaseConfig {
+            url,
+            ..Default::default()
+        })
+        .await
+        .expect("DATABASE_URL is set but unreachable");
+        let (known, unknown, other) = (
+            uuid::Uuid::now_v7(),
+            uuid::Uuid::now_v7(),
+            uuid::Uuid::now_v7(),
+        );
+        let mut scope = pool.begin_cross_tenant("test: seed").await.unwrap();
+        for t in [known, other] {
+            sqlx::query(
+                "INSERT INTO system.tenants (id, slug, display_name, tier, root_key_id, tags)
+                 VALUES ($1, 'repl-erase-' || $1::text, 'Name', 'shared', 'rk', '{a}')",
+            )
+            .bind(t)
+            .execute(scope.conn())
+            .await
+            .unwrap();
+        }
+        sqlx::query("SELECT shared.vault_upsert_secret($1, 'app/db', 'kv_v2', 'ct', 'dek-test')")
+            .bind(known)
+            .execute(scope.conn())
+            .await
+            .unwrap();
+        scope.commit().await.unwrap();
+
+        let now = chrono::Utc::now();
+        let event = |event_type: &str, payload: serde_json::Value| ReplicationEvent {
+            id: uuid::Uuid::now_v7(),
+            event_type: event_type.into(),
+            source_region: "peer".into(),
+            payload,
+            vector_clock: serde_json::json!({}),
+            created_at: now,
+            txid: None,
+            seq: None,
+        };
+        let erase = |t: uuid::Uuid| {
+            event(
+                "tenant_erase",
+                serde_json::json!({
+                    "tenant_id": t, "erased_at": now, "erased_by": "su", "counts": {},
+                    "tenant": {"id": t, "slug": format!("repl-erase-{t}"), "tier": "shared",
+                               "deleted_at": now},
+                }),
+            )
+        };
+        let apply = |e: ReplicationEvent| {
+            let pool = pool.clone();
+            async move { apply_event(&pool, &e, "lww", "here").await.unwrap() }
+        };
+        let count = |sql: &'static str, t: uuid::Uuid| {
+            let pool = pool.clone();
+            async move {
+                let mut scope = pool.begin_cross_tenant("test: count").await.unwrap();
+                sqlx::query_scalar::<_, i64>(sql)
+                    .bind(t)
+                    .fetch_one(scope.conn())
+                    .await
+                    .unwrap()
+            }
+        };
+        let secrets = "SELECT count(*) FROM shared.secrets WHERE tenant_id = $1";
+        let policies = "SELECT count(*) FROM shared.policies WHERE tenant_id = $1";
+        let erased = "SELECT count(*) FROM system.tenants
+                      WHERE id = $1 AND erased_at IS NOT NULL AND deleted_at IS NOT NULL
+                        AND display_name = slug AND tags = '{}'";
+        let announced = "SELECT count(*) FROM system.replication_events
+                         WHERE payload->>'tenant_id' = $1::text OR payload->>'id' = $1::text";
+        let before = count(announced, known).await;
+
+        apply(erase(known)).await;
+        apply(erase(known)).await;
+        apply(erase(unknown)).await;
+        assert_eq!(count(secrets, known).await, 0);
+        assert_eq!(count(erased, known).await, 1);
+        assert_eq!(count(erased, unknown).await, 1);
+        assert_eq!(
+            count(announced, unknown).await,
+            0,
+            "a peer's erasure was re-announced"
+        );
+
+        // Late events for the erased tenant, and a redacted one for another.
+        let tid = known.to_string();
+        apply(event(
+            "secret_upsert",
+            serde_json::json!({
+                "tenant_id": tid, "path": "app/late", "ciphertext": "peer",
+                "dek_id": "dek-test", "updated_at": now,
+            }),
+        ))
+        .await;
+        apply(event(
+            "policy_update",
+            serde_json::json!({
+                "tenant_id": tid, "name": "late", "document": {}, "updated_at": now,
+            }),
+        ))
+        .await;
+        apply(event(
+            "tenant_update",
+            serde_json::json!({
+                "id": tid, "slug": format!("repl-erase-{known}"), "display_name": "Back",
+                "tier": "shared", "root_key_id": "rk", "deleted_at": null,
+                "updated_at": now + chrono::Duration::hours(1),
+            }),
+        ))
+        .await;
+        apply(event(
+            "policy_update",
+            serde_json::json!({ "tenant_id": other.to_string(), "redacted": true }),
+        ))
+        .await;
+        assert_eq!(count(secrets, known).await, 0);
+        assert_eq!(count(policies, known).await, 0);
+        assert_eq!(count(erased, known).await, 1);
+        assert_eq!(count(policies, other).await, 0);
+        assert_eq!(
+            count(announced, known).await,
+            before,
+            "an erased tenant was announced"
         );
     }
 }

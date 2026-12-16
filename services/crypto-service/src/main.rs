@@ -184,6 +184,18 @@ async fn run_service() -> Result<(), anyhow::Error> {
                     .map_err(|err| anyhow::anyhow!("Failed to load keys from database: {}", err))?;
             }
 
+            // An erased tenant's keys leave every pod's cache within 10 s.
+            let erasing = store.clone();
+            tokio::spawn(async move {
+                let mut every = tokio::time::interval(std::time::Duration::from_secs(10));
+                loop {
+                    every.tick().await;
+                    if let Err(e) = erasing.forget_erased_tenants().await {
+                        warn!(error = %e, "could not drop erased tenants' cached keys; retrying");
+                    }
+                }
+            });
+
             store
         }
         None => {

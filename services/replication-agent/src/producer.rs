@@ -30,6 +30,9 @@ pub struct EventsQuery {
     pub cursor: Option<String>,
     /// Maximum number of events to return.
     pub limit: Option<i64>,
+    /// The newest migration the peer's applier knows (51: `tenant_erase`).
+    /// Absent from an agent that predates 051.
+    pub applier: Option<i64>,
 }
 
 type Row = (
@@ -42,6 +45,9 @@ type Row = (
     i64,
     i64,
 );
+
+/// Erases a tenant (051). Only an applier that knows it may be served it.
+const TENANT_ERASE_EVENT: &str = "tenant_erase";
 
 const COLUMNS: &str =
     "id, event_type, source_region, payload, vector_clock, created_at, txid::text::bigint, seq";
@@ -170,7 +176,30 @@ pub async fn get_events_handler(
             .await
         }
     };
-    let rows = rows.map_err(|e| internal("read the replication outbox", e))?;
+    let mut rows = rows.map_err(|e| internal("read the replication outbox", e))?;
+
+    // An agent that predates 051 skips an event type it does not know and
+    // moves on, so a tenant erased here would keep its data in its region for
+    // good. Serve it what comes before the first erasure, then hold its stream
+    // there until it is rolled forward. Not with 409, which halts an agent.
+    let held = rows
+        .iter()
+        .position(|r| r.1 == TENANT_ERASE_EVENT)
+        .filter(|_| q.applier.unwrap_or(0) < 51);
+    crate::metrics::PEER_HELD
+        .with_label_values(&[region])
+        .set(if held.is_some() { 1.0 } else { 0.0 });
+    if let Some(at) = held {
+        let msg = format!(
+            "holding replication to peer {region} at a tenant erasure: its agent predates \
+             051 and would skip it. Roll that agent forward to resume"
+        );
+        warn!(peer = region, "{msg}");
+        if at == 0 {
+            return Err((StatusCode::BAD_REQUEST, msg));
+        }
+        rows.truncate(at);
+    }
 
     // A short page looks like "caught up" to the peer even when committed
     // events are being held back behind an older open transaction. Report how
@@ -253,6 +282,7 @@ mod tests {
                 after_txid: Some(after.0),
                 after_event_seq: Some(after.1),
                 limit: Some(1000),
+                applier: Some(51),
                 ..Default::default()
             }),
         )
@@ -340,6 +370,7 @@ mod tests {
                     after_txid: Some(txid),
                     after_event_seq: Some(seq),
                     after_event_id: Some(id),
+                    applier: Some(51),
                     ..Default::default()
                 }),
             )
@@ -369,6 +400,8 @@ mod tests {
                 Query(EventsQuery {
                     source_region: Some("peer".into()),
                     after_seq: Some(after_seq),
+                    // Not held at an erasure another test left in the outbox.
+                    applier: Some(51),
                     ..Default::default()
                 }),
             )
@@ -402,5 +435,99 @@ mod tests {
         .await
         .unwrap();
         assert!(!foreign_txids(&mut *tx).await.unwrap());
+    }
+
+    /// An agent that predates 051 is served the events before a tenant
+    /// erasure, then held there with a 400 (not a 409, which halts it); one
+    /// that applies erasures is served past it.
+    #[tokio::test]
+    async fn an_old_agent_is_held_at_a_tenant_erasure() {
+        let Some(pool) = pool().await else {
+            return;
+        };
+        let marker = uuid::Uuid::now_v7().to_string();
+        let start: (i64, i64) = sqlx::query_as(
+            "SELECT txid::text::bigint, seq FROM system.replication_events
+             ORDER BY txid DESC, seq DESC LIMIT 1",
+        )
+        .fetch_optional(pool.inner())
+        .await
+        .unwrap()
+        .unwrap_or((0, 0));
+        let mut tx = pool.inner().begin().await.unwrap();
+        for (event_type, n) in [
+            ("region_failover", "before"),
+            ("tenant_erase", "erase"),
+            ("region_failover", "after"),
+        ] {
+            sqlx::query(
+                "INSERT INTO system.replication_events (event_type, source_region, payload)
+                 VALUES ($1, 'here', jsonb_build_object('marker', $2::text, 'n', $3::text))",
+            )
+            .bind(event_type)
+            .bind(&marker)
+            .bind(n)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        }
+        tx.commit().await.unwrap();
+
+        let ask = |after: (i64, i64), applier: Option<i64>| {
+            let (pool, marker) = (pool.clone(), marker.clone());
+            async move {
+                get_events_handler(
+                    State(pool),
+                    Query(EventsQuery {
+                        source_region: Some("old-peer".into()),
+                        after_txid: Some(after.0),
+                        after_event_seq: Some(after.1),
+                        limit: Some(1000),
+                        applier,
+                        ..Default::default()
+                    }),
+                )
+                .await
+                .map(|Json(events)| {
+                    events
+                        .into_iter()
+                        .filter(|e| e.payload["marker"] == marker)
+                        .map(|e| (e.payload["n"].as_str().unwrap().to_owned(), e.txid, e.seq))
+                        .collect::<Vec<_>>()
+                })
+            }
+        };
+        // Another test's open transaction can hold the outbox back briefly.
+        let mut new = Vec::new();
+        for _ in 0..50 {
+            new = ask(start, Some(51)).await.unwrap();
+            if new.len() == 3 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        let names: Vec<&str> = new.iter().map(|e| e.0.as_str()).collect();
+        assert_eq!(names, ["before", "erase", "after"]);
+        let held = || {
+            crate::metrics::PEER_HELD
+                .with_label_values(&["old-peer"])
+                .get()
+        };
+        assert_eq!(held(), 0.0);
+
+        let old = ask(start, None).await.unwrap();
+        let names: Vec<&str> = old.iter().map(|e| e.0.as_str()).collect();
+        assert_eq!(
+            names,
+            ["before"],
+            "an old agent was served a tenant erasure"
+        );
+        assert_eq!(held(), 1.0);
+        let before = (old[0].1.unwrap(), old[0].2.unwrap());
+        let refused = ask(before, None).await.unwrap_err();
+        assert_eq!(refused.0, StatusCode::BAD_REQUEST);
+        assert!(refused.1.contains("old-peer"), "{}", refused.1);
+        assert_eq!(ask(before, Some(51)).await.unwrap().len(), 2);
+        assert_eq!(held(), 0.0);
     }
 }
