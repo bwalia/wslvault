@@ -2812,9 +2812,11 @@ pub async fn handle_mfa_recovery_codes(
         SecondFactor::Accepted => {}
         SecondFactor::LockedOut(secs) => return mfa_locked_out(validated.key_id, secs),
         SecondFactor::Rejected => {
-            // Commit so the failure counts toward the lockout.
+            // Commit so the failure counts toward the lockout. A code that
+            // could not be counted is not answered as merely wrong.
             if let Err(e) = scope.commit().await {
-                error!(error = %e, "could not record the failed MFA code");
+                error!(error = %e, "could not commit the failed MFA code");
+                return unavailable();
             }
             warn!(
                 key_id = %validated.key_id,
@@ -3861,6 +3863,7 @@ mod lockout_message_tests {
             (900, "15 minutes"),
             (901, "16 minutes"),
             (3600, "60 minutes"),
+            (5400, "90 minutes"),
             (5401, "2 hours"),
             (57_600, "16 hours"),
             (86_400, "24 hours"),
@@ -4177,5 +4180,63 @@ mod lockout_tests {
             body["message"],
             "too many wrong codes for this key; try again in 60 minutes"
         );
+    }
+
+    /// A wrong code at recovery-code reissue counts toward the lockout.
+    #[tokio::test]
+    async fn reissue_counts_a_wrong_code() {
+        let Some((pool, tenant)) = pool_and_tenant().await else {
+            return;
+        };
+        let crypto = crate::crypto_client::fake().await;
+        let token_manager = TokenManager::new(b"test-secret-that-is-at-least-32-bytes-long!!");
+        let state = ApiKeyState {
+            signing_keys: None,
+            mfa_pool: Some(pool.clone()),
+            crypto: Some(crypto.clone()),
+            challenges: crate::mfa::ChallengeStore::new(),
+            manager: ApiKeyManager::with_pool(pool.clone()),
+            token_manager: token_manager.clone(),
+        };
+        let key = state
+            .manager
+            .create_key(new_key(tenant), "op")
+            .await
+            .unwrap();
+        let secret = crate::mfa::generate_secret().unwrap();
+        let wrapped = crypto
+            .wrap(tenant.to_string(), secret.as_bytes(), totp_aad(key.id))
+            .await
+            .unwrap();
+        let mut scope = pool.begin_tenant(&TenantId(tenant)).await.unwrap();
+        mfa_store::upsert_pending(scope.conn(), key.id, tenant, &wrapped)
+            .await
+            .unwrap();
+        mfa_store::confirm(scope.conn(), key.id, &wrapped, 1)
+            .await
+            .unwrap();
+        scope.commit().await.unwrap();
+
+        let app = router(state, AdminAuth::new(token_manager, None, "admin"));
+        let body = serde_json::json!({ "api_key": &key.key, "code": "abcdef" }).to_string();
+        let req = Request::builder()
+            .method("POST")
+            .uri("/v1/auth/mfa/totp/recovery-codes")
+            .header("content-type", "application/json")
+            .body(Body::from(body))
+            .unwrap();
+        let status = app.oneshot(req).await.unwrap().status();
+        let mut scope = pool.begin_tenant(&TenantId(tenant)).await.unwrap();
+        let failures: i32 =
+            sqlx::query_scalar("SELECT failed_attempts FROM shared.mfa_totp WHERE api_key_id = $1")
+                .bind(key.id)
+                .fetch_one(scope.conn())
+                .await
+                .unwrap();
+        drop(scope);
+        remove(&pool, tenant).await;
+
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(failures, 1, "the wrong code was counted");
     }
 }
