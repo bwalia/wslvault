@@ -103,6 +103,10 @@ pub enum KubernetesError {
     /// The detail is in the log, not the response.
     #[error("{0}")]
     TokenIssuance(crate::signing_keys::IssueError),
+
+    /// A configuration that cannot work, refused when the manager is built.
+    #[error("invalid Kubernetes auth configuration: {0}")]
+    Config(String),
 }
 
 /// What a failed login tells the caller. The detail stays in the `Display`
@@ -138,6 +142,12 @@ impl IntoResponse for KubernetesError {
             ),
             // Already generic; see `IssueError`.
             KubernetesError::TokenIssuance(e) => (e.status(), e.code(), e.to_string()),
+            // Only `new` returns it; no login reaches it.
+            KubernetesError::Config(_) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "configuration_error",
+                "Kubernetes authentication is misconfigured".to_string(),
+            ),
         };
         (
             status,
@@ -365,7 +375,7 @@ impl KubernetesManager {
         if matches!(config.validation_mode, Some(ValidationMode::Jwks))
             && config.issuer.as_deref().is_none_or(str::is_empty)
         {
-            return Err(KubernetesError::JwksFetch(
+            return Err(KubernetesError::Config(
                 "issuer is required for JWKS validation mode".to_string(),
             ));
         }
@@ -377,13 +387,13 @@ impl KubernetesManager {
             match resolve_ca_path(config.ca_cert_path.as_deref()) {
                 Some(path) => {
                     let pem = std::fs::read(&path).map_err(|e| {
-                        KubernetesError::TokenReviewFailed(format!("read CA bundle {path}: {e}"))
+                        KubernetesError::Config(format!("read CA bundle {path}: {e}"))
                     })?;
                     let certs = reqwest::Certificate::from_pem_bundle(&pem).map_err(|e| {
-                        KubernetesError::TokenReviewFailed(format!("parse CA bundle {path}: {e}"))
+                        KubernetesError::Config(format!("parse CA bundle {path}: {e}"))
                     })?;
                     if certs.is_empty() {
-                        return Err(KubernetesError::TokenReviewFailed(format!(
+                        return Err(KubernetesError::Config(format!(
                             "CA bundle {path} holds no certificates"
                         )));
                     }
@@ -398,7 +408,7 @@ impl KubernetesManager {
 
         let http_client = client_builder
             .build()
-            .map_err(|e| KubernetesError::TokenReviewFailed(format!("build HTTP client: {e}")))?;
+            .map_err(|e| KubernetesError::Config(format!("build HTTP client: {e}")))?;
 
         Ok(Self {
             config,
@@ -1436,8 +1446,11 @@ mod tests {
         }
     }
 
-    /// `PUT /v1/auth/kubernetes/login` for `role`: status and body.
-    async fn login(state: &KubernetesState, role: &str) -> (StatusCode, String) {
+    /// `PUT /v1/auth/kubernetes/login` for `role`: status, headers and body.
+    async fn login(
+        state: &KubernetesState,
+        role: &str,
+    ) -> (StatusCode, axum::http::HeaderMap, String) {
         use tower::ServiceExt;
         let req = axum::http::Request::builder()
             .method("PUT")
@@ -1448,11 +1461,13 @@ mod tests {
             )))
             .unwrap();
         let resp = router(state.clone()).oneshot(req).await.unwrap();
-        let status = resp.status();
-        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        (status, String::from_utf8(body.to_vec()).unwrap())
+        let (parts, body) = resp.into_parts();
+        let body = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+        (
+            parts.status,
+            parts.headers,
+            String::from_utf8(body.to_vec()).unwrap(),
+        )
     }
 
     /// A role whose tenant is not a UUID (a slug, a typo) is refused when the
@@ -1470,7 +1485,7 @@ mod tests {
             state.manager.config.roles.keys().collect::<Vec<_>>(),
             ["good"]
         );
-        let (status, body) = login(&state, "good").await;
+        let (status, _, body) = login(&state, "good").await;
         assert_eq!(status, StatusCode::OK);
         let body: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(body["tenant_id"], GOOD_TENANT);
@@ -1493,38 +1508,47 @@ mod tests {
         assert_eq!(config.roles.keys().collect::<Vec<_>>(), ["good"]);
     }
 
-    /// Through the handler: a token the API server rejects, and one it does
-    /// not confirm for the role's audience, answer byte for byte as an unknown
-    /// role does. The API server's reason is kept for the log only. A role
-    /// name no role could have answers 400.
+    /// Through the handler: a token the API server rejects, one it does not
+    /// confirm for the role's audience, and a service account the role does
+    /// not bind all answer as an unknown role does, in status, headers and
+    /// body. The API server's reason is kept for the log only. A role name no
+    /// role could have answers 400.
     #[tokio::test]
     async fn rejected_tokens_answer_like_an_unknown_role() {
+        let other = format!(
+            r#"{{"bound_service_account_namespaces":["ns2"],
+                "bound_service_account_names":["sa2"],
+                "tenant_id":"{GOOD_TENANT}","policies":["p"]}}"#
+        );
         let roles = format!(
-            r#"{{"open":{},"pinned":{}}}"#,
+            r#"{{"open":{},"pinned":{},"other":{other}}}"#,
             role_json(GOOD_TENANT, ""),
             role_json(GOOD_TENANT, r#","audience":"wslvault""#),
         );
-        let rejecting = state_with_review(
+        let accepting = state_with_review(accepted(), &roles).await;
+        let unknown = login(&accepting, "no-such-role").await;
+        assert_eq!(unknown.0, StatusCode::FORBIDDEN);
+        assert_eq!(login(&accepting, "open").await.0, StatusCode::OK);
+        assert_eq!(login(&accepting, "pinned").await, unknown);
+        assert_eq!(login(&accepting, "other").await, unknown);
+
+        // A real API server omits `authenticated` when it is false.
+        for review in [
+            serde_json::json!({"status": {"user": {}, "error": "token has expired"}}),
             serde_json::json!({"status": {"authenticated": false,
                 "error": "token has expired"}}),
-            &roles,
-        )
-        .await;
-        let unknown = login(&rejecting, "no-such-role").await;
-        assert_eq!(unknown.0, StatusCode::FORBIDDEN);
-        assert_eq!(login(&rejecting, "open").await, unknown);
-        let err = rejecting
-            .manager
-            .authenticate("sa-token", "open")
-            .await
-            .unwrap_err();
-        assert!(err.to_string().contains("token has expired"), "{err}");
+        ] {
+            let rejecting = state_with_review(review, &roles).await;
+            assert_eq!(login(&rejecting, "open").await, unknown);
+            let err = rejecting
+                .manager
+                .authenticate("sa-token", "open")
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("token has expired"), "{err}");
+        }
 
-        let unechoed = state_with_review(accepted(), &roles).await;
-        assert_eq!(login(&unechoed, "open").await.0, StatusCode::OK);
-        assert_eq!(login(&unechoed, "pinned").await, unknown);
-
-        let (status, body) = login(&rejecting, "bad_name").await;
+        let (status, _, body) = login(&accepting, "bad_name").await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert!(body.contains("invalid_role_name"), "{body}");
     }
@@ -1533,6 +1557,8 @@ mod tests {
     fn jwks_mode_requires_an_issuer() {
         let mut cfg = make_manager(HashMap::new()).config;
         cfg.validation_mode = Some(ValidationMode::Jwks);
+        assert!(KubernetesManager::new(cfg.clone()).is_err());
+        cfg.issuer = Some(String::new());
         assert!(KubernetesManager::new(cfg.clone()).is_err());
         cfg.issuer = Some("https://issuer.example".into());
         assert!(KubernetesManager::new(cfg).is_ok());

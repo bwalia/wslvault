@@ -142,6 +142,7 @@ done
 #    (not its slug); API_SERVER_CIDRS is a JSON list of the kubernetes Service
 #    IP and API server endpoints: see identityService.kubernetesAuth in
 #    values.yaml.
+: "${TENANT_ID:?set TENANT_ID to the tenant UUID}"
 ROLES=$(jq -c --arg t "$TENANT_ID" 'map_values(.tenant_id = $t)' \
   examples/agent-proxy/identity-roles.json)
 helm upgrade wslvault deploy/helm/wslvault --reuse-values \

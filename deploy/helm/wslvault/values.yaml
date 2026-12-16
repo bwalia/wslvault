@@ -505,9 +505,10 @@ identityService:
     #   audience:  optional; the SA token must be minted for this audience
     #              (set the same value in the SecretStore's
     #              serviceAccountRef.audiences)
-    # A role with any other key, a non-UUID tenant_id, or a name other than
-    # letters, digits, '-', ':' and '.' is not loaded (identity-service logs
-    # an error naming it); the other roles still work.
+    # A role is skipped if it lacks a required key (every key above but
+    # audience), has any other key, has a non-UUID tenant_id, or has a name
+    # other than letters, digits, '-', ':' and '.'. identity-service logs an
+    # error naming it; the other roles still work.
     # e.g.
     #   closeknitty-prod:
     #     bound_service_account_namespaces: [prod]

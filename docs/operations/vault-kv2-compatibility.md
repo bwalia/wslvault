@@ -252,4 +252,5 @@ Deliberately not implemented yet — add them if a client needs them:
   `data/`), which are not served either, so `vault kv get`/`put` do not work.
   ESO does not need it when `version: "v2"` is set explicitly.
 - Vault's `approle` and `jwt` auth backends. Of Vault's auth methods only
-  `kubernetes` is served (above); otherwise use `tokenSecretRef`.
+  `kubernetes` is served in Vault's shape (above); otherwise use
+  `tokenSecretRef`.
