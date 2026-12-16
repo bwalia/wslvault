@@ -138,16 +138,21 @@ pub async fn get_active_key(
 }
 
 /// Insert a new key descriptor.
+///
+/// `Ok(false)` when a unique index already holds the row: the same key id and
+/// version, or (for a tenant KEK) another KEK of that version for the tenant.
+/// Nothing is written then; the caller decides whether that is a lost race.
 pub async fn insert_key_descriptor(
-    pool: &DbPool,
+    conn: &mut PgConnection,
     desc: &KeyDescriptor,
     wrapped_key: &str,
     parent_key_id: Option<&Uuid>,
-) -> Result<(), VaultError> {
-    sqlx::query(
+) -> Result<bool, VaultError> {
+    let res = sqlx::query(
         "INSERT INTO system.key_descriptors
          (id, version, algorithm, purpose, state, tenant_id, wrapped_key, parent_key_id, expires_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+         ON CONFLICT DO NOTHING",
     )
     .bind(desc.id.0)
     .bind(desc.version as i32)
@@ -162,13 +167,13 @@ pub async fn insert_key_descriptor(
     .bind(wrapped_key)
     .bind(parent_key_id)
     .bind(desc.expires_at)
-    .execute(pool.inner())
+    .execute(conn)
     .await
     .map_err(|e| VaultError::Database {
         reason: e.to_string(),
     })?;
 
-    Ok(())
+    Ok(res.rows_affected() == 1)
 }
 
 /// Emit a `dek_upsert` replication event carrying a data-encryption key wrapped
@@ -178,10 +183,10 @@ pub async fn insert_key_descriptor(
 ///
 /// Without this, a secret written in one region replicated its ciphertext and
 /// `dek_id` to peers but not the key material, so peers failed to decrypt it
-/// with "key not found". Best-effort at the call site: a failed emit must not
-/// fail the encrypt that triggered the DEK's creation.
+/// with "key not found". Write it in the same transaction as the key's row:
+/// a DEK without its event is one the peer can never decrypt.
 pub async fn emit_dek_upsert_event(
-    pool: &DbPool,
+    conn: &mut PgConnection,
     source_region: &str,
     tenant_id: &str,
     key_id: &str,
@@ -202,7 +207,7 @@ pub async fn emit_dek_upsert_event(
     )
     .bind(source_region)
     .bind(payload)
-    .execute(pool.inner())
+    .execute(conn)
     .await
     .map_err(|e| VaultError::Database {
         reason: e.to_string(),
@@ -411,7 +416,7 @@ pub async fn get_key_with_wrapped_key(
 /// tenant, purpose and version refuses it) and would strand every DEK wrapped
 /// under it.
 pub async fn get_tenant_kek_with_wrapped_key(
-    pool: &DbPool,
+    conn: &mut PgConnection,
     tenant_id: &Uuid,
 ) -> Result<Option<PersistedKeyEntry>, VaultError> {
     let row = sqlx::query(
@@ -423,7 +428,7 @@ pub async fn get_tenant_kek_with_wrapped_key(
          LIMIT 1",
     )
     .bind(tenant_id)
-    .fetch_optional(pool.inner())
+    .fetch_optional(conn)
     .await
     .map_err(|e| VaultError::Database {
         reason: e.to_string(),
@@ -556,14 +561,14 @@ pub async fn list_recent_loadable_keys(
 
 /// Transition a key to a new state (e.g. active -> rotating_out -> retired -> destroyed).
 pub async fn update_key_state(
-    pool: &DbPool,
+    conn: &mut PgConnection,
     key_id: &KeyId,
     new_state: &KeyState,
 ) -> Result<(), VaultError> {
     sqlx::query("UPDATE system.key_descriptors SET state = $2, rotated_at = now() WHERE id = $1")
         .bind(key_id.0)
         .bind(state_str(new_state))
-        .execute(pool.inner())
+        .execute(conn)
         .await
         .map_err(|e| VaultError::Database {
             reason: e.to_string(),
