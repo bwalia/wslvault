@@ -99,7 +99,7 @@ pub async fn execute(args: ApiKeyArgs, ctx: &CommandContext) -> anyhow::Result<(
         }
         ApiKeyCommands::Revoke { id, tenant_id } => {
             let mut req = client
-                .delete(format!("{}/v1/api-keys/{}", base, id))
+                .delete(format!("{}/v1/api-keys/{}", base, crate::url_segment(&id)?))
                 .header("X-Vault-Tenant-ID", &tenant_id);
             if let Some(ref t) = ctx.token {
                 req = req.bearer_auth(t);
@@ -114,7 +114,11 @@ pub async fn execute(args: ApiKeyArgs, ctx: &CommandContext) -> anyhow::Result<(
         }
         ApiKeyCommands::Rotate { id, tenant_id } => {
             let mut req = client
-                .post(format!("{}/v1/api-keys/{}/rotate", base, id))
+                .post(format!(
+                    "{}/v1/api-keys/{}/rotate",
+                    base,
+                    crate::url_segment(&id)?
+                ))
                 .header("X-Vault-Tenant-ID", &tenant_id);
             if let Some(ref t) = ctx.token {
                 req = req.bearer_auth(t);

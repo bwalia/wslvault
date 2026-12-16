@@ -3,7 +3,7 @@
  */
 
 import { WslVaultClient } from "../src/client";
-import { VaultNotFoundError } from "../src/errors";
+import { VaultInvalidPathError, VaultNotFoundError } from "../src/errors";
 import { ENDPOINT, TOKEN, mockFetch } from "./helpers";
 
 describe("SecretsSection", () => {
@@ -95,5 +95,36 @@ describe("SecretsSection", () => {
 
     const client = new WslVaultClient({ endpoint: ENDPOINT, token: TOKEN, maxRetries: 0 });
     await expect(client.secrets.get("missing")).rejects.toThrow(VaultNotFoundError);
+  });
+
+  // A "." or ".." segment is collapsed by URL parsing before sending, so
+  // put("../destroy/x") would reach the destroy route: it must never be sent.
+  // Other reserved characters are encoded and stay inside the path.
+  it("refuses dot segments and encodes names", async () => {
+    const { calls, restore: r } = mockFetch([]);
+    restore = r;
+    const client = new WslVaultClient({ endpoint: ENDPOINT, token: TOKEN, maxRetries: 0 });
+
+    for (const bad of ["../destroy/x", "a/./b", "..", "", "/", "a//b", "..\\x"]) {
+      await expect(client.secrets.put(bad, { k: "v" })).rejects.toBeInstanceOf(
+        VaultInvalidPathError,
+      );
+    }
+    // A name is one segment: its "/" is encoded, and its dot parts still refused.
+    for (const bad of ["..", "", "../x", "x\\.."]) {
+      await expect(client.leases.revoke(bad)).rejects.toBeInstanceOf(VaultInvalidPathError);
+    }
+    await expect(client.policies.get("")).rejects.toBeInstanceOf(VaultInvalidPathError);
+    expect(calls).toHaveLength(0);
+
+    // The mock answers 404; only the path that fetch would send matters here.
+    await client.secrets.put("/app/a?x#y/", { k: "v" }).catch(() => undefined);
+    await client.policies.get("wslvault:platform-admin").catch(() => undefined);
+    await client.leases.revoke("a/b").catch(() => undefined);
+    expect(calls.map((c) => `${c.method} ${new URL(c.url).pathname}`)).toEqual([
+      "POST /v1/secret/data/app/a%3Fx%23y",
+      "GET /v1/policies/wslvault:platform-admin",
+      "POST /v1/leases/a%2Fb/revoke",
+    ]);
   });
 });

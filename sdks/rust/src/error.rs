@@ -19,6 +19,11 @@ pub enum VaultClientError {
     #[error("connection error: {0}")]
     Connection(String),
 
+    /// A path or name the client refused to put in a URL (a `.` or `..`
+    /// segment, or an empty name).
+    #[error("invalid path: {0}")]
+    InvalidPath(String),
+
     #[error("invalid configuration: {0}")]
     Config(String),
 

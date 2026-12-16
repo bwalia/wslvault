@@ -141,7 +141,11 @@ impl McpClient {
         path: &str,
         version: Option<u32>,
     ) -> anyhow::Result<serde_json::Value> {
-        let mut url = format!("{}/v1/secret/data/{}", self.endpoint, path);
+        let mut url = format!(
+            "{}/v1/secret/data/{}",
+            self.endpoint,
+            crate::url_path(path)?
+        );
         if let Some(v) = version {
             url.push_str(&format!("?version={}", v));
         }
@@ -159,7 +163,11 @@ impl McpClient {
         data: serde_json::Value,
         cas: Option<u32>,
     ) -> anyhow::Result<serde_json::Value> {
-        let url = format!("{}/v1/secret/data/{}", self.endpoint, path);
+        let url = format!(
+            "{}/v1/secret/data/{}",
+            self.endpoint,
+            crate::url_path(path)?
+        );
         // The server takes `data` as base64 of the stored bytes, not as an object.
         let mut body = serde_json::json!({ "data": BASE64.encode(serde_json::to_vec(&data)?) });
         if let Some(cas_ver) = cas {
@@ -180,7 +188,11 @@ impl McpClient {
         path: &str,
         versions: &[u32],
     ) -> anyhow::Result<serde_json::Value> {
-        let url = format!("{}/v1/secret/delete/{}", self.endpoint, path);
+        let url = format!(
+            "{}/v1/secret/delete/{}",
+            self.endpoint,
+            crate::url_path(path)?
+        );
         let body = serde_json::json!({ "versions": versions });
         let resp = self
             .request(reqwest::Method::POST, &url)
@@ -196,7 +208,11 @@ impl McpClient {
         path: &str,
         versions: &[u32],
     ) -> anyhow::Result<serde_json::Value> {
-        let url = format!("{}/v1/secret/destroy/{}", self.endpoint, path);
+        let url = format!(
+            "{}/v1/secret/destroy/{}",
+            self.endpoint,
+            crate::url_path(path)?
+        );
         let body = serde_json::json!({ "versions": versions });
         let resp = self
             .request(reqwest::Method::POST, &url)
@@ -208,9 +224,13 @@ impl McpClient {
 
     /// List secrets via the REST API.
     pub async fn list_secrets(&self, prefix: &str) -> anyhow::Result<serde_json::Value> {
-        let url = format!("{}/v1/secret/list?prefix={}", self.endpoint, prefix);
-        debug!(url, "listing secrets");
-        let resp = self.request(reqwest::Method::GET, &url).send().await?;
+        let url = format!("{}/v1/secret/list", self.endpoint);
+        debug!(url, prefix, "listing secrets");
+        let resp = self
+            .request(reqwest::Method::GET, &url)
+            .query(&[("prefix", prefix)])
+            .send()
+            .await?;
         handle_response(resp).await
     }
 
@@ -221,7 +241,11 @@ impl McpClient {
         key_name: &str,
         plaintext: &str,
     ) -> anyhow::Result<serde_json::Value> {
-        let url = format!("{}/v1/transit/encrypt/{}", self.endpoint, key_name);
+        let url = format!(
+            "{}/v1/transit/encrypt/{}",
+            self.endpoint,
+            crate::url_segment(key_name)?
+        );
         let body = serde_json::json!({ "plaintext": plaintext });
         let resp = self
             .request(reqwest::Method::POST, &url)
@@ -236,7 +260,11 @@ impl McpClient {
         key_name: &str,
         ciphertext: &str,
     ) -> anyhow::Result<serde_json::Value> {
-        let url = format!("{}/v1/transit/decrypt/{}", self.endpoint, key_name);
+        let url = format!(
+            "{}/v1/transit/decrypt/{}",
+            self.endpoint,
+            crate::url_segment(key_name)?
+        );
         let body = serde_json::json!({ "ciphertext": ciphertext });
         let resp = self
             .request(reqwest::Method::POST, &url)
@@ -251,7 +279,11 @@ impl McpClient {
         key_name: &str,
         data: &str,
     ) -> anyhow::Result<serde_json::Value> {
-        let url = format!("{}/v1/transit/sign/{}", self.endpoint, key_name);
+        let url = format!(
+            "{}/v1/transit/sign/{}",
+            self.endpoint,
+            crate::url_segment(key_name)?
+        );
         let body = serde_json::json!({ "data": data });
         let resp = self
             .request(reqwest::Method::POST, &url)
@@ -267,7 +299,11 @@ impl McpClient {
         data: &str,
         signature: &str,
     ) -> anyhow::Result<serde_json::Value> {
-        let url = format!("{}/v1/transit/verify/{}", self.endpoint, key_name);
+        let url = format!(
+            "{}/v1/transit/verify/{}",
+            self.endpoint,
+            crate::url_segment(key_name)?
+        );
         let body = serde_json::json!({ "data": data, "signature": signature });
         let resp = self
             .request(reqwest::Method::POST, &url)
@@ -278,13 +314,21 @@ impl McpClient {
     }
 
     pub async fn transit_create_key(&self, key_name: &str) -> anyhow::Result<serde_json::Value> {
-        let url = format!("{}/v1/transit/keys/{}", self.endpoint, key_name);
+        let url = format!(
+            "{}/v1/transit/keys/{}",
+            self.endpoint,
+            crate::url_segment(key_name)?
+        );
         let resp = self.request(reqwest::Method::POST, &url).send().await?;
         handle_response(resp).await
     }
 
     pub async fn transit_rotate_key(&self, key_name: &str) -> anyhow::Result<serde_json::Value> {
-        let url = format!("{}/v1/transit/keys/{}/rotate", self.endpoint, key_name);
+        let url = format!(
+            "{}/v1/transit/keys/{}/rotate",
+            self.endpoint,
+            crate::url_segment(key_name)?
+        );
         let resp = self.request(reqwest::Method::POST, &url).send().await?;
         handle_response(resp).await
     }
@@ -329,5 +373,36 @@ mod tests {
 
         let mut bad = serde_json::json!({ "data": "not base64!" });
         assert!(decode_secret_data(&mut bad).is_err());
+    }
+
+    /// URL handling collapses "." and "..", so `delete_secret("../destroy/x")`
+    /// would reach another route. Every method that puts a path or key name in
+    /// the URL must refuse one before sending. Nothing listens on the endpoint,
+    /// so a method that sent anyway would fail with a connection error instead.
+    #[tokio::test]
+    async fn dot_and_empty_paths_are_refused_before_sending() {
+        let c = McpClient::new("http://127.0.0.1:1", None, None).unwrap();
+        let v = serde_json::Value::Null;
+        for bad in ["../x", "a/./b", "", "x\\.."] {
+            let results = [
+                c.get_secret(bad, None).await,
+                c.put_secret(bad, v.clone(), None).await,
+                c.delete_secret(bad, &[]).await,
+                c.destroy_secret(bad, &[1]).await,
+                c.transit_encrypt(bad, "cA==").await,
+                c.transit_decrypt(bad, "x").await,
+                c.transit_sign(bad, "cA==").await,
+                c.transit_verify(bad, "cA==", "s").await,
+                c.transit_create_key(bad).await,
+                c.transit_rotate_key(bad).await,
+            ];
+            for (i, r) in results.into_iter().enumerate() {
+                let err = r.expect_err("must be refused").to_string();
+                assert!(
+                    err.contains("'.' or '..'") || err.contains("must not be empty"),
+                    "method {i} with {bad:?} was not refused: {err}"
+                );
+            }
+        }
     }
 }
