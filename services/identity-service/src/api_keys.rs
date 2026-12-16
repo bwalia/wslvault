@@ -4225,7 +4225,7 @@ mod tests {
 
     /// The gate asks the revocation checker about the token's own tenant, so
     /// a deleted tenant's administrator cannot mint keys with a token it still
-    /// holds.
+    /// holds. A lookup that fails refuses the token too.
     #[tokio::test]
     async fn the_gate_refuses_a_deleted_tenants_token() {
         crate::api_keys::test_revocation::install();
@@ -4236,8 +4236,9 @@ mod tests {
         for tenant in [
             crate::api_keys::test_revocation::DELETED_TENANT,
             "live-tenant",
+            crate::api_keys::test_revocation::UNREACHABLE_TENANT,
         ] {
-            // One subject for both: a checker asked about it refuses both.
+            // One subject for all: a checker asked about it treats them alike.
             let (token, _) = tm
                 .issue_token("deleted-tenant", tenant, vec!["ops:admin".into()], 3600)
                 .expect("issue");
@@ -4251,17 +4252,24 @@ mod tests {
 
         assert!(matches!(outcomes[0], Err(AdminRejection::Unauthenticated)));
         assert!(outcomes[1].is_ok());
+        assert!(
+            matches!(outcomes[2], Err(AdminRejection::Unauthenticated)),
+            "fails closed"
+        );
     }
 }
 
 /// The process-wide revocation checker for this crate's tests. It can be
 /// installed only once per process, so every test that needs one installs
 /// this one, whichever runs first. It refuses tokens in [`REVOKED`] and every
-/// token of [`DELETED_TENANT`], and nothing else, so no other test notices it.
+/// token of [`DELETED_TENANT`], fails for [`UNREACHABLE_TENANT`] as a lookup
+/// that cannot reach the database would, and passes everything else, so no
+/// other test notices it.
 #[cfg(test)]
 pub(crate) mod test_revocation {
     pub(crate) static REVOKED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
     pub(crate) const DELETED_TENANT: &str = "deleted-tenant";
+    pub(crate) const UNREACHABLE_TENANT: &str = "unreachable-tenant";
 
     struct Checker;
 
@@ -4272,6 +4280,9 @@ pub(crate) mod test_revocation {
             token: &str,
             tenant_id: &str,
         ) -> Result<bool, wslvault_core::auth::AuthFailure> {
+            if tenant_id == UNREACHABLE_TENANT {
+                return Err(wslvault_core::auth::AuthFailure("unreachable".into()));
+            }
             Ok(tenant_id == DELETED_TENANT || REVOKED.lock().unwrap().iter().any(|t| t == token))
         }
     }
