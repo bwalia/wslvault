@@ -2428,6 +2428,31 @@ mod auth_tests {
             StatusCode::METHOD_NOT_ALLOWED
         );
     }
+
+    /// Vault's KV v2 writes with POST or PUT, and the HashiCorp Go client's
+    /// `Logical().Write("kv/data/…")` sends PUT. A POST-only route answered
+    /// it with 405.
+    #[tokio::test]
+    async fn kv2_write_accepts_put_and_post() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        std::env::set_var("VAULT_TRUST_GATEWAY_HEADERS", "true");
+        let mut statuses = Vec::new();
+        for method in ["PUT", "POST"] {
+            let req = Request::builder()
+                .uri("/v1/kv/data/a/b")
+                .method(method)
+                .header("x-tenant-id", "acme")
+                .header("x-policies", "reader")
+                .header("content-type", "application/json")
+                // Empty data: the write handler refuses it before any
+                // network call, so 400 proves the request reached it.
+                .body(Body::from(r#"{"data":{}}"#))
+                .unwrap();
+            statuses.push(status_for(req).await);
+        }
+        std::env::remove_var("VAULT_TRUST_GATEWAY_HEADERS");
+        assert_eq!(statuses, [StatusCode::BAD_REQUEST, StatusCode::BAD_REQUEST]);
+    }
 }
 
 #[cfg(test)]
