@@ -73,6 +73,10 @@ spec:
             # 401s, and the UI logs the user straight back out.
             - name: VAULT_JWKS_URL
               value: "http://{{ include "wslvault.componentFullname" (dict "component" "identity-service" "context" $) }}:8082/v1/identity/.well-known/jwks.json"
+            {{- with $.Values.identityService.adminPolicy }}
+            - name: VAULT_ADMIN_POLICY
+              value: {{ . | quote }}
+            {{- end }}
             # Master key for the per-tenant audit signing chain. Byte-identical
             # across regions, like the rest of the mesh material: a record
             # replicated from a peer verifies with the receiving region's key.
