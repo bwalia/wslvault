@@ -40,6 +40,20 @@ Consequences worth knowing:
   Promoter deploy overwrites it.
 - **Image tags in the values files are overridden** by the release version at
   deploy time. Bumping them by hand does not pin anything.
+- **New pods start only once the migrations Job has applied every migration
+  in the chart.** Until then they wait in the `wait-for-migrations` init
+  container, and the old pods keep serving. So:
+  - A migration that runs longer than the deploy's 15-minute `--wait` fails
+    the deploy and stops promotion to region-b, although the rollout still
+    finishes in the cluster.
+  - A failed Job (6 retries) holds the rollout, and redeploying the same tag
+    does not re-run it: the Job keeps its name until its SQL changes. Fix the
+    cause, delete the Job, then redeploy:
+    `kubectl -n wslvault delete job -l app.kubernetes.io/name=migrations`.
+  - After restoring the database to a point before the newest migration, a
+    pod that restarts waits in the same way: delete the Job and redeploy.
+  - `kubectl -n wslvault logs <pod> -c wait-for-migrations` says what it is
+    waiting for.
 
 Check what is running:
 
