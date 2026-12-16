@@ -13,9 +13,11 @@
 //!
 //! Key material is wrapped by crypto-service under the key's own tenant, with
 //! AAD `wslvault:transit-key:{tenant}:{name}:v{version}`, the way
-//! identity-service wraps its signing keys (`crypto_wrapped_key`, 053). The
-//! keys therefore sit under the seal: a sealed vault cannot unwrap them, and
-//! transit holds no root key.
+//! identity-service wraps its signing keys (`crypto_wrapped_key`, 052). A
+//! sealed vault therefore cannot unwrap them, and transit stops serving them.
+//! transit holds no root key only once it is no longer given `VAULT_ROOT_KEY`:
+//! that, and dropping the legacy copies, is a later change in which transit
+//! verifies every crypto-service copy first. Never blank them by hand.
 //!
 //! They used to be wrapped under `VAULT_ROOT_KEY`, read from transit's own
 //! environment (`wrapped_key`, AAD `transit:{tenant}:{name}:v{version}`).
@@ -24,7 +26,7 @@
 //! transit is still given `VAULT_ROOT_KEY`:
 //!
 //! - every version it writes carries that legacy copy too, so transit pods
-//!   from before 053 (which read only `wrapped_key`) keep working beside this
+//!   from before 052 (which read only `wrapped_key`) keep working beside this
 //!   one during a rolling deploy, and after a rollback;
 //! - a version that has only its legacy copy is given a crypto-service copy
 //!   before it is served, so even those versions stop with the seal; and a
@@ -121,7 +123,7 @@ fn from_core(a: CoreKeyAlgorithm) -> Option<KeyAlgorithm> {
 }
 
 /// Environment variable holding the base64 32-byte root key that wrapped
-/// transit keys before 053. Optional: transit needs it only to read versions
+/// transit keys before 052. Optional: transit needs it only to read versions
 /// that have no crypto-service copy yet, and to keep writing the legacy copy
 /// older transit pods read.
 const ROOT_KEY_ENV: &str = "VAULT_ROOT_KEY";
@@ -208,16 +210,16 @@ const DECRYPTION_FAILED: &str = "decryption operation failed";
 /// `None`: the blob is not this row's (moved from another row, damaged, or
 /// naming a DEK this tenant does not own). The version is skipped, as a legacy
 /// copy that fails to unwrap always was, so one bad row cannot take a key's
-/// other versions down with it.
+/// other versions down with it. Only answers crypto-service itself gives for
+/// that: a PERMISSION_DENIED, say, comes from something in between (a mesh or
+/// a proxy), and must not read as "this key does not exist".
 ///
 /// `Some`: crypto-service could not answer (sealed, unreachable, rejecting
 /// our token, failing inside). The request fails with 503: a key that exists
 /// must never be reported missing because crypto-service is down.
 fn unwrap_failure(status: &Status) -> Option<VaultError> {
     match status.code() {
-        tonic::Code::NotFound | tonic::Code::InvalidArgument | tonic::Code::PermissionDenied => {
-            None
-        }
+        tonic::Code::NotFound | tonic::Code::InvalidArgument => None,
         tonic::Code::Internal if status.message() == DECRYPTION_FAILED => None,
         _ => Some(crypto_unavailable(status)),
     }
@@ -496,9 +498,9 @@ impl PgTransitKeyBackend {
     }
 
     /// Wrap a version via crypto-service and prove the copy unwraps to the
-    /// same material before it is stored anywhere. Every stored copy has been
-    /// read back once, so dropping the legacy copies later can rely on a
-    /// count of the rows that have one.
+    /// same material before it is stored anywhere. That it unwrapped once is
+    /// not proof it still does (its DEK can become unloadable later), so
+    /// dropping a legacy copy needs its own check of both copies.
     async fn wrap_via_crypto(
         &self,
         tenant: &Uuid,
@@ -572,10 +574,16 @@ impl PgTransitKeyBackend {
     /// removed, so stopping midway (crypto-service sealed, say) leaves every
     /// version as readable as it was.
     ///
+    /// A version crypto-service will not wrap while it serves otherwise is
+    /// logged and counted as left, and the pass goes on: stopping there would
+    /// stop every retry at the same row, and the rows after it would never be
+    /// reached.
+    ///
     /// # Errors
     ///
-    /// crypto-service or the database failed: the pass stopped, and the
-    /// caller retries it.
+    /// The database failed, or crypto-service is unusable as a whole (sealed,
+    /// unreachable, rejecting our token): the pass stopped, and the caller
+    /// retries it.
     pub async fn migrate_legacy_keys(&self) -> Result<(usize, usize), VaultError> {
         let rows = {
             let mut tx = self
@@ -621,9 +629,30 @@ impl PgTransitKeyBackend {
                     continue;
                 }
             };
-            let wrapped = self
+            let wrapped = match self
                 .wrap_via_crypto(&row.tenant_id, &row.key_name, row.version, &material)
-                .await?;
+                .await
+            {
+                Ok(wrapped) => wrapped,
+                Err(e) => {
+                    // Whether crypto-service fails as a whole or only for this
+                    // row, asked the way the readiness gate asks it.
+                    if let Err(why) = self.crypto.probe().await {
+                        warn!(error = %e, %why, "transit key sweep stopped: crypto-service is unusable");
+                        return Err(e);
+                    }
+                    error!(
+                        tenant_id = %tenant,
+                        key_name = %row.key_name,
+                        version = row.version,
+                        error = %e,
+                        "crypto-service would not wrap this legacy transit key version; left \
+                         with only its legacy copy"
+                    );
+                    left += 1;
+                    continue;
+                }
+            };
             let mut tx = self.pool.begin_tenant(&TenantId(row.tenant_id)).await?;
             if set_named_key_crypto_wrap(
                 tx.conn(),
@@ -868,7 +897,6 @@ mod tests {
         for skip in [
             Status::not_found("key not found: x"),
             Status::invalid_argument("bad"),
-            Status::permission_denied("no"),
             Status::internal("decryption operation failed"),
         ] {
             assert!(unwrap_failure(&skip).is_none(), "{skip:?} must skip");
@@ -883,6 +911,8 @@ mod tests {
             Status::unauthenticated("internal service credential required"),
             Status::internal("internal service error"),
             Status::unknown("?"),
+            // Not crypto-service's answer: a mesh or proxy in between.
+            Status::permission_denied("RBAC: access denied"),
         ] {
             assert!(
                 matches!(
@@ -1036,7 +1066,7 @@ mod tests {
         .unwrap()
     }
 
-    /// A version written the way a transit pod from before 053 writes it:
+    /// A version written the way a transit pod from before 052 writes it:
     /// main's column list, so no crypto-service copy, and the material
     /// wrapped under the root key only.
     async fn insert_as_old_pod(
@@ -1087,6 +1117,44 @@ mod tests {
         for (_, at) in lock(&b.cache).values_mut() {
             *at = long_ago;
         }
+    }
+
+    /// The crypto-service AAD, byte for byte: stored copies depend on it.
+    #[test]
+    fn the_crypto_aad_is_fixed() {
+        let tenant = Uuid::parse_str("01890a5d-ac96-774b-bcce-b302099a8057").unwrap();
+        assert_eq!(
+            crypto_aad(&tenant, "orders:eu", 3),
+            b"wslvault:transit-key:01890a5d-ac96-774b-bcce-b302099a8057:orders:eu:v3".to_vec()
+        );
+    }
+
+    /// The cleanup task drops expired material even if nobody asks for it
+    /// again, and keeps fresh material. Its first pass runs as soon as the
+    /// test yields, so this needs neither a database nor waiting.
+    #[tokio::test]
+    async fn expired_material_leaves_memory() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://unused@127.0.0.1:1/unused")
+            .unwrap();
+        let b = backend(DbPool::from_pool(pool), "http://127.0.0.1:1", false);
+        let expired = Instant::now()
+            .checked_sub(UNWRAPPED_KEY_TTL + Duration::from_secs(1))
+            .unwrap();
+        b.remember((b"expired".to_vec(), "c1".into()), &[1; 32]);
+        b.remember((b"fresh".to_vec(), "c2".into()), &[2; 32]);
+        lock(&b.cache)
+            .get_mut(&(b"expired".to_vec(), "c1".to_string()))
+            .unwrap()
+            .1 = expired;
+
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let cache = lock(&b.cache);
+        assert!(
+            !cache.contains_key(&(b"expired".to_vec(), "c1".to_string())),
+            "expired material must leave memory"
+        );
+        assert!(cache.contains_key(&(b"fresh".to_vec(), "c2".to_string())));
     }
 
     #[tokio::test]
@@ -1306,7 +1374,7 @@ mod tests {
     }
 
     /// While transit is given the root key, everything it writes carries the
-    /// legacy copy a pod from before 053 reads, and it unwraps (with that
+    /// legacy copy a pod from before 052 reads, and it unwraps (with that
     /// pod's reader and AAD) to the same material as the crypto-service copy.
     #[tokio::test]
     async fn new_versions_carry_both_copies() {
@@ -1626,7 +1694,8 @@ mod tests {
     }
 
     /// A copy crypto-service hands back that does not unwrap to the key is
-    /// never stored: the create fails, and the sweep stores nothing.
+    /// never stored: the create fails, and the sweep leaves the version as it
+    /// was and counts it.
     #[tokio::test]
     async fn a_bad_wrap_is_never_stored() {
         let Some(Rig { a, t, fake, .. }) = rig().await else {
@@ -1640,7 +1709,8 @@ mod tests {
             .await
             .is_err());
         assert!(stored(&a, &t, "v").await.is_empty());
-        assert!(a.migrate_legacy_keys().await.is_err());
+        let (_, left) = a.migrate_legacy_keys().await.unwrap();
+        assert!(left >= 1);
         assert!(copies(&a, &t, "old-v").await[0].2.is_none());
     }
 
@@ -1691,6 +1761,135 @@ mod tests {
     /// Without the root key: new versions carry no legacy copy, and a version
     /// that has only one is skipped (and counted by the sweep), never
     /// panicked over.
+    /// A version whose crypto-service copy does not unwrap is skipped, even
+    /// though its legacy copy still would: once a version has a crypto-service
+    /// copy, the seal decides whether it is served, never the root key.
+    #[tokio::test]
+    async fn a_crypto_copy_that_fails_is_never_replaced_by_the_legacy_copy() {
+        let Some(Rig { a, b, t, .. }) = rig().await else {
+            return;
+        };
+        a.create_key(&t, "nf", KeyAlgorithm::Aes256Gcm)
+            .await
+            .unwrap();
+        a.rotate_key(&t, "nf").await.unwrap();
+        let rows = copies(&a, &t, "nf").await;
+        // v2's crypto-service copy onto v1: it no longer unwraps there.
+        tamper(
+            &a,
+            "UPDATE system.key_descriptors SET crypto_wrapped_key = $2
+             WHERE tenant_id = $1::uuid AND key_name = 'nf' AND version = 1",
+            &[&t, rows[1].2.as_deref().unwrap()],
+        )
+        .await;
+        let (_, legacy, _) = &rows[0];
+        assert!(
+            unwrap_material(&root(), &t, "nf", 1, legacy).is_ok(),
+            "v1's legacy copy is intact, so falling back to it would serve v1"
+        );
+
+        let key = b.get_key(&t, "nf").await.unwrap();
+        let versions: Vec<u32> = key.versions.iter().map(|v| v.version).collect();
+        assert_eq!(
+            versions,
+            [2],
+            "v1 must be skipped, not served via its legacy copy"
+        );
+    }
+
+    /// A version crypto-service refuses to wrap, while it serves everything
+    /// else, does not stop the sweep: the versions after it are migrated, and
+    /// it is counted as left.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_sweep_goes_past_a_version_crypto_service_refuses() {
+        let Some(Rig { a, t, fake, .. }) = rig().await else {
+            return;
+        };
+        let _guard = SWEEPS.lock().await;
+        insert_as_old_pod(&a, &t, "r-a", 1, "active", &[31; 32]).await;
+        insert_as_old_pod(&a, &t, "r-b", 1, "active", &[32; 32]).await;
+        *fake.refuse_aad.lock().unwrap() = Some(crypto_aad(&tenant_id_to_uuid(&t), "r-a", 1));
+
+        let (_, left) = a.migrate_legacy_keys().await.expect("the pass completes");
+        assert!(left >= 1, "the refused version is counted as left");
+        assert!(copies(&a, &t, "r-a").await[0].2.is_none());
+        let c = copies(&a, &t, "r-b")
+            .await
+            .remove(0)
+            .2
+            .expect("the version after the refused one is migrated");
+        assert_eq!(via_crypto(&a, &t, "r-b", 1, &c).await, [32; 32]);
+    }
+
+    /// Storing an adopted copy can fail; then the request fails too, rather
+    /// than serving a version whose copy was never written.
+    #[tokio::test]
+    async fn a_failed_adoption_write_fails_the_request() {
+        let Some(Rig { a, t, fake, .. }) = rig().await else {
+            return;
+        };
+        let _guard = SWEEPS.lock().await;
+        insert_as_old_pod(&a, &t, "aw", 1, "active", &[41; 32]).await;
+        fake.nul_dek.store(true, SeqCst);
+        assert!(
+            a.get_key(&t, "aw").await.is_err(),
+            "the copy could not be stored, so the request must fail"
+        );
+        assert!(copies(&a, &t, "aw").await[0].2.is_none());
+
+        fake.nul_dek.store(false, SeqCst);
+        a.get_key(&t, "aw").await.unwrap();
+        assert!(copies(&a, &t, "aw").await[0].2.is_some());
+    }
+
+    /// So can committing it (a failed UPDATE alone does not show this: a
+    /// COMMIT after it just rolls back). A deferred trigger refuses this
+    /// tenant's rows at commit. Only the table's owner may add one; as any
+    /// other role there is nothing to check.
+    #[tokio::test]
+    async fn a_failed_adoption_commit_fails_the_request() {
+        let Some(Rig { a, t, .. }) = rig().await else {
+            return;
+        };
+        let _guard = SWEEPS.lock().await;
+        insert_as_old_pod(&a, &t, "ac", 1, "active", &[42; 32]).await;
+        let tag = t.replace('-', "");
+        let mut tx = a.pool.begin_cross_tenant("test: trigger").await.unwrap();
+        for ddl in [
+            format!(
+                "CREATE FUNCTION public.refuse_{tag}() RETURNS trigger LANGUAGE plpgsql
+                 AS $$ BEGIN RAISE EXCEPTION 'refused at commit'; END $$"
+            ),
+            format!(
+                "CREATE CONSTRAINT TRIGGER refuse_{tag} AFTER UPDATE ON system.key_descriptors
+                 DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (NEW.tenant_id = '{t}')
+                 EXECUTE FUNCTION public.refuse_{tag}()"
+            ),
+        ] {
+            if let Err(e) = sqlx::query(&ddl).execute(tx.conn()).await {
+                eprintln!("skipping: cannot add a trigger as this role ({e})");
+                return;
+            }
+        }
+        tx.commit().await.unwrap();
+
+        let refused = a.get_key(&t, "ac").await;
+        tamper(
+            &a,
+            &format!("DROP TRIGGER refuse_{tag} ON system.key_descriptors"),
+            &[],
+        )
+        .await;
+        tamper(&a, &format!("DROP FUNCTION public.refuse_{tag}()"), &[]).await;
+        assert!(
+            refused.is_err(),
+            "the copy was not committed, so the request must fail"
+        );
+        assert!(copies(&a, &t, "ac").await[0].2.is_none());
+        a.get_key(&t, "ac").await.unwrap();
+        assert!(copies(&a, &t, "ac").await[0].2.is_some());
+    }
+
     #[tokio::test]
     async fn without_the_root_key_only_crypto_copies_are_used() {
         let Some(Rig { a, t, endpoint, .. }) = rig().await else {

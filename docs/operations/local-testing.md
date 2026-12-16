@@ -203,7 +203,7 @@ $RUN --name wv-secret -e DATABASE_URL=$DB -e VAULT_JWKS_URL=$JWKS \
 
 # crypto-service wraps transit keys, so transit stays unready (GET /ready answers
 # 503, and the log says why) until it reaches wv-crypto. VAULT_ROOT_KEY is only
-# for keys written before migration 053: leave it out on a fresh database.
+# for keys written before migration 052: leave it out on a fresh database.
 $RUN --name wv-transit -e DATABASE_URL=$DB -e VAULT_JWKS_URL=$JWKS \
      -e CRYPTO_SERVICE_ENDPOINT=http://wv-crypto:50051 \
      -e POLICY_ENGINE_ENDPOINT=http://wv-policy:50053 \
@@ -211,7 +211,7 @@ $RUN --name wv-transit -e DATABASE_URL=$DB -e VAULT_JWKS_URL=$JWKS \
      rust:1-bookworm ./target/debug/transit-engine
 ```
 
-A `wv-transit` created before migration 053 has no `CRYPTO_SERVICE_ENDPOINT`,
+A `wv-transit` created before migration 052 has no `CRYPTO_SERVICE_ENDPOINT`,
 and transit-engine now refuses to start without it when it has a database.
 Recreate it with the command above (`docker rm wv-transit` first); its keys are
 in the database, and it moves them to crypto-service on its first start as long

@@ -13,8 +13,9 @@
 //!   `system.key_descriptors`, wrapped by crypto-service
 //!   (`CRYPTO_SERVICE_ENDPOINT`, required), and are read from there on every
 //!   request, so every replica agrees. `VAULT_ROOT_KEY` is optional: it reads
-//!   keys wrapped before migration 053 and keeps their legacy copy for older
-//!   transit pods, until the cleanup step removes it.
+//!   keys wrapped before migration 052 and keeps their legacy copy for older
+//!   transit pods, until a later change, which verifies every crypto-service
+//!   copy first, removes it.
 //! - **`DATABASE_URL` is absent**: `InMemoryTransitKeyStore` is used.  All
 //!   state is lost when the process exits.  Suitable for development and CI.
 //!
@@ -138,7 +139,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 PgTransitKeyBackend::new(pool, crypto)
                     .map_err(|e| format!("failed to initialise PG transit key backend: {}", e))?,
             );
-            // Versions wrapped before 053 that nobody reads get their
+            // Versions wrapped before 052 that nobody reads get their
             // crypto-service copy here.
             backend.spawn_legacy_migration();
 

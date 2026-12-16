@@ -42,7 +42,7 @@ fi
 
 exists() { docker container inspect "$1" >/dev/null 2>&1; }
 
-# Since migration 053 transit-engine needs CRYPTO_SERVICE_ENDPOINT whenever it
+# Since migration 052 transit-engine needs CRYPTO_SERVICE_ENDPOINT whenever it
 # has a database, and exits at boot without it. Containers keep the env they
 # were created with, so an older wv-transit has to be recreated.
 if exists wv-transit; then

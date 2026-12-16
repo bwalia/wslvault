@@ -80,17 +80,18 @@ spec:
             # *_ENDPOINT names (services/transit-engine/src/main.rs) and needs the
             # http:// scheme; the prior *_ADDR names were ignored.
             # crypto-service wraps every transit key before it reaches
-            # PostgreSQL (migration 053). Required whenever DATABASE_URL is set;
+            # PostgreSQL (migration 052). Required whenever DATABASE_URL is set;
             # the pod stays unready until crypto-service answers.
             - name: CRYPTO_SERVICE_ENDPOINT
               value: {{ printf "http://%s:%s"
                           (include "wslvault.componentFullname" (dict "component" "crypto-service" "context" $))
                           (.Values.cryptoService.grpcPort | toString) }}
-            # Legacy: transit keys written before 053 are wrapped under the root
+            # Legacy: transit keys written before 052 are wrapped under the root
             # key directly. While it is set, transit still reads those copies,
             # moves them to crypto-service, and keeps writing a root-key copy so
-            # older pods can read new versions. Remove it only after every
-            # transit key has a crypto-service copy (see 053's header).
+            # older pods can read new versions. Do not remove it: that comes
+            # with the later change in which transit verifies every crypto-service
+            # copy before dropping the legacy one (see 052's header).
             - name: VAULT_ROOT_KEY
               valueFrom:
                 secretKeyRef:

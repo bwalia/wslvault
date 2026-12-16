@@ -2,8 +2,9 @@
 //!
 //! transit used to wrap its keys under `VAULT_ROOT_KEY` itself, so every
 //! transit pod held the root key. crypto-service wraps them instead, under
-//! each key's own tenant, the way identity-service wraps its signing keys: the
-//! keys sit under the seal, and transit holds no root key.
+//! each key's own tenant, the way identity-service wraps its signing keys, so
+//! the seal stops them. transit holds no root key once it is no longer given
+//! `VAULT_ROOT_KEY` (a later change; see `pg_store.rs`).
 //!
 //! Errors come back as the `tonic::Status` crypto-service answered, because
 //! the caller has to tell "this blob is not ours" (skip that version) from
@@ -190,6 +191,12 @@ pub(crate) mod fake {
         pub decrypts: AtomicUsize,
         /// The AAD of every plaintext it was asked to wrap.
         pub wrapped_aads: std::sync::Mutex<Vec<Vec<u8>>>,
+        /// Refuse to wrap under this AAD (FAILED_PRECONDITION), serving
+        /// every other call: a refusal of one row, not an outage.
+        pub refuse_aad: std::sync::Mutex<Option<Vec<u8>>>,
+        /// Answer copies whose DEK id ends in a NUL byte, which PostgreSQL
+        /// will not store as text: copies that unwrap but cannot be written.
+        pub nul_dek: AtomicBool,
     }
 
     impl Fake {
@@ -225,6 +232,9 @@ pub(crate) mod fake {
             self.0.encrypts.fetch_add(1, SeqCst);
             let req = req.into_inner();
             self.0.wrapped_aads.lock().unwrap().push(req.aad.clone());
+            if self.0.refuse_aad.lock().unwrap().as_ref() == Some(&req.aad) {
+                return Err(Status::failed_precondition("refused for this AAD"));
+            }
             let mut ct = encrypt_with_dek(&KEY, &req.plaintext, &req.aad)
                 .unwrap()
                 .ciphertext_b64;
@@ -233,9 +243,13 @@ pub(crate) mod fake {
                     .unwrap()
                     .ciphertext_b64;
             }
+            let mut dek_id = DEK.to_string();
+            if self.0.nul_dek.load(SeqCst) {
+                dek_id.push('\0');
+            }
             Ok(Response::new(EncryptResponse {
                 ciphertext_b64: ct,
-                dek_id: DEK.into(),
+                dek_id,
             }))
         }
 
@@ -250,7 +264,7 @@ pub(crate) mod fake {
                 .ciphertext_b64
                 .split_once(':')
                 .ok_or_else(|| Status::invalid_argument("not <dek_id>:<ciphertext>"))?;
-            if dek != DEK {
+            if dek.trim_end_matches('\0') != DEK {
                 return Err(Status::not_found(format!("key not found: {dek}")));
             }
             let plaintext = decrypt_with_dek(&KEY, ct, &req.aad)

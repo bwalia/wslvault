@@ -65,7 +65,7 @@ pub async fn save_initial(pool: &DbPool, material: &SealMaterial) -> Result<(), 
 ///
 /// Tenant KEKs are wrapped under the root key and DEKs under a KEK, so either
 /// means a root key existed. Transit keys share the table; they are wrapped by
-/// crypto-service (so under a DEK, which counts) or, before 053, under
+/// crypto-service (so under a DEK, which counts) or, before 052, under
 /// `VAULT_ROOT_KEY` directly, and do not count on their own.
 ///
 /// `sys/init` mints a new root key. If keys exist, they were wrapped under a

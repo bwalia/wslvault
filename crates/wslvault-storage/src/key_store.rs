@@ -222,7 +222,7 @@ pub async fn emit_dek_upsert_event(
 /// be persisted or the key cannot be found again after a restart.
 ///
 /// `wrapped_key` is the legacy copy under the root key (`""` for none) and
-/// `crypto_wrapped_key` the copy wrapped by crypto-service (053).
+/// `crypto_wrapped_key` the copy wrapped by crypto-service (052).
 ///
 /// `Ok(false)` when that tenant already holds this version of the name
 /// (`uq_key_descriptors_tenant_name_version`): the key exists, or another
@@ -274,7 +274,7 @@ pub struct NamedKeyVersion {
     /// The material, wrapped by its owner. For transit: the legacy copy under
     /// the root key, `""` when there is none.
     pub wrapped_key: String,
-    /// The material wrapped by crypto-service; `None` until migrated (053).
+    /// The material wrapped by crypto-service; `None` until migrated (052).
     pub crypto_wrapped_key: Option<String>,
     pub created_at: DateTime<Utc>,
 }
@@ -318,7 +318,7 @@ pub async fn list_named_key_versions(
 }
 
 /// Store the crypto-service copy of one named key version that has only its
-/// legacy copy (053).
+/// legacy copy (052).
 ///
 /// Written only onto the row whose legacy copy is `legacy_wrapped`, the one
 /// the caller unwrapped, and only while it has no copy yet: replicas that
