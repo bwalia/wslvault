@@ -17,13 +17,16 @@
 --   predates 048 ignores them.
 --
 --   Tenants already copied with the defaults stay that way until their next
---   event, and the product never edits a tenant's environments or tags. Once
---   every region runs 048, run in each region:
+--   event, and the product never edits a tenant's environments or tags. As
+--   soon as every region runs 048, run in each region:
 --       SELECT system.reannounce_tenants();
---   It re-sends every live tenant whose environment settings or tags are not
---   the defaults, as its own last write (same updated_at), so a peer takes it
---   only over a copy no newer. Not run here: a peer that has not yet upgraded
---   would apply the event without the new fields, and not get it again.
+--   It writes every live tenant whose environment settings or tags are not the
+--   defaults again, unchanged, so its updated_at moves to now and it is sent as
+--   the tenant's last write. A copy a peer made before 046 can be newer than
+--   the original (the peer stamped the time it applied it), so a re-send at
+--   the original's time would lose there. Not run here: a peer that has not
+--   yet upgraded would apply the event without the new fields, and not get it
+--   again.
 
 -- A tenant_update event's payload, from the tenant's row.
 CREATE OR REPLACE FUNCTION system.tenant_replication_payload(t system.tenants)
@@ -52,6 +55,7 @@ CREATE OR REPLACE FUNCTION system.trg_emit_tenant_replication_event()
 RETURNS TRIGGER
 LANGUAGE plpgsql
 SECURITY DEFINER
+SET search_path = pg_catalog
 AS $$
 BEGIN
     -- Skip replication-agent-originated writes to prevent loops.
@@ -72,25 +76,31 @@ BEGIN
 END;
 $$;
 
--- Re-send live tenants whose environment settings or tags differ from the
--- column defaults; returns how many. A copy a peer made before 048 holds the
--- defaults, so it is never re-sent over the tenant's own region's.
+-- Write live tenants whose environment settings or tags differ from the
+-- column defaults again, unchanged; returns how many. update_updated_at()
+-- moves their updated_at to now, and the replication trigger sends them. A
+-- copy a peer made before 048 holds the defaults, so it is never sent over the
+-- tenant's own region's.
 CREATE OR REPLACE FUNCTION system.reannounce_tenants()
 RETURNS bigint
-LANGUAGE sql
+LANGUAGE plpgsql
 SET search_path = pg_catalog
 AS $$
-    WITH sent AS (
-        INSERT INTO system.replication_events
-            (event_type, source_region, payload, vector_clock)
-        SELECT 'tenant_update', system.current_region_id(),
-               system.tenant_replication_payload(t), '{}'::jsonb
-        FROM system.tenants t
-        WHERE t.deleted_at IS NULL
-          AND (t.tenant_kind, t.allowed_environments, t.default_environment, t.tags)
-              IS DISTINCT FROM
-              ('project', ARRAY['INT', 'TEST', 'ACC'], 'INT', ARRAY[]::text[])
-        RETURNING 1
-    )
-    SELECT count(*) FROM sent;
+DECLARE
+    bumped bigint;
+BEGIN
+    -- With it set, the triggers neither move updated_at nor send anything.
+    IF current_setting('app.replication_agent', true) = 'true' THEN
+        RAISE EXCEPTION 'app.replication_agent is set: nothing would be sent';
+    END IF;
+
+    UPDATE system.tenants
+    SET updated_at = updated_at
+    WHERE deleted_at IS NULL
+      AND (tenant_kind, allowed_environments, default_environment, tags)
+          IS DISTINCT FROM
+          ('project', ARRAY['INT', 'TEST', 'ACC'], 'INT', ARRAY[]::text[]);
+    GET DIAGNOSTICS bumped = ROW_COUNT;
+    RETURN bumped;
+END;
 $$;

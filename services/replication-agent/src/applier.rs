@@ -249,7 +249,13 @@ async fn apply_secret_upsert(
     // Empty (keep this region's labels) from a rollback, a confirmed rotation
     // or a peer that predates 048.
     let custom_metadata: HashMap<String, String> =
-        serde_json::from_value(event.payload["custom_metadata"].clone()).unwrap_or_default();
+        serde_json::from_value::<Option<_>>(event.payload["custom_metadata"].clone())
+            .unwrap_or_else(|e| {
+                warn!(event_id = %event.id, path, error = %e,
+                    "unreadable custom_metadata in secret_upsert; applying the write without labels");
+                None
+            })
+            .unwrap_or_default();
     let (environment, tags) = secret_store::labels_from_metadata(&custom_metadata);
 
     // Apply the remote write as the origin applied it, at the version read
@@ -1700,8 +1706,9 @@ mod tests {
     }
 
     /// A tenant's own events carry its settings, and re-announcing (048)
-    /// re-sends a live tenant whose settings are not the defaults as its last
-    /// write: same updated_at, so a peer's copy from before 048 takes them.
+    /// writes a live tenant whose settings are not the defaults again, as its
+    /// last write. That heals a peer's copy from before 048 even when the peer
+    /// stamped the copy later than the original (its applier before 046 did).
     #[tokio::test]
     async fn reannounced_tenants_heal_a_peers_copy() {
         let Ok(url) = std::env::var("DATABASE_URL") else {
@@ -1719,6 +1726,7 @@ mod tests {
             uuid::Uuid::now_v7(),
             uuid::Uuid::now_v7(),
         );
+        // Written an hour ago at the origin.
         for (id, kind, deleted) in [
             (prod, "production", false),
             (plain, "project", false),
@@ -1727,11 +1735,12 @@ mod tests {
             let env = if kind == "production" { "PROD" } else { "INT" };
             sqlx::query(
                 "INSERT INTO system.tenants (id, slug, display_name, tier, root_key_id,
-                     tenant_kind, allowed_environments, default_environment, deleted_at)
+                     tenant_kind, allowed_environments, default_environment, deleted_at,
+                     updated_at)
                  VALUES ($1, $2, 'reannounce test', 'shared', 'test', $3,
                      CASE WHEN $3 = 'production' THEN ARRAY['PROD']
                           ELSE ARRAY['INT', 'TEST', 'ACC'] END,
-                     $4, CASE WHEN $5 THEN now() END)",
+                     $4, CASE WHEN $5 THEN now() END, now() - interval '1 hour')",
             )
             .bind(id)
             .bind(format!("reannounce-{id}"))
@@ -1758,6 +1767,18 @@ mod tests {
             serde_json::json!(["PROD"])
         );
 
+        // Not in the applier's transactions, where nothing would be sent.
+        let mut tx = db.begin().await.unwrap();
+        sqlx::query("SET LOCAL app.replication_agent = 'true'")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        assert!(sqlx::query("SELECT system.reannounce_tenants()")
+            .execute(&mut *tx)
+            .await
+            .is_err());
+        tx.rollback().await.unwrap();
+
         // Re-announced in a transaction rolled back after, so other tests'
         // tenants are not re-sent under them.
         let mut tx = db.begin().await.unwrap();
@@ -1768,12 +1789,20 @@ mod tests {
         assert!(count >= 1);
         let resent = sent(prod).fetch_all(&mut *tx).await.unwrap();
         assert_eq!(resent.len(), 2, "the production tenant is re-sent");
-        assert_eq!(resent[1], created[0], "as its last write, unchanged");
+        let at = |p: &serde_json::Value| {
+            serde_json::from_value::<chrono::DateTime<chrono::Utc>>(p["updated_at"].clone())
+                .unwrap()
+        };
+        assert!(at(&resent[1]) > chrono::Utc::now() - chrono::Duration::minutes(1));
+        let mut unchanged = resent[1].clone();
+        unchanged["updated_at"] = created[0]["updated_at"].clone();
+        assert_eq!(unchanged, created[0], "unchanged but for its time");
         assert_eq!(sent(plain).fetch_all(&mut *tx).await.unwrap().len(), 1);
         assert_eq!(sent(gone).fetch_all(&mut *tx).await.unwrap().len(), 1);
         tx.rollback().await.unwrap();
 
-        // A peer's copy from before 048: the same write, the defaults.
+        // A peer's copy from before 048, with the defaults, stamped when the
+        // peer applied it: later than the original.
         let mut tx = db.begin().await.unwrap();
         sqlx::query("SET LOCAL app.replication_agent = 'true'")
             .execute(&mut *tx)
@@ -1781,7 +1810,8 @@ mod tests {
             .unwrap();
         sqlx::query(
             "UPDATE system.tenants SET tenant_kind = 'project',
-                 allowed_environments = ARRAY['INT', 'TEST', 'ACC'], default_environment = 'INT'
+                 allowed_environments = ARRAY['INT', 'TEST', 'ACC'], default_environment = 'INT',
+                 updated_at = now() - interval '30 minutes'
              WHERE id = $1",
         )
         .bind(prod)
@@ -1789,31 +1819,39 @@ mod tests {
         .await
         .unwrap();
         tx.commit().await.unwrap();
-        let updated_at = || {
-            sqlx::query_scalar::<_, chrono::DateTime<chrono::Utc>>(
-                "SELECT updated_at FROM system.tenants WHERE id = $1",
-            )
-            .bind(prod)
-            .fetch_one(db)
-        };
-        let before = updated_at().await.unwrap();
-
-        let event = ReplicationEvent {
+        let defaults = tenant_labels("project", &["INT", "TEST", "ACC"], "INT", &[]);
+        let event = |payload: &serde_json::Value| ReplicationEvent {
             id: uuid::Uuid::now_v7(),
             event_type: "tenant_update".into(),
             source_region: "peer".into(),
-            payload: resent[1].clone(),
+            payload: payload.clone(),
             vector_clock: serde_json::json!({}),
             created_at: chrono::Utc::now(),
             txid: None,
             seq: None,
         };
-        apply_event(&pool, &event, "lww", "here").await.unwrap();
+
+        // Sent again at the original's time, it loses to that copy.
+        apply_event(&pool, &event(&created[0]), "lww", "here")
+            .await
+            .unwrap();
+        assert_eq!(held_labels(db, prod).await, defaults);
+
+        // Re-announced, it wins.
+        apply_event(&pool, &event(&resent[1]), "lww", "here")
+            .await
+            .unwrap();
         assert_eq!(
             held_labels(db, prod).await,
             tenant_labels("production", &["PROD"], "PROD", &[])
         );
-        assert_eq!(updated_at().await.unwrap(), before);
+        let now_at: chrono::DateTime<chrono::Utc> =
+            sqlx::query_scalar("SELECT updated_at FROM system.tenants WHERE id = $1")
+                .bind(prod)
+                .fetch_one(db)
+                .await
+                .unwrap();
+        assert_eq!(now_at, at(&resent[1]));
     }
 
     /// The labels a write sets (048) apply at the peer as they did at the
