@@ -319,8 +319,11 @@ async fn apply_secret_delete(
         serde_json::from_value(event.payload["versions"].clone()).unwrap_or_default();
 
     if !versions.is_empty() {
+        // The secret's lock before its versions', as every local writer and
+        // confirm takes it: the other order can deadlock with a confirm here.
         let secret_id: Option<(uuid::Uuid,)> = sqlx::query_as(
-            "SELECT id FROM shared.secrets WHERE tenant_id = $1::uuid AND path = $2",
+            "SELECT id FROM shared.secrets WHERE tenant_id = $1::uuid AND path = $2
+             FOR NO KEY UPDATE",
         )
         .bind(tenant_id)
         .bind(path)
@@ -359,8 +362,11 @@ async fn apply_secret_destroy(
         serde_json::from_value(event.payload["versions"].clone()).unwrap_or_default();
 
     if !versions.is_empty() {
+        // The secret's lock before its versions', as every local writer and
+        // confirm takes it: the other order can deadlock with a confirm here.
         let secret_id: Option<(uuid::Uuid,)> = sqlx::query_as(
-            "SELECT id FROM shared.secrets WHERE tenant_id = $1::uuid AND path = $2",
+            "SELECT id FROM shared.secrets WHERE tenant_id = $1::uuid AND path = $2
+             FOR NO KEY UPDATE",
         )
         .bind(tenant_id)
         .bind(path)
