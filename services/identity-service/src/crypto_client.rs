@@ -42,7 +42,7 @@ impl CryptoClient {
         tenant_id: String,
         plaintext: &[u8],
         aad: Vec<u8>,
-    ) -> Result<String, String> {
+    ) -> Result<String, CryptoError> {
         let mut client =
             CryptoServiceClient::new(wslvault_core::grpc_auth::authed(self.channel.clone()));
         let resp = client
@@ -67,7 +67,7 @@ impl CryptoClient {
         tenant_id: String,
         wrapped: &str,
         aad: Vec<u8>,
-    ) -> Result<Vec<u8>, String> {
+    ) -> Result<Vec<u8>, CryptoError> {
         let mut client =
             CryptoServiceClient::new(wslvault_core::grpc_auth::authed(self.channel.clone()));
         let resp = client
@@ -87,13 +87,57 @@ impl CryptoClient {
     }
 }
 
+/// A failed call to the crypto-service.
+#[derive(Debug, thiserror::Error)]
+#[error("{message}")]
+pub struct CryptoError {
+    /// Sealed or unreachable (gRPC UNAVAILABLE): the request was fine, and the
+    /// same call can succeed later.
+    pub unavailable: bool,
+    message: String,
+}
+
+impl From<CryptoError> for String {
+    fn from(e: CryptoError) -> Self {
+        e.message
+    }
+}
+
 /// Turn a transport failure into something an operator can act on.
 ///
 /// A sealed vault is the expected case here, not an error to bury: it means
 /// somebody needs to run `sys/unseal`, and saying so beats "transport error".
-fn describe(status: &tonic::Status) -> String {
-    if status.code() == tonic::Code::Unavailable && status.message().contains("sealed") {
-        return "vault is sealed: unseal it before issuing tokens".to_string();
+fn describe(status: &tonic::Status) -> CryptoError {
+    let unavailable = status.code() == tonic::Code::Unavailable;
+    let message = if unavailable && status.message().contains("sealed") {
+        "vault is sealed: unseal it before issuing tokens".to_string()
+    } else {
+        format!("crypto-service: {}", status.message())
+    };
+    CryptoError {
+        unavailable,
+        message,
     }
-    format!("crypto-service: {}", status.message())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Sealed and unreachable are "try later" (503 at issuance); a refusal of
+    /// the request itself is not.
+    #[test]
+    fn only_unavailability_is_unavailable() {
+        let sealed = describe(&tonic::Status::unavailable("vault is sealed"));
+        assert!(sealed.unavailable);
+        assert!(sealed.to_string().contains("unseal"));
+        assert!(describe(&tonic::Status::unavailable("tcp connect error")).unavailable);
+        for refused in [
+            tonic::Status::internal("decryption operation failed"),
+            tonic::Status::not_found("key not found"),
+            tonic::Status::unauthenticated("internal service credential required"),
+        ] {
+            assert!(!describe(&refused).unavailable, "{refused:?}");
+        }
+    }
 }

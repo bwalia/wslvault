@@ -20,12 +20,13 @@
 //! rather than being special-cased, and it is the behaviour you want: a sealed
 //! vault should not be issuing credentials.
 //!
-//! Unwrapped keys are cached per process after first use, so the crypto-service
-//! is on the path for a tenant's first token rather than every token.
+//! Unwrapped keys are cached per process for [`PRIVATE_KEY_TTL`], so the
+//! crypto-service is on the path about once per key every 30 s rather than for
+//! every token, and a seal stops token issuance within that bound (503).
 
 use std::collections::HashMap;
-use std::sync::Arc;
-use std::time::Instant;
+use std::sync::{Arc, Weak};
+use std::time::{Duration, Instant};
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64URL;
 use base64::Engine as _;
@@ -45,8 +46,39 @@ use wslvault_storage::pool::DbPool;
 use wslvault_storage::signing_key_store::{self, SigningKeyRecord};
 use wslvault_storage::tenant_store;
 
-use crate::crypto_client::CryptoClient;
+use crate::crypto_client::{CryptoClient, CryptoError};
 use wslvault_core::auth::JWKS_CACHE_TTL;
+
+/// How long an unwrapped private key signs before the crypto-service is asked
+/// for it again.
+///
+/// This is how long a sealed vault keeps minting tokens for a tenant that
+/// logged in just before the seal: sealing is the emergency brake, so it must
+/// take effect in seconds. The cost is about one Decrypt per active key per
+/// replica per TTL.
+pub const PRIVATE_KEY_TTL: Duration = Duration::from_secs(30);
+
+/// kid → private key (PKCS#8) and when it was unwrapped.
+type PrivateKeys = RwLock<HashMap<String, (Arc<Zeroizing<Vec<u8>>>, Instant)>>;
+
+/// Every [`PRIVATE_KEY_TTL`], drop the keys unwrapped longer ago than that, so
+/// a key leaves memory (zeroed) within two TTLs even if it is never asked for
+/// again. Stops once the cache is dropped.
+fn spawn_sweeper(cache: Weak<PrivateKeys>) {
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(PRIVATE_KEY_TTL);
+        loop {
+            tick.tick().await;
+            let Some(cache) = cache.upgrade() else {
+                return;
+            };
+            cache
+                .write()
+                .await
+                .retain(|_, (_, at)| at.elapsed() < PRIVATE_KEY_TTL);
+        }
+    });
+}
 
 /// AAD binding a wrapped signing key to its `kid`, so a wrapped blob cannot be
 /// moved onto another key's row.
@@ -100,20 +132,22 @@ pub struct Jwks {
 pub struct SigningKeys {
     pool: DbPool,
     crypto: CryptoClient,
-    /// kid → decoded private key, so the crypto-service is consulted once per
-    /// key per process rather than once per token.
-    cache: Arc<RwLock<HashMap<String, Arc<Vec<u8>>>>>,
+    /// Unwrapped private keys, for [`PRIVATE_KEY_TTL`].
+    cache: Arc<PrivateKeys>,
     /// kid → (public key, owner label) and when it was read, for verifying
     /// tokens this service issued.
     public_cache: Arc<RwLock<HashMap<String, (OwnedKey, Instant)>>>,
 }
 
 impl SigningKeys {
+    /// Needs a Tokio runtime: it starts the task that drops expired keys.
     pub fn new(pool: DbPool, crypto: CryptoClient) -> Self {
+        let cache = Arc::default();
+        spawn_sweeper(Arc::downgrade(&cache));
         Self {
             pool,
             crypto,
-            cache: Arc::new(RwLock::new(HashMap::new())),
+            cache,
             public_cache: Arc::new(RwLock::new(HashMap::new())),
         }
     }
@@ -123,12 +157,12 @@ impl SigningKeys {
     /// `None` signs superuser tokens with the system key: those authorise
     /// across tenants, so signing them with any one tenant's key would let that
     /// key mint cross-tenant authority.
-    pub async fn signer_for(&self, tenant_id: Option<&Uuid>) -> Result<LoadedKey, String> {
+    pub async fn signer_for(&self, tenant_id: Option<&Uuid>) -> Result<LoadedKey, IssueError> {
         let existing = match tenant_id {
             Some(t) => signing_key_store::active_for_tenant(&self.pool, t).await,
             None => signing_key_store::active_system_key(&self.pool).await,
         }
-        .map_err(|e| e.to_string())?;
+        .map_err(failed)?;
 
         let record = match existing {
             Some(r) => r,
@@ -243,14 +277,14 @@ impl SigningKeys {
     ///
     /// A losing race on the partial unique index means another process created
     /// the key first; re-read rather than failing the login that triggered it.
-    async fn generate(&self, tenant_id: Option<&Uuid>) -> Result<SigningKeyRecord, String> {
+    async fn generate(&self, tenant_id: Option<&Uuid>) -> Result<SigningKeyRecord, IssueError> {
         let rng = ring::rand::SystemRandom::new();
         let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng)
-            .map_err(|_| "could not generate an Ed25519 keypair".to_string())?;
+            .map_err(|_| failed("could not generate an Ed25519 keypair"))?;
         let pkcs8 = Zeroizing::new(pkcs8.as_ref().to_vec());
 
         let pair = Ed25519KeyPair::from_pkcs8(&pkcs8)
-            .map_err(|_| "generated keypair did not parse".to_string())?;
+            .map_err(|_| failed("generated keypair did not parse"))?;
         let public_key = B64URL.encode(pair.public_key().as_ref());
 
         let kid = format!("wslv-{}", Uuid::now_v7());
@@ -266,7 +300,8 @@ impl SigningKeys {
                 &pkcs8,
                 wrap_aad(&kid),
             )
-            .await?;
+            .await
+            .map_err(crypto_failed)?;
 
         let record = SigningKeyRecord {
             kid: kid.clone(),
@@ -292,15 +327,21 @@ impl SigningKeys {
                     Some(t) => signing_key_store::active_for_tenant(&self.pool, t).await,
                     None => signing_key_store::active_system_key(&self.pool).await,
                 }
-                .map_err(|e| e.to_string())?;
-                existing.ok_or_else(|| format!("could not store or find a signing key: {e}"))
+                .map_err(failed)?;
+                existing
+                    .ok_or_else(|| failed(format!("could not store or find a signing key: {e}")))
             }
         }
     }
 
-    async fn unwrap_key(&self, record: &SigningKeyRecord) -> Result<Arc<Vec<u8>>, String> {
-        if let Some(hit) = self.cache.read().await.get(&record.kid) {
-            return Ok(Arc::clone(hit));
+    async fn unwrap_key(
+        &self,
+        record: &SigningKeyRecord,
+    ) -> Result<Arc<Zeroizing<Vec<u8>>>, IssueError> {
+        if let Some((hit, at)) = self.cache.read().await.get(&record.kid) {
+            if at.elapsed() < PRIVATE_KEY_TTL {
+                return Ok(Arc::clone(hit));
+            }
         }
 
         let pkcs8 = self
@@ -313,13 +354,14 @@ impl SigningKeys {
                 &record.wrapped_private_key,
                 wrap_aad(&record.kid),
             )
-            .await?;
+            .await
+            .map_err(crypto_failed)?;
 
-        let pkcs8 = Arc::new(pkcs8);
+        let pkcs8 = Arc::new(Zeroizing::new(pkcs8));
         self.cache
             .write()
             .await
-            .insert(record.kid.clone(), Arc::clone(&pkcs8));
+            .insert(record.kid.clone(), (Arc::clone(&pkcs8), Instant::now()));
         Ok(pkcs8)
     }
 }
@@ -341,10 +383,11 @@ pub enum IssueError {
     /// never as a server error.
     #[error("tenant is not active")]
     TenantInactive,
-    /// The tenant could not be looked up: the database is unreachable.
+    /// The tenant could not be looked up (the database is unreachable), or
+    /// the crypto-service is sealed or unreachable.
     #[error("token issuance is temporarily unavailable")]
     Unavailable,
-    /// Anything else: a key that would not load, the crypto-service.
+    /// Anything else: a key that would not load, a crypto-service refusal.
     #[error("token issuance failed")]
     Failed,
 }
@@ -372,6 +415,17 @@ impl IssueError {
 fn failed(detail: impl std::fmt::Display) -> IssueError {
     error!(error = %detail, "token issuance failed");
     IssueError::Failed
+}
+
+/// A crypto-service failure as [`issue`] reports it: sealed or unreachable is
+/// [`IssueError::Unavailable`], as an unreachable database is, whether or not
+/// the key had been cached before.
+fn crypto_failed(e: CryptoError) -> IssueError {
+    if !e.unavailable {
+        return failed(e);
+    }
+    error!(error = %e, "token issuance unavailable: crypto-service");
+    IssueError::Unavailable
 }
 
 /// Sign a session token. Every login method mints through here.
@@ -447,7 +501,7 @@ pub async fn issue(
     // Superuser tokens are signed by the system key rather than any tenant's,
     // so no tenant key can mint cross-tenant authority.
     let key_tenant = (!superuser).then_some(tenant);
-    let signer = keys.signer_for(key_tenant.as_ref()).await.map_err(failed)?;
+    let signer = keys.signer_for(key_tenant.as_ref()).await?;
     token_manager
         .issue_token_with_key(
             subject,
@@ -633,7 +687,7 @@ mod tests {
         }
 
         // The crypto-service is unreachable, so a tenant that passes the check
-        // fails at its key instead, which tells the two outcomes apart.
+        // fails at its key instead (503), which tells the two outcomes apart.
         let keys = &SigningKeys::new(pool, CryptoClient::new("http://127.0.0.1:1"));
         let tokens = &crate::token::TokenManager::new(b"test-secret-that-is-at-least-32-bytes!!");
         let mint = |tenant: Uuid, superuser: bool| async move {
@@ -657,7 +711,10 @@ mod tests {
             mint(deleted, true).await,
             Err(IssueError::TenantInactive)
         ));
-        assert!(matches!(mint(live, false).await, Err(IssueError::Failed)));
+        assert!(matches!(
+            mint(live, false).await,
+            Err(IssueError::Unavailable)
+        ));
         assert!(
             signing_key_store::active_for_tenant(&keys.pool, &deleted)
                 .await
@@ -682,6 +739,214 @@ mod tests {
         // An unreachable database is a 503, not a 500 or a refusal.
         keys.pool.inner().close().await;
         assert!(matches!(hs256(live).await, Err(IssueError::Unavailable)));
+    }
+
+    /// A stand-in crypto-service: AES-256-GCM under one fixed key with exactly
+    /// the AAD it is given, answering UNAVAILABLE "vault is sealed" while
+    /// `sealed` is set, as crypto-service does.
+    mod fake {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+        use std::sync::Arc;
+
+        use tonic::{Request, Response, Status};
+        use wslvault_core::crypto::envelope::{decrypt_with_dek, encrypt_with_dek};
+
+        use crate::crypto_client::crypto_proto::crypto_service_server::{
+            CryptoService, CryptoServiceServer,
+        };
+        use crate::crypto_client::crypto_proto::*;
+
+        const KEY: [u8; 32] = [7; 32];
+
+        #[derive(Default)]
+        pub struct Fake {
+            pub sealed: AtomicBool,
+            pub decrypts: AtomicUsize,
+        }
+
+        struct Served(Arc<Fake>);
+
+        impl Served {
+            #[allow(clippy::result_large_err)]
+            fn admit(&self) -> Result<(), Status> {
+                if self.0.sealed.load(SeqCst) {
+                    return Err(Status::unavailable("vault is sealed"));
+                }
+                Ok(())
+            }
+        }
+
+        #[tonic::async_trait]
+        impl CryptoService for Served {
+            async fn encrypt(
+                &self,
+                req: Request<EncryptRequest>,
+            ) -> Result<Response<EncryptResponse>, Status> {
+                self.admit()?;
+                let req = req.into_inner();
+                Ok(Response::new(EncryptResponse {
+                    ciphertext_b64: encrypt_with_dek(&KEY, &req.plaintext, &req.aad)
+                        .unwrap()
+                        .ciphertext_b64,
+                    dek_id: "fake-dek".into(),
+                }))
+            }
+
+            async fn decrypt(
+                &self,
+                req: Request<DecryptRequest>,
+            ) -> Result<Response<DecryptResponse>, Status> {
+                self.admit()?;
+                self.0.decrypts.fetch_add(1, SeqCst);
+                let req = req.into_inner();
+                let ct = req
+                    .ciphertext_b64
+                    .strip_prefix("fake-dek:")
+                    .ok_or_else(|| Status::not_found("unknown DEK"))?;
+                let plaintext = decrypt_with_dek(&KEY, ct, &req.aad)
+                    .map_err(|_| Status::internal("decryption operation failed"))?;
+                Ok(Response::new(DecryptResponse {
+                    plaintext: plaintext.to_vec(),
+                }))
+            }
+
+            async fn generate_dek(
+                &self,
+                _: Request<GenerateDekRequest>,
+            ) -> Result<Response<GenerateDekResponse>, Status> {
+                Err(Status::unimplemented("fake"))
+            }
+
+            async fn rotate_key(
+                &self,
+                _: Request<RotateKeyRequest>,
+            ) -> Result<Response<RotateKeyResponse>, Status> {
+                Err(Status::unimplemented("fake"))
+            }
+
+            async fn get_key_descriptor(
+                &self,
+                _: Request<GetKeyDescriptorRequest>,
+            ) -> Result<Response<GetKeyDescriptorResponse>, Status> {
+                Err(Status::unimplemented("fake"))
+            }
+        }
+
+        /// Serve a fresh fake on a free port; returns its endpoint and handle.
+        pub async fn serve() -> (String, Arc<Fake>) {
+            let fake = Arc::new(Fake::default());
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let incoming =
+                tonic::transport::server::TcpIncoming::from_listener(listener, true, None).unwrap();
+            tokio::spawn(
+                tonic::transport::Server::builder()
+                    .add_service(CryptoServiceServer::new(Served(fake.clone())))
+                    .serve_with_incoming(incoming),
+            );
+            (format!("http://{addr}"), fake)
+        }
+    }
+
+    /// A seal stops token issuance within [`PRIVATE_KEY_TTL`], with the same
+    /// 503 a cold cache gets, and a key cached within the TTL costs no call to
+    /// the crypto-service. Needs Postgres.
+    #[tokio::test]
+    async fn a_seal_stops_token_issuance_within_the_key_ttl() {
+        use std::sync::atomic::Ordering::SeqCst;
+
+        let Ok(url) = std::env::var("DATABASE_URL") else {
+            return;
+        };
+        let config = wslvault_core::config::DatabaseConfig {
+            url,
+            ..Default::default()
+        };
+        let pool = DbPool::connect(&config)
+            .await
+            .expect("connect to DATABASE_URL");
+        let tenant = Uuid::now_v7();
+        // Cross-tenant, as tenant creation is: its quota trigger writes a
+        // tenant-scoped row before any tenant scope exists.
+        let mut tx = pool
+            .begin_cross_tenant("test: create a tenant")
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO system.tenants (id, slug, display_name, tier, root_key_id)
+             VALUES ($1, $2, 'key cache test', 'shared', 'test')",
+        )
+        .bind(tenant)
+        .bind(format!("key-cache-{tenant}"))
+        .execute(tx.conn())
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+
+        let (endpoint, fake) = fake::serve().await;
+        let keys = SigningKeys::new(pool, CryptoClient::new(&endpoint));
+        let tokens = crate::token::TokenManager::new(b"test-secret-that-is-at-least-32-bytes!!");
+        let tenant = tenant.to_string();
+        let mint = || issue(&tokens, Some(&keys), "sub", &tenant, vec![], 60, false);
+
+        let (token, _) = mint().await.expect("a token while crypto-service serves");
+        assert_eq!(keys.verify(&token).await.unwrap().tenant_id, tenant);
+        let unwraps = fake.decrypts.load(SeqCst);
+        assert_eq!(unwraps, 1, "the new key is unwrapped once");
+        mint().await.expect("a token from the cached key");
+        assert_eq!(
+            fake.decrypts.load(SeqCst),
+            unwraps,
+            "a key cached within the TTL must not cost a call to crypto-service"
+        );
+
+        fake.sealed.store(true, SeqCst);
+        mint()
+            .await
+            .expect("within the TTL the cached key still signs: that is the bound");
+
+        let expired = Instant::now()
+            .checked_sub(PRIVATE_KEY_TTL + Duration::from_secs(1))
+            .unwrap();
+        for (_, at) in keys.cache.write().await.values_mut() {
+            *at = expired;
+        }
+        assert!(
+            matches!(mint().await, Err(IssueError::Unavailable)),
+            "past the TTL a sealed vault must refuse tokens with 503"
+        );
+    }
+
+    /// An expired private key leaves memory even if it is never asked for
+    /// again; a fresh one stays. The sweeper's first pass runs as soon as the
+    /// test yields, so this needs no waiting.
+    #[tokio::test]
+    async fn expired_private_keys_leave_memory() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://unused@127.0.0.1:1/unused")
+            .unwrap();
+        let keys = SigningKeys::new(
+            DbPool::from_pool(pool),
+            CryptoClient::new("http://127.0.0.1:1"),
+        );
+        let now = Instant::now();
+        let expired = now
+            .checked_sub(PRIVATE_KEY_TTL + Duration::from_secs(1))
+            .unwrap();
+        for (kid, at) in [("wslv-expired", expired), ("wslv-fresh", now)] {
+            keys.cache
+                .write()
+                .await
+                .insert(kid.into(), (Arc::new(Zeroizing::new(vec![7; 48])), at));
+        }
+
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let cache = keys.cache.read().await;
+        assert!(
+            !cache.contains_key("wslv-expired"),
+            "an expired key must leave memory"
+        );
+        assert!(cache.contains_key("wslv-fresh"), "a fresh key is kept");
     }
 
     /// A token signed by one tenant's key must not verify under another's.
