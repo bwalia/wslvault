@@ -380,6 +380,8 @@ function scheduleProblem(seconds: number, webhook: string): string {
   }
   if (url.protocol !== 'https:') return 'The webhook must use https.'
   if (url.username || url.password) return 'The webhook must not carry a user name or password.'
+  // '' for https's own port, 443, written out or not.
+  if (url.port) return 'The webhook must use port 443: the vault sends reminders to no other.'
   return ''
 }
 
@@ -414,9 +416,14 @@ function RotationSchedulePanel({ path }: { path: string }) {
   const startEditing = useCallback(() => {
     const seconds = data?.interval_seconds ?? null
     if (seconds) {
-      const inDays = seconds % UNIT_SECONDS.days === 0
-      setUnit(inDays ? 'days' : 'hours')
-      setAmount(String(Math.round(seconds / UNIT_SECONDS[inDays ? 'days' : 'hours'])))
+      const inUnit = (['days', 'hours'] as const).find(u => seconds % UNIT_SECONDS[u] === 0)
+      if (inUnit) {
+        setUnit(inUnit)
+        setAmount(String(seconds / UNIT_SECONDS[inUnit]))
+      } else {
+        // Not a whole number of hours: the note under the field states it exactly.
+        setAmount('')
+      }
     }
     setKeptSeconds(seconds)
     setWebhook(data?.webhook_url ?? '')
@@ -439,7 +446,9 @@ function RotationSchedulePanel({ path }: { path: string }) {
   const onSave = useCallback(() => {
     void save.run(
       async () => {
-        const seconds = keptSeconds ?? Number(amount) * UNIT_SECONDS[unit]
+        // "1.5" hours is refused, not sent as 5400 seconds: NaN fails the check.
+        const n = Number(amount)
+        const seconds = keptSeconds ?? (Number.isInteger(n) ? n * UNIT_SECONDS[unit] : NaN)
         const webhookUrl = webhook.trim()
         const problem = scheduleProblem(seconds, webhookUrl)
         if (problem) throw new Error(problem)
@@ -474,6 +483,10 @@ function RotationSchedulePanel({ path }: { path: string }) {
     const overdue = due !== null && due.getTime() <= Date.now()
     body = (
       <>
+        <p className="text-xs text-ink-muted">
+          A schedule belongs to the region it was set in: another region neither shows it nor
+          sends its reminders.
+        </p>
         {data.interval_seconds !== null ? (
           <dl className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>
@@ -505,8 +518,8 @@ function RotationSchedulePanel({ path }: { path: string }) {
         ) : (
           !editing && (
             <p className="text-sm text-ink-muted">
-              No schedule. Set one and the vault posts a reminder to your webhook whenever this
-              secret is due for rotation.
+              No schedule in this region. Set one and the vault posts a reminder to your webhook
+              whenever this secret is due for rotation.
             </p>
           )
         )}
@@ -542,9 +555,15 @@ function RotationSchedulePanel({ path }: { path: string }) {
                 <option value="days">days</option>
               </select>
             </div>
+            {keptSeconds !== null && keptSeconds % UNIT_SECONDS.hours !== 0 && (
+              <p className="text-xs text-ink-muted">
+                Now every {formatInterval(keptSeconds)}, which is not a whole number of hours. It
+                is kept unless you enter a new interval.
+              </p>
+            )}
             <p className="text-xs text-ink-muted">
-              Between 1 hour and 10 years. A shorter interval brings the next reminder forward; a
-              longer one takes effect from the next rotation.
+              Between 1 hour and 10 years, in whole hours or days. A shorter interval brings the
+              next reminder forward; a longer one takes effect from the next rotation.
             </p>
             <Input
               id="rotation-webhook"
@@ -556,7 +575,7 @@ function RotationSchedulePanel({ path }: { path: string }) {
               placeholder="https://hooks.example.com/rotate"
               value={webhook}
               onChange={e => setWebhook(e.target.value)}
-              hint="HTTPS on a public address. The vault POSTs here when the secret is due. The schedule belongs to this region: another region neither shows it nor sends its reminders."
+              hint="HTTPS on port 443, to a public address. The vault POSTs here when the secret is due."
             />
             <ErrorBanner message={save.error} onDismiss={save.clearError} />
             <div className="flex items-center gap-2">

@@ -94,6 +94,22 @@ describe("SecretsSection", () => {
     ]);
   });
 
+  it("sends a rotation webhook on port 443 only", async () => {
+    const path = "/v1/secret/rotation-schedule/app/db";
+    const { calls, restore: r } = mockFetch([
+      { method: "PUT", path, status: 200, body: { path: "app/db", secret_type: "ROTATION_REQUIRED" } },
+    ]);
+    restore = r;
+
+    const client = new WslVaultClient({ endpoint: ENDPOINT, token: TOKEN, maxRetries: 0 });
+    for (const url of ["https://hooks.example.com:8443/r", "https://[2606:4700::1111]:80/r"]) {
+      await expect(client.secrets.setRotationSchedule("app/db", 3600, url)).rejects.toThrow("443");
+    }
+    expect(calls).toHaveLength(0);
+    await client.secrets.setRotationSchedule("app/db", 3600, "https://hooks.example.com:443/r");
+    expect(calls).toHaveLength(1);
+  });
+
   it("deletes secret versions", async () => {
     const { calls, restore: r } = mockFetch([
       {

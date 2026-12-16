@@ -259,16 +259,28 @@ class SecretsSection extends BaseSection {
   /**
    * Make the secret at *path* due for rotation every *intervalSeconds* (1 hour
    * to 10 years). Once it is due, the vault POSTs a reminder to *webhookUrl*,
-   * which must be https on a public host. A shorter interval brings a pending
-   * reminder forward; a longer one takes effect from the next confirmed rotation.
-   * The schedule belongs to the region it is set in: only that region reminds,
-   * and it is not replicated.
+   * which must be https to a public host on port 443 (another port throws,
+   * without a request). A shorter interval brings a pending reminder forward; a
+   * longer one takes effect from the next confirmed rotation. The schedule
+   * belongs to the region it is set in: only that region reminds, and it is not
+   * replicated.
    */
   async setRotationSchedule(
     path: string,
     intervalSeconds: number,
     webhookUrl: string,
   ): Promise<RotationSchedule> {
+    // `port` is "" for https's own, 443. A URL that does not parse is left to
+    // the server to refuse.
+    let port = "";
+    try {
+      port = new URL(webhookUrl).port;
+    } catch {
+      // the server says why
+    }
+    if (port !== "" && port !== "443") {
+      throw new Error(`webhookUrl names port ${port}: webhooks are sent to 443 only`);
+    }
     return this.client._request<RotationSchedule>(
       "PUT",
       `/v1/secret/rotation-schedule/${encodePath(path)}`,

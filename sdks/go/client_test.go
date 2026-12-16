@@ -507,12 +507,22 @@ func TestSecretsRotationSchedule(t *testing.T) {
 	if _, err := client.Secrets.SetRotationSchedule(ctx, "app/db?pass", time.Hour+time.Millisecond, "https://hooks.example.com/r"); err == nil {
 		t.Error("an interval that is not whole seconds was accepted")
 	}
+	// A webhook on a port but 443: refused, never sent. 443 written out is sent.
+	for _, hook := range []string{"https://hooks.example.com:8443/r", "https://[2606:4700::1111]:80/r"} {
+		if _, err := client.Secrets.SetRotationSchedule(ctx, "app/db?pass", time.Hour, hook); err == nil {
+			t.Errorf("a webhook at %s was accepted", hook)
+		}
+	}
+	if _, err := client.Secrets.SetRotationSchedule(ctx, "app/db?pass", time.Hour, "https://hooks.example.com:443/r"); err != nil {
+		t.Fatalf("SetRotationSchedule on 443: %v", err)
+	}
 
 	const url = "/v1/secret/rotation-schedule/app/db%3Fpass"
 	want := []call{
 		{"PUT", url, map[string]interface{}{"interval_seconds": float64(7776000), "webhook_url": "https://hooks.example.com/r"}},
 		{"GET", url, nil},
 		{"DELETE", url, nil},
+		{"PUT", url, map[string]interface{}{"interval_seconds": float64(3600), "webhook_url": "https://hooks.example.com:443/r"}},
 	}
 	if !reflect.DeepEqual(calls, want) {
 		t.Errorf("calls = %+v\nwant    %+v", calls, want)

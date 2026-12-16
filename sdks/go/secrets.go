@@ -5,6 +5,8 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"net/url"
+	"strconv"
 	"time"
 )
 
@@ -96,13 +98,20 @@ func (s *SecretsClient) GetRotationSchedule(ctx context.Context, path string) (*
 
 // SetRotationSchedule makes the secret at path due for rotation every
 // interval (1 hour to 10 years, whole seconds): once it is due, the vault
-// POSTs a reminder to webhookURL, which must be https on a public host. A
-// shorter interval brings a pending reminder forward; a longer one takes
-// effect from the next confirmed rotation. The schedule belongs to the region
-// it is set in: only that region reminds, and it is not replicated.
+// POSTs a reminder to webhookURL, which must be https to a public host on port
+// 443 (another port is an error, without a request). A shorter interval brings
+// a pending reminder forward; a longer one takes effect from the next confirmed
+// rotation. The schedule belongs to the region it is set in: only that region
+// reminds, and it is not replicated.
 func (s *SecretsClient) SetRotationSchedule(ctx context.Context, path string, interval time.Duration, webhookURL string) (*RotationSchedule, error) {
 	if interval%time.Second != 0 {
 		return nil, fmt.Errorf("wslvault: rotation interval %s is not a whole number of seconds", interval)
+	}
+	// A URL Go cannot parse is left to the server to refuse.
+	if u, err := url.Parse(webhookURL); err == nil && u.Port() != "" {
+		if n, err := strconv.Atoi(u.Port()); err != nil || n != 443 {
+			return nil, fmt.Errorf("wslvault: webhook URL names port %s: webhooks are sent to 443 only", u.Port())
+		}
 	}
 	body := map[string]interface{}{
 		"interval_seconds": int64(interval / time.Second),
