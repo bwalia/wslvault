@@ -171,6 +171,8 @@ secrets:
 # until the token is switched on here: services then send it but still accept
 # calls from pods that have not restarted yet. Switching it on, setting this to
 # true and rotating are in deploy/gitops/README.md, "Internal service token".
+# If the Secret already holds a token added by hand, its pods enforce it
+# today: set true before deploying (the README says how to check).
 internalAuth:
   enforce: false
 

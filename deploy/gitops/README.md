@@ -161,36 +161,42 @@ key of `wslvault-mesh-keys` (`VAULT_INTERNAL_TOKEN`). While it is absent, the
 gRPC ports (crypto `Decrypt` among them) accept anything that can reach them.
 It is per region, not mesh material: gRPC never crosses regions.
 
+**Before the first deploy of a release with `internalAuth`**, check whether a
+region already has a token added by hand:
+
+```bash
+kubectl -n wslvault get secret wslvault-mesh-keys -o jsonpath='{.data.internal-token}' | wc -c
+```
+
+`0` means none, and the region values' `internalAuth.enforce: false` changes
+nothing. Anything else means its pods enforce the token today: set
+`internalAuth.enforce: true` in that region's values first, or the deploy
+switches enforcement off.
+
 Pods read the token only when they start, and a server that has it refuses a
-client that doesn't yet. So it changes in steps, and each step is the same:
+client that doesn't yet. So it changes in steps:
+`./scripts/wslvault-mesh-keys.sh internal-token wslvault <step>`. Each step
+writes the Secret, restarts the deployments that carry the token, and waits
+(up to `INTERNAL_TOKEN_WAIT`, 900 s) until every pod from before it is gone.
+Between two steps every pod, old or new, shares a token that one sends and the
+other accepts; pods two steps apart may not, so a step refuses to start while
+a pod from before the last one remains. `check` says whether one may start.
+Steps also refuse to run out of order, and while any pod runs a release
+without `internalAuth`.
 
-1. Run the step in the region's namespace:
-   `./scripts/wslvault-mesh-keys.sh internal-token wslvault <step>`. It
-   refuses a step out of order, and any step before the region runs a
-   release that has `internalAuth`.
-2. Restart every pod and wait for all of them:
-
-   ```bash
-   kubectl -n wslvault rollout restart deployment
-   for d in $(kubectl -n wslvault get deploy -o name); do
-     kubectl -n wslvault rollout status "$d" --timeout=10m; done
-   ```
-
-3. Only then take the next step. Between two steps every pod, old or new,
-   shares a token that one sends and the other accepts. Skip the wait and an
-   old pod can refuse a new one's calls.
-
-Do the same in `wslvault-b`. The regions don't need to move together.
+If a step stops waiting, it has still written the Secret: find out why the
+rollout is stuck, then run `check` until it passes. Do the same in
+`wslvault-b`. The regions don't need to move together.
 
 **Switching it on** (once per region):
 
-1. `enable`, then restart. `internalAuth.enforce` is `false` in the region
-   values, so services now send the token but still accept calls without it
-   (the script refuses to enable while any deployment enforces).
+1. `enable`. `internalAuth.enforce` is `false` in the region values, so
+   services now send the token but still accept calls without it (the script
+   refuses to enable while any pod enforces).
 2. Check that every call carries it: `wslvault_internal_calls_unverified_total`
    stops rising on the gRPC servers (crypto, identity, policy, lease, audit).
    With Prometheus, `increase(wslvault_internal_calls_unverified_total[30m])`
-   is 0 for each of them once the restart is 30 minutes old. Without it,
+   is 0 for each of them once `enable` is 30 minutes old. Without it,
    port-forward each of those pods' port 9090 and read `/metrics` twice, a
    while apart. A count still rising means something outside this chart calls
    those ports; find it before step 3.
@@ -199,15 +205,30 @@ Do the same in `wslvault-b`. The regions don't need to move together.
 
 **Rotating it:**
 
-1. `rotate-begin`: adds `internal-token-secondary`, a new token that services
-   accept but don't send yet. Restart.
-2. `rotate-swap`: the new token becomes `internal-token` and the old one
+1. `rotate-begin` adds `internal-token-secondary`, a new token that services
+   accept but don't send yet.
+2. `rotate-swap` makes the new token `internal-token` and the old one
    `internal-token-secondary`, so services send the new one and still accept
-   the old. Restart.
-3. `rotate-end`: removes the old token. Restart.
+   the old.
+3. `rotate-end` removes the old token.
 
-A Secret managed by an external secret manager instead of the script follows
-the same steps by changing the same two keys. If nobody can restart pods by
-hand there, set `internalAuth.revision` to a new value with each step, so the
-deploy rolls every pod. A token set in values (`secrets.internalToken`,
-`secrets.internalTokenSecondary`) rolls the pods by itself.
+**If calls are refused:** `stop-enforcing` sets
+`VAULT_INTERNAL_TOKEN_ENFORCE=false` on the token deployments, which then
+accept every call again. Set `internalAuth.enforce: false` in the region values
+too, or the next deploy switches it back on. Never delete `internal-token` to
+switch it off: pods that still hold it refuse the calls of pods that restart
+without it.
+
+**Rolling back** the chart once the region has a token: to v1.0.36 or later
+is safe once `check` passes, since every pod then sends `internal-token`. But
+those releases enforce whenever a token is set, whatever
+`internalAuth.enforce` says, so a caller from outside the chart that step 2
+has not cleared is refused. Before v1.0.36, services send no token at all: run
+`stop-enforcing` and wait for `check` first.
+
+A Secret managed by an external secret manager instead of the script takes the
+same steps in the same order by changing the same two keys. After each change,
+restart the token deployments (or set `internalAuth.revision` to a new value,
+so the deploy rolls them) and wait for every old pod to go before the next. A
+token set in values (`secrets.internalToken`, `secrets.internalTokenSecondary`)
+rolls the pods by itself.

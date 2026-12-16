@@ -129,6 +129,13 @@ jobs:
       - name: Check workspace compiles
         run: cargo check --workspace
 
+      # Offline, against a stub kubectl. The script writes every region's key
+      # Secret: it must not drop keys it does not generate, and must take the
+      # internal-token steps only in order. Here rather than in
+      # gitops-validate.yml, which is disabled.
+      - name: Mesh keys script
+        run: bash scripts/test-mesh-keys-preservation.sh
+
   test:
     name: Test Suite
     runs-on: ubuntu-latest

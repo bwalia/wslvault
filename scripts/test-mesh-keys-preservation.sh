@@ -1,20 +1,19 @@
 #!/usr/bin/env bash
-# Guards two properties of wslvault-mesh-keys.sh:
+# Offline test of wslvault-mesh-keys.sh against a stub kubectl that keeps one
+# namespace's Secret, pods and deployments in a JSON file. No cluster, no
+# credentials.
 #
 # 1. `apply_secret` carries `smtp-password`, `admin-token`, `internal-token`
-#    and `internal-token-secondary` through a re-run. The Secret is written
-#    with `kubectl create secret generic ... | kubectl apply -f -`, which
-#    replaces `data` wholesale. Those keys are per-region config rather than
-#    mesh material, so the script does not generate them — and before they
-#    were carried forward, any re-run of adopt/create/copy-from silently
-#    switched off invitation email and the bootstrap admin token. Dropping an
-#    enforced internal token would stop every internal gRPC call.
-# 2. `internal-token` steps refuse to run out of order, or before the region
-#    runs a release with the enforce switch; `enable` refuses while any
-#    deployment enforces. They patch only the token keys, swapping them in one
-#    patch.
-#
-# Runs offline against a stubbed kubectl. No cluster, no credentials.
+#    and `internal-token-secondary` through a re-run, and stops when it cannot
+#    read them. The Secret is written with `kubectl create secret generic ...
+#    | kubectl apply -f -`, so a key it does not carry is dropped, and dropping
+#    an enforced internal token stops every internal gRPC call.
+# 2. `internal-token` steps refuse to run out of order, while a pod from before
+#    the last step remains, on pods without the enforce switch, and (`enable`)
+#    while a pod enforces. A step writes only the token keys and the pods it
+#    ran beside, only if the Secret has not changed since it was read; checks
+#    what it wrote; restarts only the deployments that carry the token; and
+#    waits for the old pods to go.
 #
 # Usage: scripts/test-mesh-keys-preservation.sh
 set -euo pipefail
@@ -23,118 +22,225 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 TARGET="$SCRIPT_DIR/wslvault-mesh-keys.sh"
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
+export STATE="$TMP/state.json" LOG="$TMP/log"
 
-# Every `get ... jsonpath={.data.<key>}` answers from EXISTING_<KEY> (upper
-# case, - as _); the mesh keys answer fixed values. `get deploy` answers each
-# container's VAULT_INTERNAL_TOKEN_ENFORCE from DEPLOY_ENFORCE.
 mkdir -p "$TMP/bin"
 cat >"$TMP/bin/kubectl" <<'STUB'
-#!/usr/bin/env bash
-args="$*"
-case "$args" in
-  *"create namespace"*) echo "apiVersion: v1"; exit 0 ;;
-  *"apply -f -"*)       cat >/dev/null; exit 0 ;;
-  *"jsonpath={.data.root-key}"*)               printf %s ROOT  | base64; exit 0 ;;
-  *"jsonpath={.data.jwt-secret}"*)             printf %s JWT   | base64; exit 0 ;;
-  *"jsonpath={.data.pki-root-key}"*)           printf %s PKI   | base64; exit 0 ;;
-  *"jsonpath={.data.replication-peer-token}"*) printf %s PEER  | base64; exit 0 ;;
-  *"jsonpath={.data.audit-signing-key}"*)      printf %s AUDIT | base64; exit 0 ;;
-  *"jsonpath={.data."*)
-      key="${args#*jsonpath=\{.data.}"; key="${key%%\}*}"
-      var="EXISTING_$(printf %s "$key" | tr 'a-z-' 'A-Z_')"
-      [ -n "${!var:-}" ] && printf %s "${!var}" | base64 || true; exit 0 ;;
-  *"get secret"*)            exit 0 ;;
-  *"get deploy"*)            printf %s "${DEPLOY_ENFORCE-false false }"; exit 0 ;;
-  *"create secret generic"*) printf '%s\n' "$args" >>"$CAPTURE"; echo "kind: Secret"; exit 0 ;;
-  *"patch secret"*)          printf '%s\n' "$args" >>"$CAPTURE"; exit 0 ;;
-esac
-exit 0
+#!/usr/bin/env python3
+import json, os, re, sys
+
+args = sys.argv[1:]
+line = " ".join(args)
+st = json.load(open(os.environ["STATE"]))
+log = open(os.environ["LOG"], "a")
+
+
+def opt(name):
+    for i, a in enumerate(args):
+        if a == name:
+            return args[i + 1]
+    return ""
+
+
+def save():
+    json.dump(st, open(os.environ["STATE"], "w"))
+
+
+if any(f in line for f in st.get("fail", [])):
+    sys.exit(1)
+sec = st.get("secret")
+if "create namespace" in line:
+    print("apiVersion: v1")
+elif "apply" in args:
+    sys.stdin.read()
+elif "create secret generic" in line:
+    log.write("CREATE " + line + "\n")
+    print("kind: Secret")
+elif "get secret" in line:
+    path = opt("-o")
+    if sec is None:
+        sys.exit(0 if "--ignore-not-found" in args else 1)
+    keys = re.findall(r"\.data\.([a-z-]+)\}", path)
+    if "resourceVersion" in path:
+        out = [sec["rv"], sec["annotations"].get("wslvault.io/internal-token-pods", "")]
+        sys.stdout.write("\n".join(out + [sec["data"].get(k, "") for k in keys]) + "\n")
+        if st.pop("race", False):  # someone else writes right after our read
+            sec["rv"] = str(int(sec["rv"]) + 1)
+            save()
+    elif keys:
+        sys.stdout.write(sec["data"].get(keys[0], ""))
+elif "get pods" in line:
+    if "range" in opt("-o"):
+        for uid, names, enforce in st["pods"]:
+            print(f"{uid} {names} |{enforce}")
+    else:
+        sys.stdout.write(" ".join(p[0] for p in st["pods"]))
+elif "get deploy" in line:
+    for name, token in st["deploys"]:
+        print(f"{name} {'VAULT_INTERNAL_TOKEN' if token else ''}")
+elif "rollout restart" in line:
+    log.write("RESTART " + " ".join(args[args.index("deployment") + 1:]) + "\n")
+    st["pods"] = st["after_restart"]
+    save()
+elif "set env" in line:
+    log.write("SETENV " + line + "\n")
+elif "patch secret" in line:
+    log.write("PATCH " + line + "\n")
+    p = json.loads(opt("-p"))
+    if p.get("metadata", {}).get("resourceVersion") != sec["rv"]:
+        print("Operation cannot be fulfilled: the object has been modified", file=sys.stderr)
+        sys.exit(1)
+    if not st.get("drop_writes"):
+        sec["annotations"].update(p["metadata"].get("annotations", {}))
+        for k, v in p.get("data", {}).items():
+            if v is None:
+                sec["data"].pop(k, None)
+            else:
+                sec["data"][k] = v
+        sec["rv"] = str(int(sec["rv"]) + 1)
+        save()
+else:
+    print("stub kubectl: unhandled: " + line, file=sys.stderr)
+    sys.exit(2)
 STUB
 chmod +x "$TMP/bin/kubectl"
-export CAPTURE="$TMP/cap"
+
+# A healthy region: two token pods not enforcing and one other pod; after a
+# restart, one new token pod. Two token deployments and one other.
+T="VAULT_INTERNAL_TOKEN VAULT_INTERNAL_TOKEN_ENFORCE"
+POD_OK="\"pods\": [[\"o1\", \"$T\", \"false\"], [\"o2\", \"$T\", \"false\"], [\"u1\", \"NEXT_PUBLIC_API\", \"\"]],
+  \"after_restart\": [[\"n1\", \"$T\", \"false\"], [\"u1\", \"NEXT_PUBLIC_API\", \"\"]],
+  \"deploys\": [[\"crypto\", true], [\"identity\", true], [\"ui\", false]]"
+pods() { # pods <enforce> [<uid kept by the restart>]: one token pod
+  printf '"pods": [["o1", "%s", "%s"]], "after_restart": [%s], "deploys": [["crypto", true]]' \
+    "$T" "$1" "${2:+[\"$2\", \"$T\", \"$1\"]}"
+}
+
+state() { # state <json fields...>: "data" holds plain values
+  python3 - "$@" <<'PY'
+import base64, json, os, sys
+f = json.loads("{" + ",".join(sys.argv[1:]) + "}")
+data = {k: base64.b64encode(v.encode()).decode() for k, v in f.pop("data").items()}
+for k in ("root-key", "jwt-secret", "pki-root-key", "replication-peer-token", "audit-signing-key"):
+    data[k] = base64.b64encode(k.upper().encode()).decode()
+f["secret"] = {"rv": "7", "data": data, "annotations": f.pop("annotations", {})}
+json.dump(f, open(os.environ["STATE"], "w"))
+PY
+  : >"$LOG"
+}
+
+run() { # run <args...>: output in $TMP/out
+  PATH="$TMP/bin:$PATH" KUBECONFIG=/dev/null NAMESPACES="target" \
+    INTERNAL_TOKEN_WAIT=3 INTERNAL_TOKEN_POLL=0 bash "$TARGET" "$@" >"$TMP/out" 2>&1
+}
+
+key() { # key <name>: the Secret's value now, decoded; - when absent
+  python3 -c '
+import base64, json, os, sys
+d = json.load(open(os.environ["STATE"]))["secret"]["data"]
+print(base64.b64decode(d[sys.argv[1]]).decode() if sys.argv[1] in d else "-")' "$1"
+}
+pods_note() {
+  python3 -c 'import json, os
+print(json.load(open(os.environ["STATE"]))["secret"]["annotations"].get("wslvault.io/internal-token-pods", ""))'
+}
+literal() { grep -o -- "--from-literal=$1=[^ ]*" "$LOG" | head -1 | cut -d= -f3- || true; }
+patches() { grep -c '^PATCH' "$LOG" || true; }
+hex64() { [[ "$1" =~ ^[0-9a-f]{64}$ ]]; }
 
 fails=0
-ok()   { printf '  ok    %s\n' "$1"; }
-fail() { printf '  FAIL  %s\n        %s\n' "$1" "$2"; fails=$((fails + 1)); }
-
-run() { # run <args...>: the script against the stub, output kept in $TMP/out
-  : >"$CAPTURE"
-  PATH="$TMP/bin:$PATH" NAMESPACES="target" SECRET_NAME="wslvault-mesh-keys" \
-    bash "$TARGET" "$@" >"$TMP/out" 2>&1
-}
-
-literal() { # literal <key>: the value copy-from wrote for <key>
-  grep -o -- "--from-literal=$1=[^ ]*" "$CAPTURE" | head -1 | cut -d= -f3- || true
-}
-
-carried() { # carried <label> <key>=<want>...
-  local label="$1" pair key want got bad=""; shift
-  run copy-from source || true
-  for pair in "$@"; do
-    key="${pair%%=*}"; want="${pair#*=}"; got="$(literal "$key")"
-    [ "$got" = "$want" ] || bad="$bad $key: want '$want' got '$got';"
-  done
-  if [ -z "$bad" ]; then ok "$label"; else fail "$label" "$bad"; fi
+expect() { # expect <label> <condition>
+  if eval "$2"; then
+    printf '  ok    %s\n' "$1"
+  else
+    printf '  FAIL  %s\n        not true: %s\n' "$1" "$2"
+    sed 's/^/        | /' "$TMP/out"
+    fails=$((fails + 1))
+  fi
 }
 
 printf 'apply_secret key preservation\n'
-EXISTING_SMTP_PASSWORD=PRESERVED_PW EXISTING_ADMIN_TOKEN=PRESERVED_TOK \
-EXISTING_INTERNAL_TOKEN=ITOK EXISTING_INTERNAL_TOKEN_SECONDARY=ITOK2 \
-  carried "existing keys survive a re-run" smtp-password=PRESERVED_PW \
-    admin-token=PRESERVED_TOK internal-token=ITOK internal-token-secondary=ITOK2
-SMTP_PASSWORD=ENV_PW VAULT_ADMIN_TOKEN=ENV_TOK \
-  carried "environment seeds a first value" smtp-password=ENV_PW admin-token=ENV_TOK
-EXISTING_SMTP_PASSWORD=OLD_PW SMTP_PASSWORD=NEW_PW \
-  carried "environment overrides what is stored" smtp-password=NEW_PW admin-token=
-carried "absent on both sides stays empty" smtp-password= admin-token= \
-  internal-token= internal-token-secondary=
+state '"data": {"smtp-password": "PW", "admin-token": "TOK", "internal-token": "IT", "internal-token-secondary": "IT2"}' "$POD_OK"
+run copy-from source || true
+expect "existing keys survive a re-run" \
+  '[ "$(literal smtp-password)/$(literal admin-token)/$(literal internal-token)/$(literal internal-token-secondary)" = PW/TOK/IT/IT2 ]'
+state '"data": {"smtp-password": "OLD_PW"}' "$POD_OK"
+SMTP_PASSWORD=NEW_PW VAULT_ADMIN_TOKEN=ENV_TOK run copy-from source || true
+expect "the environment seeds or overrides smtp and admin" \
+  '[ "$(literal smtp-password)/$(literal admin-token)" = NEW_PW/ENV_TOK ]'
+state '"data": {}' "$POD_OK"
+run copy-from source || true
+expect "absent keys stay empty" \
+  'grep -q CREATE "$LOG" && [ "$(literal smtp-password)$(literal admin-token)$(literal internal-token)$(literal internal-token-secondary)" = "" ]'
+state '"data": {"internal-token": "IT"}' "$POD_OK" '"fail": ["resourceVersion"]'
+expect "a failed read stops before writing" '! run copy-from source && ! grep -q CREATE "$LOG"'
 
 printf '\ninternal-token steps\n'
-patch_data() { # the decoded data of the one patch the last run sent
-  [ "$(grep -c 'patch secret' "$CAPTURE")" = 1 ] || { echo "no single patch"; return; }
-  grep -o -- "-p .*" "$CAPTURE" | cut -c4- | python3 -c '
-import base64, json, sys
-d = json.load(sys.stdin)["data"]
-print(" ".join(f"{k}={base64.b64decode(v).decode() if v else None}" for k, v in sorted(d.items())))' \
-    || echo "unreadable patch"
-}
+state '"data": {}' "$POD_OK"
+expect "enable writes a token and the pods it ran beside" \
+  'run internal-token target enable && hex64 "$(key internal-token)" && [ "$(key internal-token-secondary)" = - ] && [ "$(pods_note)" = "o1 o2" ]'
+expect "  restarts only the deployments that carry the token" '[ "$(grep ^RESTART "$LOG")" = "RESTART crypto identity" ]'
+expect "  and waits for the old pods to go" 'grep -q "enable done" "$TMP/out"'
+state '"data": {"internal-token": "OLD"}' "$POD_OK"
+expect "enable refuses to replace a token" '! run internal-token target enable && [ "$(patches)" = 0 ]'
+expect "rotate-begin adds a new secondary" \
+  'run internal-token target rotate-begin && [ "$(key internal-token)" = OLD ] && hex64 "$(key internal-token-secondary)"'
+state '"data": {}' "$POD_OK"
+expect "rotate-begin needs a token" '! run internal-token target rotate-begin && [ "$(patches)" = 0 ]'
+state '"data": {"internal-token": "OLD", "internal-token-secondary": "NEW"}' "$POD_OK"
+expect "rotate-begin refuses a second rotation" '! run internal-token target rotate-begin && [ "$(patches)" = 0 ]'
+expect "rotate-swap swaps in one write" \
+  'run internal-token target rotate-swap && [ "$(key internal-token)/$(key internal-token-secondary)" = NEW/OLD ] && [ "$(patches)" = 1 ]'
+state '"data": {"internal-token": "OLD"}' "$POD_OK"
+expect "rotate-swap needs a secondary" '! run internal-token target rotate-swap && [ "$(patches)" = 0 ]'
+expect "rotate-end needs a secondary" '! run internal-token target rotate-end && [ "$(patches)" = 0 ]'
+state '"data": {"internal-token-secondary": "OLD"}' "$POD_OK"
+expect "rotate-end needs a token" '! run internal-token target rotate-end && [ "$(patches)" = 0 ]'
+expect "enable refuses a secondary without a token" '! run internal-token target enable && [ "$(patches)" = 0 ]'
+state '"data": {"internal-token": "NEW", "internal-token-secondary": "OLD"}' "$POD_OK"
+expect "rotate-end removes the secondary" \
+  'run internal-token target rotate-end && [ "$(key internal-token)/$(key internal-token-secondary)" = NEW/- ]'
+state '"data": {}' "$POD_OK"
+expect "an unknown step is refused" '! run internal-token target rotate && [ "$(patches)" = 0 ]'
 
-step() { # step <label> <step> <want: "refused" or the decoded patch>
-  local label="$1" name="$2" want="$3" got
-  if run internal-token target "$name"; then
-    got="$(patch_data)"
-    # A generated token is 64 hex characters; anything else is passed through.
-    got="$(printf %s "$got" | sed -E 's/=[0-9a-f]{64}( |$)/=<new>\1/g')"
-  else
-    got="refused"
-    [ ! -s "$CAPTURE" ] || got="refused, but patched anyway"
-  fi
-  if [ "$got" = "$want" ]; then ok "$label"; else fail "$label" "want '$want' got '$got'"; fi
-}
-
-step "enable sets a new token" enable "internal-token=<new>"
-EXISTING_INTERNAL_TOKEN=OLD step "enable refuses to replace a token" enable refused
-step "rotate-begin needs a token" rotate-begin refused
-EXISTING_INTERNAL_TOKEN=OLD \
-  step "rotate-begin adds a secondary" rotate-begin "internal-token-secondary=<new>"
-EXISTING_INTERNAL_TOKEN=OLD EXISTING_INTERNAL_TOKEN_SECONDARY=NEW \
-  step "rotate-begin refuses a second rotation" rotate-begin refused
-EXISTING_INTERNAL_TOKEN=OLD step "rotate-swap needs a secondary" rotate-swap refused
-EXISTING_INTERNAL_TOKEN=OLD EXISTING_INTERNAL_TOKEN_SECONDARY=NEW \
-  step "rotate-swap swaps in one patch" rotate-swap \
-    "internal-token=NEW internal-token-secondary=OLD"
-EXISTING_INTERNAL_TOKEN=OLD step "rotate-end needs a secondary" rotate-end refused
-EXISTING_INTERNAL_TOKEN=NEW EXISTING_INTERNAL_TOKEN_SECONDARY=OLD \
-  step "rotate-end removes the secondary" rotate-end "internal-token-secondary=None"
-step "an unknown step is refused" rotate refused
-DEPLOY_ENFORCE="" step "every step needs a release that has the switch" enable refused
-DEPLOY_ENFORCE="" EXISTING_INTERNAL_TOKEN=OLD \
-  step "  rotate-begin too" rotate-begin refused
-DEPLOY_ENFORCE="false true " step "enable refuses while a deployment enforces" enable refused
-DEPLOY_ENFORCE="false flase " step "  and reads a typo as enforcing, as services do" enable refused
-DEPLOY_ENFORCE="0 FALSE " step "  and accepts 0 and FALSE" enable "internal-token=<new>"
-DEPLOY_ENFORCE="true true " EXISTING_INTERNAL_TOKEN=OLD \
-  step "rotation runs while enforcing" rotate-begin "internal-token-secondary=<new>"
+printf '\ninternal-token guards\n'
+state '"data": {"internal-token": "OLD"}' "$POD_OK" '"annotations": {"wslvault.io/internal-token-pods": "gone o2"}'
+expect "a step waits for the pods of the last one" '! run internal-token target rotate-begin && [ "$(patches)" = 0 ]'
+expect "  and so does check" '! run internal-token target check'
+state '"data": {"internal-token": "OLD"}' "$POD_OK" '"annotations": {"wslvault.io/internal-token-pods": "gone1 gone2"}'
+expect "  which passes once they are gone" 'run internal-token target check && grep -q "0 of 2 pod(s) enforce" "$TMP/out"'
+state '"data": {"internal-token": "OLD"}' "\"pods\": [[\"o1\", \"$T\", \"false\"], [\"o2\", \"VAULT_INTERNAL_TOKEN\", \"\"]], \"after_restart\": [], \"deploys\": [[\"crypto\", true]]"
+expect "a pod without the enforce switch stops a step" \
+  '! run internal-token target rotate-begin && grep -q "without internalAuth" "$TMP/out" && [ "$(patches)" = 0 ]'
+for v in true flase '' 'false true'; do
+  state '"data": {}' "$(pods "$v")"
+  expect "enable refuses while a pod enforces ('$v')" '! run internal-token target enable && [ "$(patches)" = 0 ]'
+done
+state '"data": {}' "\"pods\": [[\"o1\", \"$T\", \"0\"], [\"o2\", \"$T\", \"FALSE\"]], \"after_restart\": [], \"deploys\": [[\"crypto\", true]]"
+expect "  and reads 0 and FALSE as off" 'run internal-token target enable'
+state '"data": {"internal-token": "OLD"}' "$(pods true)"
+expect "rotation runs while enforcing" 'run internal-token target rotate-begin'
+state '"data": {}' "$POD_OK" '"fail": [".value}"]'
+expect "a failed pod listing stops a step" '! run internal-token target enable && [ "$(patches)" = 0 ]'
+state '"data": {}' "$POD_OK"
+mkdir -p "$TMP/noopenssl" && printf '#!/bin/sh\nexit 1\n' >"$TMP/noopenssl/openssl" && chmod +x "$TMP/noopenssl/openssl"
+expect "a failed openssl writes nothing" \
+  '! PATH="$TMP/noopenssl:$PATH" run internal-token target enable && [ "$(patches)" = 0 ] && [ "$(key internal-token)" = - ]'
+state '"data": {"internal-token": "OLD"}' "$POD_OK" '"race": true'
+expect "a Secret changed since the read is not overwritten, and nothing restarts" \
+  '! run internal-token target rotate-begin && [ "$(patches)" = 1 ] && [ "$(key internal-token-secondary)" = - ] && ! grep -q ^RESTART "$LOG"'
+state '"data": {"internal-token": "OLD"}' "$POD_OK" '"drop_writes": true'
+expect "a write that did not land stops before the restart" \
+  '! run internal-token target rotate-begin && grep -q "does not hold what was written" "$TMP/out" && ! grep -q ^RESTART "$LOG"'
+state '"data": {"internal-token": "OLD"}' "$(pods true o1)"
+expect "a stuck rollout fails the step once the wait is over, with the step written" \
+  '! run internal-token target rotate-begin && grep -q "still there after" "$TMP/out" && hex64 "$(key internal-token-secondary)"'
+expect "  and the next step refuses" '! run internal-token target rotate-swap && [ "$(patches)" = 1 ]'
+state '"data": {"internal-token": "OLD"}' "$POD_OK"
+expect "stop-enforcing switches off only the token deployments, writing nothing" \
+  'run internal-token target stop-enforcing && grep -q "set env deployment crypto identity VAULT_INTERNAL_TOKEN_ENFORCE=false" "$LOG" && [ "$(patches)" = 0 ]'
+state '"data": {}' '"pods": [], "after_restart": [], "deploys": [["ui", false]]'
+expect "a namespace without token deployments is refused" '! run internal-token target enable'
 
 [ "$fails" -eq 0 ] || { printf '\n%d check(s) failed\n' "$fails"; exit 1; }
 printf '\nall checks passed\n'
