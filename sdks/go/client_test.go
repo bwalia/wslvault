@@ -1235,6 +1235,9 @@ func TestLoginWithAPIKey_MFAChallengeThenLoginWithMFA(t *testing.T) {
 			t.Errorf("%s of the error carries the challenge: %s", verb, s)
 		}
 	}
+	if b, _ := json.Marshal(mfa); strings.Contains(string(b), "ch-1") {
+		t.Errorf("JSON of the error carries the challenge: %s", b)
+	}
 
 	resp, err := client.LoginWithMFA(context.Background(), mfa.Challenge, "123456")
 	if err != nil {

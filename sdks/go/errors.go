@@ -161,8 +161,9 @@ func (e *VaultInvalidPathError) isVaultError() {}
 // code from the key's authenticator app to [Client.LoginWithMFA] within
 // ExpiresInSeconds.
 type VaultMFARequiredError struct {
-	// Challenge identifies the pending login. It is single-use.
-	Challenge string
+	// Challenge identifies the pending login. It is single-use, and kept out
+	// of JSON as GoString keeps it out of %#v.
+	Challenge string `json:"-"`
 	// ExpiresInSeconds is how long the challenge stays valid.
 	ExpiresInSeconds int
 }
