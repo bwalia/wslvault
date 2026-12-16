@@ -449,10 +449,10 @@ async fn write(
     }
     // The deleted-tenant guard the native write runs. KV v2 names no
     // environment, so only that part of the check applies.
-    if let Err(resp) =
+    if let Err((status, Json(refused))) =
         crate::http::validate_secret_environment(&state, &identity.tenant_id, None).await
     {
-        return resp;
+        return vault_error(status, refused.message);
     }
 
     // The map IS the secret: serialise it to JSON and store that as the blob.

@@ -71,9 +71,9 @@ pub struct AppState {
 
 /// JSON-serializable error body returned on every error response.
 #[derive(Debug, Serialize)]
-struct ApiError {
+pub(crate) struct ApiError {
     code: &'static str,
-    message: String,
+    pub(crate) message: String,
 }
 
 /// Normalize tags: trim, lowercase, drop empties, dedupe.
@@ -134,11 +134,14 @@ fn write_labels(
 /// Project tenants (INT/TEST/ACC) cannot write PROD — keep production in a
 /// separate tenancy. When no DB pool is configured (in-memory/dev), the check
 /// is skipped so local tests keep working.
+///
+/// The refusal comes back unrendered so the KV v2 mount can answer in Vault's
+/// `{"errors": [...]}` shape.
 pub(crate) async fn validate_secret_environment(
     state: &AppState,
     tenant_id: &str,
     env: Option<wslvault_core::SecretEnvironment>,
-) -> Result<(), Response> {
+) -> Result<(), (StatusCode, Json<ApiError>)> {
     let Some(pool) = state.tenant_pool.as_ref() else {
         return Ok(());
     };
@@ -151,8 +154,7 @@ pub(crate) async fn validate_secret_environment(
                     code: "invalid_tenant",
                     message: "tenant id is not a valid UUID".into(),
                 }),
-            )
-                .into_response());
+            ));
         }
     };
     let tenant = match wslvault_storage::tenant_store::get_tenant(pool, &tid).await {
@@ -170,8 +172,7 @@ pub(crate) async fn validate_secret_environment(
                         code: "tenant_inactive",
                         message: "this tenant has been deleted".into(),
                     }),
-                )
-                    .into_response());
+                ));
             }
             return Err((
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -179,8 +180,7 @@ pub(crate) async fn validate_secret_environment(
                     code: "tenant_lookup_failed",
                     message: "could not verify tenant environment policy".into(),
                 }),
-            )
-                .into_response());
+            ));
         }
     };
     let Some(env) = env.filter(|e| !tenant.allows_environment(*e)) else {
@@ -205,8 +205,7 @@ pub(crate) async fn validate_secret_environment(
                 allowed.join(", ")
             ),
         }),
-    )
-        .into_response())
+    ))
 }
 
 /// Convert a `VaultError` to an HTTP response with the appropriate status code.
@@ -800,7 +799,7 @@ pub async fn put_secret(
     };
     // Always: this is also the deleted-tenant guard.
     if let Err(resp) = validate_secret_environment(&state, &tenant_id, environment).await {
-        return resp;
+        return resp.into_response();
     }
 
     let aad = format!("{}:{}", tenant_id, normalized_path).into_bytes();
@@ -990,6 +989,10 @@ pub async fn delete_secret(
         );
     }
     let client_ip = extract_client_ip(&headers);
+    // A deleted tenant may not change its secrets.
+    if let Err(resp) = validate_secret_environment(&state, &tenant_id, None).await {
+        return resp.into_response();
+    }
 
     let normalized_path = match normalize_and_validate(&path) {
         Ok(p) => p,
@@ -1126,6 +1129,10 @@ pub async fn destroy_secret(
         );
     }
     let client_ip = extract_client_ip(&headers);
+    // A deleted tenant may not change its secrets.
+    if let Err(resp) = validate_secret_environment(&state, &tenant_id, None).await {
+        return resp.into_response();
+    }
 
     let normalized_path = match normalize_and_validate(&path) {
         Ok(p) => p,
@@ -1603,6 +1610,10 @@ pub async fn initiate_rotation(
         );
     }
     let client_ip = extract_client_ip(&headers);
+    // A deleted tenant may not change its secrets.
+    if let Err(resp) = validate_secret_environment(&state, &tenant_id, None).await {
+        return resp.into_response();
+    }
 
     let normalized_path = match normalize_and_validate(&path) {
         Ok(p) => p,
@@ -1789,6 +1800,10 @@ pub async fn confirm_rotation(
         );
     }
     let client_ip = extract_client_ip(&headers);
+    // A deleted tenant may not change its secrets.
+    if let Err(resp) = validate_secret_environment(&state, &tenant_id, None).await {
+        return resp.into_response();
+    }
 
     let normalized_path = match normalize_and_validate(&path) {
         Ok(p) => p,
@@ -1906,6 +1921,10 @@ pub async fn rollback_secret(
         );
     }
     let client_ip = extract_client_ip(&headers);
+    // A deleted tenant may not change its secrets.
+    if let Err(resp) = validate_secret_environment(&state, &tenant_id, None).await {
+        return resp.into_response();
+    }
 
     let normalized_path = match normalize_and_validate(&path) {
         Ok(p) => p,
@@ -2199,7 +2218,7 @@ mod auth_tests {
 
     /// `VAULT_TRUST_GATEWAY_HEADERS` is process-global; serialise the tests
     /// that depend on its value.
-    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    pub(super) static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     fn test_router() -> Router {
         build_router(
@@ -2432,23 +2451,23 @@ mod label_tests {
 }
 
 #[cfg(test)]
+// Holds the shared env lock across `.await`, as `auth_tests` does.
+#[allow(clippy::await_holding_lock)]
 mod tenant_guard_tests {
-    use axum::http::StatusCode;
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use tower::ServiceExt;
 
-    /// A deleted tenant cannot write, even when the write names no environment:
-    /// the environment check is also the deleted-tenant guard. Needs Postgres.
-    #[tokio::test]
-    async fn a_deleted_tenant_cannot_write_without_naming_an_environment() {
-        let Ok(url) = std::env::var("DATABASE_URL") else {
-            return;
-        };
+    /// A pool and a soft-deleted tenant in it. Needs Postgres.
+    async fn deleted_tenant() -> Option<(wslvault_storage::pool::DbPool, uuid::Uuid)> {
+        let url = std::env::var("DATABASE_URL").ok()?;
         let config = wslvault_core::config::DatabaseConfig {
             url,
             ..Default::default()
         };
-        let Ok(pool) = wslvault_storage::pool::DbPool::connect(&config).await else {
-            return;
-        };
+        let pool = wslvault_storage::pool::DbPool::connect(&config)
+            .await
+            .expect("connect");
         let tenant = uuid::Uuid::now_v7();
         sqlx::query(
             "INSERT INTO system.tenants
@@ -2462,7 +2481,16 @@ mod tenant_guard_tests {
         .execute(pool.inner())
         .await
         .unwrap();
+        Some((pool, tenant))
+    }
 
+    /// A deleted tenant cannot write, even when the write names no environment:
+    /// the environment check is also the deleted-tenant guard.
+    #[tokio::test]
+    async fn a_deleted_tenant_cannot_write_without_naming_an_environment() {
+        let Some((pool, tenant)) = deleted_tenant().await else {
+            return;
+        };
         let unused = "http://127.0.0.1:1".to_string();
         let state = super::AppState {
             store: crate::kv_store::KvStore::new(),
@@ -2475,6 +2503,52 @@ mod tenant_guard_tests {
         let refused = super::validate_secret_environment(&state, &tenant.to_string(), None)
             .await
             .unwrap_err();
-        assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+        assert_eq!(refused.0, StatusCode::FORBIDDEN);
+    }
+
+    /// A deleted tenant's still-valid token cannot change its secrets through
+    /// the routes that skipped the guard: rotate then confirm wrote a new
+    /// current version. The guard runs before the policy check, so the
+    /// unreachable policy-engine here would answer 503 without it.
+    #[tokio::test]
+    async fn a_deleted_tenant_cannot_rotate_roll_back_or_delete() {
+        let Some((pool, tenant)) = deleted_tenant().await else {
+            return;
+        };
+        let _g = super::auth_tests::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        std::env::set_var("VAULT_TRUST_GATEWAY_HEADERS", "true");
+        let unused = "http://127.0.0.1:1".to_string();
+        let mut answers = Vec::new();
+        for (uri, body) in [
+            ("/v1/secret/rotate/a/b", r#"{"data":"eA=="}"#),
+            ("/v1/secret/confirm/a/b", r#"{"rotation_id":"r"}"#),
+            ("/v1/secret/rollback/a/b", r#"{"target_version":1}"#),
+            ("/v1/secret/delete/a/b", "{}"),
+            ("/v1/secret/destroy/a/b", "{}"),
+        ] {
+            let router = super::build_router(
+                crate::kv_store::KvStore::new(),
+                unused.clone(),
+                crate::audit_client::AuditClient::new(unused.clone()),
+                crate::policy_client::PolicyClient::new(unused.clone()),
+                crate::lease_client::LeaseClient::new(unused.clone()),
+                Some(pool.clone()),
+            );
+            let req = Request::builder()
+                .uri(uri)
+                .method("POST")
+                .header("x-tenant-id", tenant.to_string())
+                .header("x-policies", "default")
+                .header("content-type", "application/json")
+                .body(Body::from(body))
+                .unwrap();
+            answers.push((uri, router.oneshot(req).await.unwrap().status()));
+        }
+        std::env::remove_var("VAULT_TRUST_GATEWAY_HEADERS");
+        for (uri, status) in answers {
+            assert_eq!(status, StatusCode::FORBIDDEN, "{uri}");
+        }
     }
 }

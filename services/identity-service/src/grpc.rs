@@ -145,14 +145,13 @@ impl IdentityServiceImpl {
             false,
         )
         .await
+        // `issue` has logged the detail; the caller gets none of it.
         .map_err(|e| match e {
             crate::signing_keys::IssueError::TenantInactive => {
-                Status::permission_denied("tenant is not active")
+                Status::permission_denied(e.to_string())
             }
-            crate::signing_keys::IssueError::Failed(e) => {
-                error!(error = %e, "token issuance failed");
-                Status::internal(format!("token issuance failed: {e}"))
-            }
+            crate::signing_keys::IssueError::Unavailable => Status::unavailable(e.to_string()),
+            crate::signing_keys::IssueError::Failed => Status::internal(e.to_string()),
         })
     }
 

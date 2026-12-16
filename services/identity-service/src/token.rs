@@ -61,6 +61,9 @@ pub struct TokenManager {
     issuer: String,
     /// Audience stamped into every issued token's `aud` claim.
     audience: String,
+    /// Where tenants live, when they do: lets the legacy HS256 path refuse a
+    /// deleted tenant as the signing-key path does.
+    pub(crate) tenant_pool: Option<wslvault_storage::pool::DbPool>,
 }
 
 impl TokenManager {
@@ -94,6 +97,7 @@ impl TokenManager {
             validation,
             issuer: issuer.to_string(),
             audience: audience.to_string(),
+            tenant_pool: None,
         }
     }
 

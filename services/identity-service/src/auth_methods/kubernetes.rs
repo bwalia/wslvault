@@ -100,11 +100,9 @@ pub enum KubernetesError {
     #[error("JWKS fetch failed: {0}")]
     JwksFetch(String),
 
-    #[error("token issuance failed: {0}")]
-    TokenIssuance(String),
-
-    #[error("tenant is not active")]
-    TenantInactive,
+    /// The detail is in the log, not the response.
+    #[error("{0}")]
+    TokenIssuance(crate::signing_keys::IssueError),
 }
 
 impl KubernetesError {
@@ -116,8 +114,7 @@ impl KubernetesError {
             KubernetesError::UnboundServiceAccount { .. } => StatusCode::FORBIDDEN,
             KubernetesError::JwtValidation(_) => StatusCode::UNAUTHORIZED,
             KubernetesError::JwksFetch(_) => StatusCode::BAD_GATEWAY,
-            KubernetesError::TokenIssuance(_) => StatusCode::INTERNAL_SERVER_ERROR,
-            KubernetesError::TenantInactive => StatusCode::FORBIDDEN,
+            KubernetesError::TokenIssuance(e) => e.status(),
         }
     }
 
@@ -129,8 +126,7 @@ impl KubernetesError {
             KubernetesError::UnboundServiceAccount { .. } => "unbound_service_account",
             KubernetesError::JwtValidation(_) => "jwt_validation_failed",
             KubernetesError::JwksFetch(_) => "jwks_fetch_failed",
-            KubernetesError::TokenIssuance(_) => "token_issuance_failed",
-            KubernetesError::TenantInactive => "tenant_inactive",
+            KubernetesError::TokenIssuance(e) => e.code(),
         }
     }
 }
@@ -909,13 +905,7 @@ pub async fn handle_kubernetes_login(
                     )
                         .into_response()
                 }
-                Err(crate::signing_keys::IssueError::TenantInactive) => {
-                    KubernetesError::TenantInactive.into_response()
-                }
-                Err(e) => {
-                    let err = KubernetesError::TokenIssuance(e.to_string());
-                    err.into_response()
-                }
+                Err(e) => KubernetesError::TokenIssuance(e).into_response(),
             }
         }
         Err(err) => {

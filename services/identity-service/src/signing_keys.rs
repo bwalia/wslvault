@@ -34,7 +34,7 @@ use jsonwebtoken::{
 use ring::signature::{Ed25519KeyPair, KeyPair};
 use serde::Serialize;
 use tokio::sync::RwLock;
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
@@ -325,24 +325,46 @@ impl SigningKeys {
 /// model instead of carving an exception through it.
 const SYSTEM_WRAP_TENANT: &str = "00000000-0000-0000-0000-000000000000";
 
-/// Why [`issue`] refused to mint a token.
-#[derive(Debug)]
+/// Why [`issue`] refused to mint a token. None carries detail: [`issue`]
+/// logs it, and a login's response must not repeat it.
+#[derive(Debug, thiserror::Error)]
 pub enum IssueError {
     /// The token's tenant does not exist or has been deleted. Each login path
     /// answers this as it answers any other credential for no live tenant,
     /// never as a server error.
+    #[error("tenant is not active")]
     TenantInactive,
-    /// Anything else: a key that would not load, the crypto-service, the database.
-    Failed(String),
+    /// The tenant could not be looked up: the database is unreachable.
+    #[error("token issuance is temporarily unavailable")]
+    Unavailable,
+    /// Anything else: a key that would not load, the crypto-service.
+    #[error("token issuance failed")]
+    Failed,
 }
 
-impl std::fmt::Display for IssueError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl IssueError {
+    pub fn status(&self) -> axum::http::StatusCode {
+        use axum::http::StatusCode;
         match self {
-            IssueError::TenantInactive => f.write_str("tenant is not active"),
-            IssueError::Failed(reason) => f.write_str(reason),
+            IssueError::TenantInactive => StatusCode::FORBIDDEN,
+            IssueError::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
+            IssueError::Failed => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
+
+    pub fn code(&self) -> &'static str {
+        match self {
+            IssueError::TenantInactive => "tenant_inactive",
+            IssueError::Unavailable => "service_unavailable",
+            IssueError::Failed => "token_issuance_failed",
+        }
+    }
+}
+
+/// Log why issuance failed; the caller sees only [`IssueError::Failed`].
+fn failed(detail: impl std::fmt::Display) -> IssueError {
+    error!(error = %detail, "token issuance failed");
+    IssueError::Failed
 }
 
 /// Sign a session token. Every login method mints through here.
@@ -357,7 +379,8 @@ impl std::fmt::Display for IssueError {
 /// policy on it. This refuses to mint them too, rather than hand out a token
 /// nothing will accept.
 ///
-/// A deleted tenant gets no token from any login method. API keys are already
+/// A deleted tenant gets no token from any login method, under either scheme,
+/// whenever tenants live in a database (`DATABASE_URL`). API keys are already
 /// filtered at lookup; Kubernetes, LDAP, OIDC, device flow, mTLS and the cloud
 /// logins hold their tenant in configuration, so this is the one place they
 /// all pass through.
@@ -370,46 +393,49 @@ pub async fn issue(
     ttl_seconds: i64,
     superuser: bool,
 ) -> Result<(String, chrono::DateTime<chrono::Utc>), IssueError> {
+    // Under either scheme, wherever tenants live in a database. First:
+    // `signer_for` would otherwise mint a deleted tenant a key.
+    if let Some(pool) = keys.map(|k| &k.pool).or(token_manager.tenant_pool.as_ref()) {
+        // No live tenant has an id that is not a UUID.
+        let tenant = Uuid::parse_str(tenant_id).map_err(|_| IssueError::TenantInactive)?;
+        match tenant_store::get_tenant(pool, &TenantId(tenant)).await {
+            Ok(_) => {}
+            Err(VaultError::TenantNotFound { .. }) => return Err(IssueError::TenantInactive),
+            Err(e @ VaultError::Database { .. }) => {
+                error!(error = %e, %tenant_id, "tenant lookup failed during token issuance");
+                return Err(IssueError::Unavailable);
+            }
+            Err(e) => return Err(failed(e)),
+        }
+    }
+
     let Some(keys) = keys else {
         if superuser {
-            return Err(IssueError::Failed(
-                "per-tenant signing keys are required to issue a superuser token".to_string(),
+            return Err(failed(
+                "per-tenant signing keys are required to issue a superuser token",
             ));
         }
         let admin = wslvault_core::auth::admin_policy_name();
         if policies.contains(&admin) {
-            return Err(IssueError::Failed(format!(
+            return Err(failed(format!(
                 "per-tenant signing keys are required to issue a token carrying the \
                  '{admin}' policy"
             )));
         }
-        // ponytail: no tenant check on this legacy path; it has no database
-        // handle, and signing keys (on in Helm) need the database anyway.
         warn!(
             "issuing a legacy HS256 token: per-tenant signing keys are not configured, \
              so any service holding VAULT_JWT_SECRET can forge it"
         );
         return token_manager
             .issue_token(subject, tenant_id, policies, ttl_seconds)
-            .map_err(|e| IssueError::Failed(e.to_string()));
+            .map_err(failed);
     };
 
-    let tenant = Uuid::parse_str(tenant_id)
-        .map_err(|e| IssueError::Failed(format!("tenant_id is not a UUID: {e}")))?;
-    // Before `signer_for`, which would otherwise mint a deleted tenant a key.
-    match tenant_store::get_tenant(&keys.pool, &TenantId(tenant)).await {
-        Ok(_) => {}
-        Err(VaultError::TenantNotFound { .. }) => return Err(IssueError::TenantInactive),
-        Err(e) => return Err(IssueError::Failed(e.to_string())),
-    }
-
+    let tenant = Uuid::parse_str(tenant_id).map_err(failed)?;
     // Superuser tokens are signed by the system key rather than any tenant's,
     // so no tenant key can mint cross-tenant authority.
     let key_tenant = (!superuser).then_some(tenant);
-    let signer = keys
-        .signer_for(key_tenant.as_ref())
-        .await
-        .map_err(IssueError::Failed)?;
+    let signer = keys.signer_for(key_tenant.as_ref()).await.map_err(failed)?;
     token_manager
         .issue_token_with_key(
             subject,
@@ -420,7 +446,7 @@ pub async fn issue(
             SigningKeys::header(&signer.kid),
             superuser,
         )
-        .map_err(|e| IssueError::Failed(e.to_string()))
+        .map_err(failed)
 }
 
 /// Verify a token this service issued, under whichever scheme signed it.
@@ -539,10 +565,7 @@ mod tests {
             mint(deleted, true).await,
             Err(IssueError::TenantInactive)
         ));
-        assert!(matches!(
-            mint(live, false).await,
-            Err(IssueError::Failed(_))
-        ));
+        assert!(matches!(mint(live, false).await, Err(IssueError::Failed)));
         assert!(
             signing_key_store::active_for_tenant(&keys.pool, &deleted)
                 .await
@@ -550,6 +573,23 @@ mod tests {
                 .is_none(),
             "no signing key is minted for a deleted tenant"
         );
+
+        // The legacy HS256 path checks too, given the database.
+        let mut legacy = tokens.clone();
+        legacy.tenant_pool = Some(keys.pool.clone());
+        let hs256 = |tenant: Uuid| {
+            let legacy = legacy.clone();
+            async move { issue(&legacy, None, "sub", &tenant.to_string(), vec![], 60, false).await }
+        };
+        assert!(matches!(
+            hs256(deleted).await,
+            Err(IssueError::TenantInactive)
+        ));
+        assert!(hs256(live).await.is_ok());
+
+        // An unreachable database is a 503, not a 500 or a refusal.
+        keys.pool.inner().close().await;
+        assert!(matches!(hs256(live).await, Err(IssueError::Unavailable)));
     }
 
     /// A token signed by one tenant's key must not verify under another's.

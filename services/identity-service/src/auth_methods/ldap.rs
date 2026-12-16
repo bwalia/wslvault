@@ -82,8 +82,9 @@ pub enum LdapError {
     #[error("no tenant could be resolved for the authenticated user")]
     NoTenantResolved,
 
-    #[error("token issuance failed: {0}")]
-    TokenIssuance(String),
+    /// The detail is in the log, not the response.
+    #[error("{0}")]
+    TokenIssuance(crate::signing_keys::IssueError),
 }
 
 impl LdapError {
@@ -94,7 +95,7 @@ impl LdapError {
             LdapError::ConnectionError(_) => StatusCode::BAD_GATEWAY,
             LdapError::SearchError(_) => StatusCode::BAD_GATEWAY,
             LdapError::NoTenantResolved => StatusCode::FORBIDDEN,
-            LdapError::TokenIssuance(_) => StatusCode::INTERNAL_SERVER_ERROR,
+            LdapError::TokenIssuance(e) => e.status(),
         }
     }
 
@@ -105,7 +106,7 @@ impl LdapError {
             LdapError::ConnectionError(_) => "ldap_connection_error",
             LdapError::SearchError(_) => "ldap_search_error",
             LdapError::NoTenantResolved => "no_tenant_resolved",
-            LdapError::TokenIssuance(_) => "token_issuance_failed",
+            LdapError::TokenIssuance(e) => e.code(),
         }
     }
 }
@@ -568,10 +569,7 @@ pub async fn handle_ldap_login(
                 Err(crate::signing_keys::IssueError::TenantInactive) => {
                     LdapError::NoTenantResolved.into_response()
                 }
-                Err(e) => {
-                    let err = LdapError::TokenIssuance(e.to_string());
-                    err.into_response()
-                }
+                Err(e) => LdapError::TokenIssuance(e).into_response(),
             }
         }
         Err(err) => {
