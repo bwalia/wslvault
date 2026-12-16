@@ -177,7 +177,7 @@ impl IdentityServiceImpl {
         &self,
         request: &Request<T>,
         tenant_id: &str,
-    ) -> Result<(), Status> {
+    ) -> Result<crate::api_keys::AdminIdentity, Status> {
         let auth = self.admin_auth.as_ref().ok_or_else(|| {
             Status::unavailable("service-account administration is not configured")
         })?;
@@ -192,11 +192,11 @@ impl IdentityServiceImpl {
                     Status::permission_denied("the administrator policy is required")
                 }
             })?;
-        match identity.tenant_id {
+        match &identity.tenant_id {
             Some(own) if own != tenant_id => Err(Status::permission_denied(
                 "an administrator token may only manage its own tenant",
             )),
-            _ => Ok(()),
+            _ => Ok(identity),
         }
     }
 
@@ -707,7 +707,8 @@ impl IdentityService for IdentityServiceImpl {
         &self,
         request: Request<CreateServiceAccountRequest>,
     ) -> Result<Response<CreateServiceAccountResponse>, Status> {
-        self.authorize_admin(&request, &request.get_ref().tenant_id)
+        let admin = self
+            .authorize_admin(&request, &request.get_ref().tenant_id)
             .await?;
         let req = request.into_inner();
 
@@ -748,7 +749,12 @@ impl IdentityService for IdentityServiceImpl {
         // Issue first: a refused token must not leave a principal behind, and
         // a token that is never returned to anyone is harmless.
         let (token, _expires_at) = self
-            .issue(&principal_id, &req.tenant_id, req.policies, ttl_seconds)
+            .issue(
+                &principal_id,
+                &req.tenant_id,
+                req.policies.clone(),
+                ttl_seconds,
+            )
             .await?;
 
         self.store
@@ -768,6 +774,9 @@ impl IdentityService for IdentityServiceImpl {
             principal_id = %principal_id,
             tenant_id = %req.tenant_id,
             name = %req.name,
+            created_by = %admin.principal_id,
+            ttl_seconds,
+            policies = ?req.policies,
             "service account created"
         );
 

@@ -183,15 +183,26 @@ Route fields:
 
 - **Required:** `upstream`, `allowed_policies`, `secret_path` and
   `inject_header`.
-- **Optional:** `hosts`, `allowed_principals` (a trailing `*` is a prefix
-  match). A Kubernetes login is `k8s:<namespace>:<serviceaccount>`. A
-  pattern without `k8s:` also matches it, and the `ns:sa` tokens issued before
-  the prefix; a `k8s:` pattern matches Kubernetes logins only, so move to it an
-  hour after identity-service runs the prefix. Also `secret_key`,
+- **Optional:** `hosts`, `allowed_principals` (see below), `secret_key`,
   `inject_format` (default `{secret}`, e.g. `Bearer {secret}`),
   `allowed_methods`, `allowed_path_prefixes` and `strip_headers`.
 - **Validation:** unknown fields, an empty `allowed_policies` and a non-https
   upstream all fail startup.
+
+`allowed_principals` lists patterns; a trailing `*` is a prefix match, and an
+empty list allows every principal. A Kubernetes login is
+`k8s:<namespace>:<serviceaccount>`; before that prefix it was
+`<namespace>:<serviceaccount>`. A pattern is matched like this:
+
+| Pattern | Principal | Compared against |
+|---|---|---|
+| starts with `k8s:`, `aws:`, `azure:`, `mtls:` or `oidc:` | any | the full principal |
+| anything else | `k8s:<ns>:<sa>` | `<ns>:<sa>` only |
+| anything else | any other | the full principal |
+
+So `agents:*` keeps matching Kubernetes logins in namespace `agents`, in both
+forms, and `azure:*` never matches a namespace named `azure`. `k8s:*` is
+every Kubernetes login. Write new routes as `k8s:<ns>:<sa>`.
 
 ## 6. Known limits
 
