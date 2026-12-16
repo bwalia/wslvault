@@ -27,6 +27,7 @@
 //! | `ROTATION_WEBHOOK_MAX_RETRIES` | 3 | Maximum webhook delivery attempts |
 //! | `ROTATION_RENOTIFY_SECS` | 86400 | Remind again after this long if nothing was rotated (sweep interval .. 10 years) |
 
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -35,6 +36,7 @@ use serde::Serialize;
 use sqlx::PgPool;
 use tracing::{debug, error, info, warn};
 use wslvault_cluster::leader::LeaderElector;
+use wslvault_core::webhook::{check_webhook_url, is_public};
 use wslvault_storage::tenant_scope::ScopedTx;
 
 use crate::rotation_metrics::{
@@ -176,10 +178,7 @@ fn spawn_rotation_sweep(
         );
 
         // Build an HTTP client once; reuse across iterations.
-        let http_client = match reqwest::Client::builder()
-            .timeout(Duration::from_secs(config.webhook_timeout_secs))
-            .build()
-        {
+        let http_client = match webhook_client(Duration::from_secs(config.webhook_timeout_secs)) {
             Ok(c) => c,
             Err(e) => {
                 error!(error = %e, "failed to build reqwest client; rotation sweep disabled");
@@ -385,16 +384,75 @@ async fn run_rotation_sweep(pool: &PgPool, http_client: &reqwest::Client, config
 // Webhook delivery with retry + exponential back-off
 // ---------------------------------------------------------------------------
 
+/// The client webhooks are sent with. A tenant chooses the URL, and this
+/// service sends from inside the cluster, so it reaches only public
+/// addresses (see `wslvault_core::webhook`):
+/// - every name is resolved by [`PublicOnly`], which refuses it if any of its
+///   addresses is not public, and the connection goes to an address it
+///   checked: a name that resolves elsewhere a moment later (DNS rebinding)
+///   cannot move it;
+/// - no redirects, which could lead anywhere;
+/// - no proxy, which would resolve the name itself, unchecked.
+///
+/// A literal address never reaches the resolver: `dispatch_webhook_with_retry`
+/// checks it first.
+fn webhook_client(timeout: Duration) -> reqwest::Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .timeout(timeout)
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .dns_resolver(Arc::new(PublicOnly))
+        .build()
+}
+
+/// Resolves a name only to public addresses: one that has any other address
+/// is refused outright.
+struct PublicOnly;
+
+impl reqwest::dns::Resolve for PublicOnly {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let name = name.as_str().to_string();
+        Box::pin(async move {
+            // Port 0: the connection takes the URL's.
+            let addrs: Vec<SocketAddr> =
+                tokio::net::lookup_host((name.as_str(), 0)).await?.collect();
+            only_public(&name, &addrs)?;
+            let addrs: reqwest::dns::Addrs = Box::new(addrs.into_iter());
+            Ok(addrs)
+        })
+    }
+}
+
+/// Refuse `name` if any address it resolves to is not public: a name that
+/// mixes one in is not one a tenant's webhook should have.
+fn only_public(name: &str, addrs: &[SocketAddr]) -> Result<(), String> {
+    match addrs.iter().find(|a| !is_public(a.ip())) {
+        Some(bad) => Err(format!(
+            "{name} resolves to {}, which is not a public address",
+            bad.ip()
+        )),
+        None => Ok(()),
+    }
+}
+
 /// POST `payload` to `url` with up to `max_retries` attempts.
 ///
 /// Uses exponential back-off: 1 s → 2 s → 4 s … (capped internally by the
 /// client timeout on each attempt). Returns `true` if any attempt succeeded.
+///
+/// A URL that is not https, carries a user name or password, or names an
+/// address that is not public is refused without a call: it was set before
+/// secret-engine checked it, or by hand.
 async fn dispatch_webhook_with_retry(
     client: &reqwest::Client,
     url: &str,
     payload: &WebhookPayload,
     max_retries: u32,
 ) -> bool {
+    if let Err(reason) = check_webhook_url(url) {
+        warn!(url, reason, "refusing to send a rotation webhook");
+        return false;
+    }
     let mut delay_secs: u64 = 1;
 
     for attempt in 1..=max_retries.max(1) {
@@ -850,10 +908,67 @@ mod tests {
             triggered_at: Utc::now().to_rfc3339(),
         };
 
-        // max_retries = 0 → treated as 1 attempt via .max(1); must not hang
+        // max_retries = 0 → treated as 1 attempt via .max(1); must not hang.
+        // An https URL, which passes the URL check: the attempt fails on the
+        // address, as a plain client's would on the refused connection.
         let result =
-            dispatch_webhook_with_retry(&client, "http://127.0.0.1:19999", &payload, 0).await;
-        // Connection refused → false (no success)
+            dispatch_webhook_with_retry(&client, "https://localhost:19999", &payload, 0).await;
         assert!(!result, "expected false when all delivery attempts fail");
+    }
+
+    /// A webhook never reaches an address that is not public: not one named
+    /// literally, nor a name that resolves to one (localhost), nor over plain
+    /// http. A server listening there gets no connection.
+    #[tokio::test]
+    async fn a_webhook_reaches_only_public_addresses() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let client = webhook_client(Duration::from_secs(2)).unwrap();
+        let payload = WebhookPayload {
+            tenant_id: "test".to_string(),
+            path: "test/path".to_string(),
+            secret_type: "ROTATION_REQUIRED".to_string(),
+            rotation_due_at: Utc::now().to_rfc3339(),
+            triggered_at: Utc::now().to_rfc3339(),
+        };
+        for url in [
+            format!("https://127.0.0.1:{port}/hook"),
+            format!("https://localhost:{port}/hook"),
+            format!("http://127.0.0.1:{port}/hook"),
+        ] {
+            assert!(
+                !dispatch_webhook_with_retry(&client, &url, &payload, 1).await,
+                "{url}"
+            );
+        }
+        let connected = tokio::time::timeout(Duration::from_millis(200), listener.accept()).await;
+        assert!(connected.is_err(), "a webhook connected to 127.0.0.1");
+
+        let refused = reqwest::dns::Resolve::resolve(&PublicOnly, "localhost".parse().unwrap())
+            .await
+            .err()
+            .expect("localhost must not resolve");
+        assert!(
+            refused.to_string().contains("not a public address"),
+            "{refused}"
+        );
+    }
+
+    /// One address that is not public refuses the name, whatever else it has.
+    #[test]
+    fn a_name_with_any_private_address_is_refused() {
+        let addrs = |ips: &[&str]| -> Vec<SocketAddr> {
+            ips.iter()
+                .map(|ip| SocketAddr::new(ip.parse().unwrap(), 0))
+                .collect()
+        };
+        assert!(only_public("a", &addrs(&["8.8.8.8", "2606:4700::1111"])).is_ok());
+        for mixed in [
+            ["8.8.8.8", "127.0.0.1"],
+            ["10.0.0.1", "8.8.8.8"],
+            ["8.8.8.8", "fd00:ec2::254"],
+        ] {
+            assert!(only_public("a", &addrs(&mixed)).is_err(), "{mixed:?}");
+        }
     }
 }

@@ -624,6 +624,96 @@ pub async fn rollback_secret(
     Ok(row.get::<i32, _>("new_version") as u32)
 }
 
+/// Set a secret's rotation schedule (`Some((interval_secs, webhook_url))`) or
+/// clear it (`None`). The lease-manager's sweep POSTs a reminder to the
+/// webhook once `next_rotation_at` passes; a confirmed rotation moves
+/// `next_rotation_at` to an interval after it (047).
+///
+/// Setting makes the secret ROTATION_REQUIRED, due one interval from now, or
+/// when it is already due if that is sooner: changing the interval or the
+/// webhook never postpones a reminder, nor silences an overdue one. A longer
+/// interval takes effect from the next confirmed rotation.
+///
+/// Clearing makes a ROTATION_REQUIRED secret STALE_TTL, the default type and
+/// the only other type a schedule can be set on, and leaves any other secret
+/// alone. An EPHEMERAL secret expires rather than rotates: it takes no
+/// schedule, and so never loses its type to one.
+///
+/// Neither moves `updated_at`, which 046 moves only with `current_version`
+/// and replication orders writes by. Neither is announced to peers: the
+/// schedule is this region's, and its lease-manager is the one that reminds.
+pub async fn set_rotation_schedule(
+    conn: &mut PgConnection,
+    tenant_id: &TenantId,
+    path: &str,
+    schedule: Option<(i32, &str)>,
+) -> Result<(), VaultError> {
+    let db_err = |e: sqlx::Error| VaultError::Database {
+        reason: e.to_string(),
+    };
+    // The secret's lock, as every write takes it: a confirm in flight moves
+    // next_rotation_at first, or after this.
+    let secret_type: String = sqlx::query_scalar(
+        "SELECT secret_type FROM shared.secrets
+         WHERE tenant_id = $1 AND path = $2 FOR NO KEY UPDATE",
+    )
+    .bind(tenant_id.as_uuid())
+    .bind(path)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(db_err)?
+    .ok_or_else(|| VaultError::SecretNotFound {
+        path: path.to_string(),
+        version: None,
+    })?;
+
+    let update = match schedule {
+        Some(_) if secret_type == "EPHEMERAL" => {
+            return Err(VaultError::InvalidOperation {
+                reason: format!(
+                    "secret {path} is EPHEMERAL: it expires rather than rotates, \
+                     so it takes no rotation schedule"
+                ),
+            })
+        }
+        None if secret_type != "ROTATION_REQUIRED" => return Ok(()),
+        // LEAST skips a NULL: no schedule yet, or one with no due date.
+        Some(_) => {
+            "UPDATE shared.secrets
+             SET secret_type = 'ROTATION_REQUIRED',
+                 rotation_interval_seconds = $3,
+                 webhook_url = $4,
+                 next_rotation_at = LEAST(
+                     CASE WHEN secret_type = 'ROTATION_REQUIRED' THEN next_rotation_at END,
+                     now() + $3 * INTERVAL '1 second')
+             WHERE tenant_id = $1 AND path = $2"
+        }
+        None => {
+            "UPDATE shared.secrets
+             SET secret_type = 'STALE_TTL',
+                 rotation_interval_seconds = NULL,
+                 webhook_url = NULL,
+                 next_rotation_at = NULL
+             WHERE tenant_id = $1 AND path = $2"
+        }
+    };
+    let mut query = sqlx::query(update).bind(tenant_id.as_uuid()).bind(path);
+    if let Some((interval_secs, webhook_url)) = schedule {
+        query = query.bind(interval_secs).bind(webhook_url);
+    }
+    let updated = query
+        .execute(&mut *conn)
+        .await
+        .map_err(db_err)?
+        .rows_affected();
+    if updated != 1 {
+        return Err(VaultError::Database {
+            reason: format!("setting the rotation schedule of {path} updated {updated} rows"),
+        });
+    }
+    Ok(())
+}
+
 /// The write, rollback or new rotation was refused because a rotation of the
 /// secret is still pending: SQLSTATE 55000 with a DETAIL of `{"expires_at"}`,
 /// raised by `shared.vault_settle_rotations` (migration 047).
@@ -751,6 +841,8 @@ mod tests {
             .await
             .expect("connect to DATABASE_URL");
         let tenant = Uuid::now_v7();
+        // Its quota row is inserted by trigger, under RLS for the app role.
+        let mut setup = pool.begin_cross_tenant("test: tenant").await.unwrap();
         sqlx::query(
             "INSERT INTO system.tenants
                  (id, slug, display_name, tier, root_key_id, tenant_kind,
@@ -759,9 +851,10 @@ mod tests {
         )
         .bind(tenant)
         .bind(format!("env-test-{tenant}"))
-        .execute(pool.inner())
+        .execute(setup.conn())
         .await
         .unwrap();
+        setup.commit().await.unwrap();
 
         let tid = wslvault_core::TenantId(tenant);
         let mut scope = pool.begin_tenant(&tid).await.unwrap();
