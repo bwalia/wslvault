@@ -25,6 +25,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Instant;
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64URL;
 use base64::Engine as _;
@@ -42,6 +43,7 @@ use wslvault_storage::pool::DbPool;
 use wslvault_storage::signing_key_store::{self, SigningKeyRecord};
 
 use crate::crypto_client::CryptoClient;
+use wslvault_core::auth::JWKS_CACHE_TTL;
 
 /// AAD binding a wrapped signing key to its `kid`, so a wrapped blob cannot be
 /// moved onto another key's row.
@@ -98,8 +100,9 @@ pub struct SigningKeys {
     /// kid → decoded private key, so the crypto-service is consulted once per
     /// key per process rather than once per token.
     cache: Arc<RwLock<HashMap<String, Arc<Vec<u8>>>>>,
-    /// kid → (public key, owner label), for verifying tokens this service issued.
-    public_cache: Arc<RwLock<HashMap<String, OwnedKey>>>,
+    /// kid → (public key, owner label) and when it was read, for verifying
+    /// tokens this service issued.
+    public_cache: Arc<RwLock<HashMap<String, (OwnedKey, Instant)>>>,
 }
 
 impl SigningKeys {
@@ -181,11 +184,15 @@ impl SigningKeys {
         Ok(claims)
     }
 
-    /// Public key for a `kid`, cached. Keys are immutable per `kid`, so a hit
-    /// never needs invalidating.
+    /// Public key for a `kid`, cached for [`JWKS_CACHE_TTL`], the same time
+    /// other services trust their JWKS for. The key is immutable, but its
+    /// state is not: a key retired in the database must stop verifying here
+    /// too, not only after a restart.
     async fn public_key_for(&self, kid: &str) -> Result<OwnedKey, String> {
-        if let Some(hit) = self.public_cache.read().await.get(kid) {
-            return Ok(hit.clone());
+        if let Some((hit, read_at)) = self.public_cache.read().await.get(kid) {
+            if read_at.elapsed() < JWKS_CACHE_TTL {
+                return Ok(hit.clone());
+            }
         }
 
         let record = signing_key_store::by_kid(&self.pool, kid)
@@ -204,7 +211,7 @@ impl SigningKeys {
         self.public_cache
             .write()
             .await
-            .insert(kid.to_string(), entry.clone());
+            .insert(kid.to_string(), (entry.clone(), Instant::now()));
         Ok(entry)
     }
 
@@ -415,9 +422,89 @@ pub async fn verify(
 mod tests {
     use super::*;
 
+    /// The JWKS as verifiers read it. wslvault-core's
+    /// `the_jwks_wire_format_is_read_as_published` reads this same document;
+    /// a renamed field on either side breaks one of the two tests.
+    #[test]
+    fn jwks_wire_format_is_what_verifiers_read() {
+        let jwks = Jwks {
+            keys: vec![Jwk {
+                kty: "OKP",
+                crv: "Ed25519",
+                alg: "EdDSA",
+                use_: "sig",
+                kid: "wslv-k1".into(),
+                x: B64URL.encode([1u8; 32]),
+                owner: owner_label(None),
+            }],
+        };
+        let expected: serde_json::Value = serde_json::from_str(
+            r#"{"keys":[{"kty":"OKP","crv":"Ed25519","alg":"EdDSA","use":"sig",
+                "kid":"wslv-k1","x":"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE",
+                "wslv_owner":"system"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(serde_json::to_value(&jwks).unwrap(), expected);
+    }
+
     #[test]
     fn wrap_aad_binds_to_the_kid() {
         assert_ne!(wrap_aad("kid-a"), wrap_aad("kid-b"));
+    }
+
+    /// A key retired in the database stops verifying once its cache entry
+    /// expires. Entries used to be cached for the life of the process.
+    #[tokio::test]
+    async fn a_retired_key_stops_verifying_when_its_cache_entry_expires() {
+        let Ok(url) = std::env::var("DATABASE_URL") else {
+            return;
+        };
+        let config = wslvault_core::config::DatabaseConfig {
+            url,
+            ..Default::default()
+        };
+        let pool = DbPool::connect(&config)
+            .await
+            .expect("connect DATABASE_URL");
+        // `rotating_out` still verifies, and unlike `active` it cannot collide
+        // with the one active system key another test may have created.
+        let kid = format!("wslv-{}", Uuid::now_v7());
+        sqlx::query(
+            "INSERT INTO system.tenant_signing_keys
+             (kid, tenant_id, public_key, wrapped_private_key, state)
+             VALUES ($1, NULL, $2, 'w', 'rotating_out')",
+        )
+        .bind(&kid)
+        .bind(B64URL.encode([1u8; 32]))
+        .execute(pool.inner())
+        .await
+        .expect("insert signing key");
+        let keys = SigningKeys::new(pool.clone(), CryptoClient::new("http://127.0.0.1:1"));
+        assert!(keys.public_key_for(&kid).await.is_ok());
+
+        sqlx::query("UPDATE system.tenant_signing_keys SET state = 'retired' WHERE kid = $1")
+            .bind(&kid)
+            .execute(pool.inner())
+            .await
+            .expect("retire signing key");
+        assert!(
+            keys.public_key_for(&kid).await.is_ok(),
+            "within the TTL the cached key still serves"
+        );
+
+        let long_ago = Instant::now()
+            .checked_sub(JWKS_CACHE_TTL + std::time::Duration::from_secs(1))
+            .unwrap();
+        keys.public_cache.write().await.get_mut(&kid).unwrap().1 = long_ago;
+        assert!(
+            keys.public_key_for(&kid).await.is_err(),
+            "a retired key must stop verifying once its entry expires"
+        );
+        sqlx::query("DELETE FROM system.tenant_signing_keys WHERE kid = $1")
+            .bind(&kid)
+            .execute(pool.inner())
+            .await
+            .expect("clean up signing key");
     }
 
     #[test]

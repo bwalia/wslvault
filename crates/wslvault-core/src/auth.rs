@@ -144,31 +144,45 @@ pub fn extract_token(headers: &HeaderMap) -> Option<String> {
         .filter(|t| !t.is_empty())
 }
 
+/// A JWKS entry as cached: the public key and its `wslv_owner`.
+type PublishedKey = (Vec<u8>, Option<String>);
+
 /// Public keys fetched from the identity-service, cached by `kid`.
 ///
 /// Verifiers must not hit the identity-service on every request — that would
 /// put it on the hot path of every secret read and make it a single point of
-/// failure for the whole system. Keys are immutable for a given `kid`, so a
-/// hit is cacheable forever; only a miss costs a fetch.
+/// failure for the whole system.
+///
+/// The whole set is re-fetched once it is older than [`JWKS_CACHE_TTL`] and
+/// replaced, so a key the identity-service stops publishing (retired after a
+/// compromise) stops verifying within that time. Keys used to be cached
+/// forever, so retiring one changed nothing until every pod restarted. If the
+/// re-fetch fails, the keys already known keep verifying: an unreachable
+/// identity-service must not reject every token.
 ///
 /// A miss re-fetches at most once every [`JWKS_MIN_REFETCH`], so an
 /// unrecognised `kid` — which is what a forged token looks like — cannot be
 /// used to hammer the identity-service.
-/// A JWKS entry as cached: the public key and its `wslv_owner`.
-type PublishedKey = (Vec<u8>, Option<String>);
-
 struct JwksCache {
-    keys: tokio::sync::RwLock<std::collections::HashMap<String, PublishedKey>>,
+    /// `None` reads [`JWKS_URL_ENV`] at each fetch.
+    url: Option<String>,
+    published: tokio::sync::RwLock<Published>,
     last_fetch: tokio::sync::Mutex<Option<std::time::Instant>>,
+}
+
+#[derive(Default)]
+struct Published {
+    keys: std::collections::HashMap<String, PublishedKey>,
+    fetched_at: Option<std::time::Instant>,
 }
 
 /// Floor on how often an unknown `kid` may trigger a JWKS fetch.
 const JWKS_MIN_REFETCH: std::time::Duration = std::time::Duration::from_secs(10);
 
-static JWKS: once_cell::sync::Lazy<JwksCache> = once_cell::sync::Lazy::new(|| JwksCache {
-    keys: tokio::sync::RwLock::new(std::collections::HashMap::new()),
-    last_fetch: tokio::sync::Mutex::new(None),
-});
+/// How long a fetched key set is trusted before it is fetched again.
+pub const JWKS_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(300);
+
+static JWKS: once_cell::sync::Lazy<JwksCache> = once_cell::sync::Lazy::new(|| JwksCache::new(None));
 
 fn jwks_cache() -> &'static JwksCache {
     &JWKS
@@ -216,27 +230,51 @@ pub fn key_may_sign(owner: Option<&str>, tenant_id: &str, superuser: bool) -> bo
 }
 
 impl JwksCache {
+    fn new(url: Option<String>) -> Self {
+        Self {
+            url,
+            published: tokio::sync::RwLock::new(Published::default()),
+            last_fetch: tokio::sync::Mutex::new(None),
+        }
+    }
+
     async fn public_key_for(&self, kid: &str) -> Result<PublishedKey, AuthFailure> {
-        if let Some(k) = self.keys.read().await.get(kid) {
-            return Ok(k.clone());
+        {
+            let published = self.published.read().await;
+            let fresh = published
+                .fetched_at
+                .is_some_and(|t| t.elapsed() < JWKS_CACHE_TTL);
+            if let (true, Some(k)) = (fresh, published.keys.get(kid)) {
+                return Ok(k.clone());
+            }
         }
 
-        self.refresh().await?;
+        if let Err(e) = self.refresh().await {
+            if let Some(k) = self.published.read().await.keys.get(kid) {
+                tracing::warn!(error = %e.0, "JWKS re-fetch failed; verifying with the keys already known");
+                return Ok(k.clone());
+            }
+            return Err(e);
+        }
 
-        self.keys
+        self.published
             .read()
             .await
+            .keys
             .get(kid)
             .cloned()
             .ok_or_else(|| AuthFailure(format!("token signed by an unknown key {kid:?}")))
     }
 
     async fn refresh(&self) -> Result<(), AuthFailure> {
-        let url = std::env::var(JWKS_URL_ENV).map_err(|_| {
-            AuthFailure(format!(
-                "{JWKS_URL_ENV} is not configured; per-tenant token verification is unavailable"
-            ))
-        })?;
+        let url = match &self.url {
+            Some(u) => u.clone(),
+            None => std::env::var(JWKS_URL_ENV).map_err(|_| {
+                AuthFailure(format!(
+                    "{JWKS_URL_ENV} is not configured; per-tenant token verification is unavailable"
+                ))
+            })?,
+        };
 
         // Rate-limit: an unknown kid is what a forged token looks like, and it
         // must not become a way to generate load on the identity-service.
@@ -257,15 +295,23 @@ impl JwksCache {
             .get(&url)
             .send()
             .await
+            .and_then(|r| r.error_for_status())
             .map_err(|e| AuthFailure(format!("could not reach the JWKS endpoint: {e}")))?
             .json()
             .await
             .map_err(|e| AuthFailure(format!("malformed JWKS document: {e}")))?;
 
-        let mut keys = self.keys.write().await;
+        let mut keys = std::collections::HashMap::new();
         for entry in doc.keys {
             match base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(&entry.x) {
                 Ok(raw) if raw.len() == 32 => {
+                    if entry.owner.is_none() {
+                        tracing::warn!(
+                            kid = %entry.kid,
+                            "JWKS entry has no wslv_owner: any tenant's token signed by it \
+                             verifies until the identity-service publishes the owner"
+                        );
+                    }
                     keys.insert(entry.kid, (raw, entry.owner));
                 }
                 _ => {
@@ -273,6 +319,10 @@ impl JwksCache {
                 }
             }
         }
+        *self.published.write().await = Published {
+            keys,
+            fetched_at: Some(std::time::Instant::now()),
+        };
         Ok(())
     }
 }
@@ -985,5 +1035,117 @@ mod tests {
         let t = "0190c0de-0000-7000-8000-000000000001";
         assert!(key_may_sign(Some(SYSTEM_KEY_OWNER), t, true));
         assert!(!key_may_sign(Some(SYSTEM_KEY_OWNER), t, false));
+    }
+
+    /// The JWKS wire format the verifiers read. identity-service's
+    /// `jwks_wire_format_is_what_verifiers_read` pins the same document from
+    /// the producer's side; a renamed field on either side breaks one of them.
+    const JWKS_SAMPLE: &str = r#"{"keys":[{"kty":"OKP","crv":"Ed25519","alg":"EdDSA",
+        "use":"sig","kid":"wslv-k1","x":"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE",
+        "wslv_owner":"system"}]}"#;
+
+    #[test]
+    fn the_jwks_wire_format_is_read_as_published() {
+        let doc: JwksDoc = serde_json::from_str(JWKS_SAMPLE).unwrap();
+        assert_eq!(doc.keys[0].kid, "wslv-k1");
+        assert_eq!(doc.keys[0].owner.as_deref(), Some(SYSTEM_KEY_OWNER));
+        assert_eq!(
+            base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(&doc.keys[0].x)
+                .unwrap(),
+            vec![1u8; 32]
+        );
+    }
+
+    /// Serve `doc` as a JWKS until the returned sender is dropped or changed.
+    async fn jwks_server(
+        doc: serde_json::Value,
+    ) -> (String, tokio::sync::watch::Sender<serde_json::Value>) {
+        let (tx, rx) = tokio::sync::watch::channel(doc);
+        let app = axum::Router::new().route(
+            "/jwks",
+            axum::routing::get(move || {
+                let rx = rx.clone();
+                async move { axum::Json(rx.borrow().clone()) }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/jwks", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        (url, tx)
+    }
+
+    fn jwk(kid: &str, owner: Option<&str>) -> serde_json::Value {
+        let mut k = serde_json::json!({
+            "kty": "OKP", "crv": "Ed25519", "kid": kid,
+            "x": base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([7u8; 32]),
+        });
+        if let Some(o) = owner {
+            k["wslv_owner"] = o.into();
+        }
+        k
+    }
+
+    /// Age the cache past its TTL and lift the refetch floor, as if time passed.
+    async fn expire(cache: &JwksCache) {
+        let long_ago = std::time::Instant::now()
+            .checked_sub(JWKS_CACHE_TTL + std::time::Duration::from_secs(1))
+            .unwrap();
+        cache.published.write().await.fetched_at = Some(long_ago);
+        *cache.last_fetch.lock().await = None;
+    }
+
+    /// A key the identity-service stops publishing must stop verifying once
+    /// the cache expires, and an owner published later must be picked up.
+    /// Keys used to be cached forever, so neither happened before a restart.
+    #[tokio::test]
+    async fn the_key_set_is_replaced_when_it_expires() {
+        let t = "0190c0de-0000-7000-8000-000000000001";
+        let (url, server) = jwks_server(serde_json::json!({
+            "keys": [jwk("old", Some(t)), jwk("legacy", None)]
+        }))
+        .await;
+        let cache = JwksCache::new(Some(url));
+        assert!(cache.public_key_for("old").await.is_ok());
+        assert_eq!(cache.public_key_for("legacy").await.unwrap().1, None);
+
+        server.send_replace(serde_json::json!({ "keys": [jwk("legacy", Some(t))] }));
+        assert!(
+            cache.public_key_for("old").await.is_ok(),
+            "within the TTL the cached set still serves"
+        );
+        expire(&cache).await;
+        assert!(
+            cache.public_key_for("old").await.is_err(),
+            "a key no longer published must stop verifying"
+        );
+        assert_eq!(
+            cache.public_key_for("legacy").await.unwrap().1.as_deref(),
+            Some(t),
+            "an owner published later must be picked up"
+        );
+    }
+
+    /// An unreachable identity-service must not reject every token: the keys
+    /// already known keep verifying, and an unknown one still fails.
+    #[tokio::test]
+    async fn known_keys_keep_verifying_while_the_jwks_is_unreachable() {
+        let (url, server) = jwks_server(serde_json::json!({ "keys": [jwk("k", None)] })).await;
+        let cache = JwksCache::new(Some(url.replace("/jwks", "/missing")));
+        assert!(
+            cache.public_key_for("k").await.is_err(),
+            "a 404 is not a key set"
+        );
+
+        let cache = JwksCache::new(Some(url));
+        assert!(cache.public_key_for("k").await.is_ok());
+        drop(server);
+        let cache = JwksCache {
+            url: Some("http://127.0.0.1:1/jwks".into()),
+            ..cache
+        };
+        expire(&cache).await;
+        assert!(cache.public_key_for("k").await.is_ok());
+        assert!(cache.public_key_for("other").await.is_err());
     }
 }
