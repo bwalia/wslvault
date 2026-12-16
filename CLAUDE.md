@@ -115,9 +115,11 @@ Helm's `HTTP_PORT`/`GRPC_PORT` env vars are **ignored** by the binaries. Each bi
 2. Tier 2 headers: `X-Vault-Tenant-ID`, `X-Vault-Principal-ID`, `X-Vault-Policies`.
    - Both header tiers apply **only** if `VAULT_TRUST_GATEWAY_HEADERS=true`. The default is off; leave it off.
 3. Tier 3: `X-Vault-Token` or `Authorization: Bearer`.
-   - EdDSA is verified via the JWKS (`VAULT_JWKS_URL`, cached, refetched at most every 10 s). Otherwise HS256.
+   - EdDSA is verified via the JWKS (`VAULT_JWKS_URL`). The key set is trusted for 300 s (`JWKS_CACHE_TTL`), then fetched again; an unknown kid also triggers a fetch, and no fetch runs within 10 s of the last (`JWKS_MIN_REFETCH`). If a refetch fails, the keys already known keep verifying for up to 1 h (`JWKS_MAX_STALE`). So a retired key stops verifying within 5 minutes, not seconds. Otherwise HS256.
    - `validate_aud=false`.
    - Then the revocation list (`system.revoked_tokens`, SHA-256 of the token) is checked, fail-closed, **but only if** the service called `revocation_store::install_auth_revocation_checker`. Every service with a database installs it (region-health once its pool connects); a new service must too.
+   - The same query refuses a token whose `tenant_id` claim names no live tenant (deleted, missing, or not a UUID), so deleting a tenant cuts off every one of its tokens on the next request, in each region once the deletion reaches it. Header-tier identities (above) skip this check and the revocation list. The deletion (local or replicated) also retires the tenant's signing keys, and the JWKS and `by_kid` never serve a deleted tenant's keys. That reaches agent-proxy, the one token verifier with no database, within the JWKS times above; its broker also keeps brokered secret values for up to 60 s (`VAULT_AGENT_PROXY_SECRET_TTL_SECS`).
+   - Deleting a tenant that holds an active superuser API key is refused (409): it would disable those keys in every region (and lock every superuser out if they are the platform's only ones), and a deleted tenant cannot be restored. A superuser key created while the delete runs is not seen.
 
 **Audit client address** (secret-engine, transit-engine): `wslvault_core::client_ip::set_client_ip` overwrites `X-Client-Ip` with the TCP peer, or, when the peer is in `VAULT_TRUSTED_PROXIES` (addresses/CIDRs), with the right-most `X-Forwarded-For` entry that isn't. Serve with `into_make_service_with_connect_info::<SocketAddr>()` or the address is blank. Helm renders the var from `global.trustedProxyCidrs`, empty by default (trusts no proxy).
 

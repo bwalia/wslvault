@@ -200,16 +200,20 @@ impl IdentityServiceImpl {
         }
     }
 
-    /// Whether the token has been explicitly revoked before its natural expiry.
+    /// Whether the token has been explicitly revoked before its natural expiry,
+    /// or `tenant_id` (its verified claim) names no live tenant. The latter
+    /// needs the database, so the in-memory set answers only the former.
     ///
     /// **Fails closed.** If the revocation list cannot be consulted — the
     /// database is unreachable, or the in-memory lock is poisoned — this
     /// reports the token as revoked. The previous implementation did the
     /// opposite and treated an unreadable list as "not revoked", so the one
     /// moment revocation mattered most was the moment it stopped working.
-    async fn is_revoked(&self, token: &str) -> bool {
+    async fn is_revoked(&self, token: &str, tenant_id: &str) -> bool {
         if let Some(pool) = &self.revocation_pool {
-            return match wslvault_storage::revocation_store::is_revoked(pool, token).await {
+            return match wslvault_storage::revocation_store::is_revoked(pool, token, tenant_id)
+                .await
+            {
                 Ok(revoked) => revoked,
                 Err(e) => {
                     error!(error = %e, "revocation lookup failed — denying (fail-closed)");
@@ -538,8 +542,9 @@ impl IdentityService for IdentityServiceImpl {
 
     /// Validates a JWT and returns the embedded principal information.
     ///
-    /// Also checks the in-memory revocation set so that explicitly revoked
-    /// tokens are rejected even before their natural expiry.
+    /// Then, with a database, refuses a token that was revoked or whose tenant
+    /// is deleted (`revocation_store::is_revoked`). Without one, only a token
+    /// revoked through this process is refused.
     async fn validate_token(
         &self,
         request: Request<ValidateTokenRequest>,
@@ -555,17 +560,17 @@ impl IdentityService for IdentityServiceImpl {
             }));
         }
 
-        // A revoked token is invalid regardless of its cryptographic validity.
-        if self.is_revoked(&req.token).await {
-            return Ok(Response::new(ValidateTokenResponse {
-                valid: false,
-                principal_id: String::new(),
-                tenant_id: String::new(),
-                policies: vec![],
-            }));
-        }
-
         match self.verify(&req.token).await {
+            // A revoked token, or one of a deleted tenant, is invalid
+            // regardless of its cryptographic validity.
+            Ok(claims) if self.is_revoked(&req.token, &claims.tenant_id).await => {
+                Ok(Response::new(ValidateTokenResponse {
+                    valid: false,
+                    principal_id: String::new(),
+                    tenant_id: String::new(),
+                    policies: vec![],
+                }))
+            }
             Ok(claims) => Ok(Response::new(ValidateTokenResponse {
                 valid: true,
                 principal_id: claims.sub,
@@ -876,6 +881,74 @@ mod tests {
             .issue_token("ops", tenant, vec![TEST_ADMIN_POLICY.into()], 3600)
             .unwrap()
             .0
+    }
+
+    /// ValidateToken refuses a token whose tenant has since been deleted.
+    /// Skipped when DATABASE_URL is unset.
+    #[tokio::test]
+    async fn validate_token_refuses_a_deleted_tenants_token() {
+        let Ok(url) = std::env::var("DATABASE_URL") else {
+            return;
+        };
+        let config = wslvault_core::config::DatabaseConfig {
+            url,
+            ..Default::default()
+        };
+        let pool = wslvault_storage::pool::DbPool::connect(&config)
+            .await
+            .expect("connect DATABASE_URL");
+        let tenant = uuid::Uuid::now_v7();
+        let mut scope = pool.begin_cross_tenant("test setup").await.unwrap();
+        sqlx::query(
+            "INSERT INTO system.tenants (id, slug, display_name, tier, root_key_id)
+             VALUES ($1, $2, 'validate token test', 'shared', 'test')",
+        )
+        .bind(tenant)
+        .bind(format!("validate-token-{tenant}"))
+        .execute(scope.conn())
+        .await
+        .expect("insert test tenant");
+        scope.commit().await.unwrap();
+
+        let svc = IdentityServiceImpl::new(
+            TokenManager::new(SECRET),
+            PrincipalStore::new(),
+            None,
+            None,
+            None,
+            None,
+            Some(pool.clone()),
+        );
+        let (token, _) = TokenManager::new(SECRET)
+            .issue_token("ci", &tenant.to_string(), vec!["read".into()], 3600)
+            .unwrap();
+        let valid = || async {
+            svc.validate_token(Request::new(ValidateTokenRequest {
+                token: token.clone(),
+            }))
+            .await
+            .unwrap()
+            .into_inner()
+            .valid
+        };
+        let before = valid().await;
+        wslvault_storage::tenant_store::soft_delete_tenant(
+            &pool,
+            &wslvault_core::types::tenant::TenantId(tenant),
+        )
+        .await
+        .expect("delete tenant");
+        let after = valid().await;
+
+        let mut scope = pool.begin_cross_tenant("test cleanup").await.unwrap();
+        sqlx::query("DELETE FROM system.tenants WHERE id = $1")
+            .bind(tenant)
+            .execute(scope.conn())
+            .await
+            .expect("clean up");
+        scope.commit().await.unwrap();
+        assert!(before, "a live tenant's token is valid");
+        assert!(!after, "a deleted tenant's token is not");
     }
 
     /// Every service holds the shared secret, so a platform-admin token under

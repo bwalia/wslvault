@@ -138,17 +138,28 @@ pub async fn create_tenant(pool: &DbPool, tenant: &Tenant) -> Result<(), VaultEr
     Ok(())
 }
 
-/// Soft-delete a tenant by stamping `deleted_at`.
+/// Soft-delete a tenant by stamping `deleted_at`, and retire its signing keys
+/// in the same transaction.
 ///
 /// Only affects rows that are not already deleted; returns `TenantNotFound`
 /// when no active row matches so callers can distinguish a no-op from success.
+///
+/// Every service with a revocation check refuses each of the tenant's existing
+/// tokens from the next request (`revocation_store::is_revoked`). Retiring the
+/// keys also takes them out of the JWKS, for verifiers that have no
+/// revocation check.
+///
+/// Refused with `InvalidOperation` while the tenant holds an active superuser
+/// API key.
 pub async fn soft_delete_tenant(pool: &DbPool, tenant_id: &TenantId) -> Result<(), VaultError> {
+    // The tenant's own scope: its signing keys are under RLS.
+    let mut scope = pool.begin_tenant(tenant_id).await?;
     let result = sqlx::query(
         "UPDATE system.tenants SET deleted_at = now()
          WHERE id = $1 AND deleted_at IS NULL",
     )
     .bind(tenant_id.as_uuid())
-    .execute(pool.inner())
+    .execute(scope.conn())
     .await
     .map_err(|e| VaultError::Database {
         reason: e.to_string(),
@@ -160,7 +171,37 @@ pub async fn soft_delete_tenant(pool: &DbPool, tenant_id: &TenantId) -> Result<(
         });
     }
 
-    Ok(())
+    // Its superuser keys would stop working with it, in every region, and
+    // nothing restores a deleted tenant. If they are the platform's only
+    // ones, no one could administer it again. The caller revokes them first.
+    // This sees every key committed before it runs. It does not stop one
+    // created concurrently: the update's row lock (FOR NO KEY UPDATE) does not
+    // conflict with the FOR KEY SHARE an api_keys insert's foreign key takes,
+    // and `create_key` reads the tenant without a lock. Closing that needs a
+    // `FOR SHARE` on the tenant row inside the create's transaction.
+    let holds_superuser: bool = sqlx::query_scalar(
+        "SELECT EXISTS (
+             SELECT 1 FROM shared.api_keys
+             WHERE tenant_id = $1 AND is_superuser AND revoked_at IS NULL
+               AND (expires_at IS NULL OR expires_at >= now()))",
+    )
+    .bind(tenant_id.as_uuid())
+    .fetch_one(scope.conn())
+    .await
+    .map_err(|e| VaultError::Database {
+        reason: e.to_string(),
+    })?;
+    if holds_superuser {
+        return Err(VaultError::InvalidOperation {
+            reason: "this tenant holds an active superuser API key, which deleting the \
+                     tenant would disable in every region, and a deleted tenant cannot be \
+                     restored. Revoke its superuser keys first"
+                .into(),
+        });
+    }
+
+    crate::signing_key_store::retire_tenant_keys(scope.conn(), *tenant_id.as_uuid()).await?;
+    scope.commit().await
 }
 
 /// List all active tenants.

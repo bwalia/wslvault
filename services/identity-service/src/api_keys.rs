@@ -1301,37 +1301,43 @@ impl AdminAuth {
             .filter(|t| !t.is_empty())
             .ok_or(AdminRejection::Unauthenticated)?;
 
-        // Revocation is checked before the signature is even considered, so a
-        // revoked token cannot mint keys. This gate verifies tokens itself
-        // rather than going through `resolve_identity`, so it does not inherit
-        // that function's revocation check and had none of its own: a revoked
-        // administrator token could call POST /v1/api-keys, receive a working
-        // key, and exchange it for clean tokens.
-        //
-        // Fails closed. An unreachable revocation list denies the request,
-        // because answering "not revoked" when the answer is unknown is exactly
-        // how a revoked credential keeps working.
-        match wslvault_core::auth::is_token_revoked(bearer).await {
-            Ok(false) => {}
-            Ok(true) => {
-                warn!("a revoked token was presented to api key management");
-                return Err(AdminRejection::Unauthenticated);
-            }
-            Err(e) => {
-                error!(error = %e.0, "revocation lookup failed — denying");
-                return Err(AdminRejection::Unauthenticated);
-            }
-        }
-
         // Try the per-tenant EdDSA path first, then the legacy shared HS256.
         //
         // This used to be HS256 only, which broke every Bearer-authorised admin
         // operation the moment issuance moved to per-tenant keys: the token was
         // valid, the policy was right, and it could not be decoded. Found by
         // logging into the UI and watching API-key management fail.
-        crate::signing_keys::verify(&self.token_manager, self.signing_keys.as_ref(), bearer)
-            .await
-            .map_err(|_| AdminRejection::Unauthenticated)
+        let claims =
+            crate::signing_keys::verify(&self.token_manager, self.signing_keys.as_ref(), bearer)
+                .await
+                .map_err(|_| AdminRejection::Unauthenticated)?;
+
+        // Revocation, and the deletion of the token's tenant, are checked
+        // before the claims grant anything, so a revoked token cannot mint
+        // keys. This gate verifies tokens itself rather than going through
+        // `resolve_identity`, so it does not inherit that function's
+        // revocation check and had none of its own: a revoked administrator
+        // token could call POST /v1/api-keys, receive a working key, and
+        // exchange it for clean tokens. Every Bearer path of this gate comes
+        // through here. After the verify: the tenant is a claim.
+        //
+        // Fails closed. An unreachable revocation list denies the request,
+        // because answering "not revoked" when the answer is unknown is exactly
+        // how a revoked credential keeps working.
+        match wslvault_core::auth::is_token_revoked(bearer, &claims.tenant_id).await {
+            Ok(false) => Ok(claims),
+            Ok(true) => {
+                warn!(
+                    "a revoked token, or one of a deleted tenant, was presented to api key \
+                     management"
+                );
+                Err(AdminRejection::Unauthenticated)
+            }
+            Err(e) => {
+                error!(error = %e.0, "revocation lookup failed — denying");
+                Err(AdminRejection::Unauthenticated)
+            }
+        }
     }
 }
 
@@ -4215,6 +4221,74 @@ mod tests {
             auth.authenticate(&headers).await,
             Err(AdminRejection::Unauthenticated)
         ));
+    }
+
+    /// The gate asks the revocation checker about the token's own tenant, so
+    /// a deleted tenant's administrator cannot mint keys with a token it still
+    /// holds. A lookup that fails refuses the token too.
+    #[tokio::test]
+    async fn the_gate_refuses_a_deleted_tenants_token() {
+        crate::api_keys::test_revocation::install();
+
+        let tm = TokenManager::new(b"test-secret-that-is-at-least-32-bytes!!");
+        let auth = AdminAuth::new(tm.clone(), None, "ops:admin");
+        let mut outcomes = Vec::new();
+        for tenant in [
+            crate::api_keys::test_revocation::DELETED_TENANT,
+            "live-tenant",
+            crate::api_keys::test_revocation::UNREACHABLE_TENANT,
+        ] {
+            // One subject for all: a checker asked about it treats them alike.
+            let (token, _) = tm
+                .issue_token("deleted-tenant", tenant, vec!["ops:admin".into()], 3600)
+                .expect("issue");
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                axum::http::header::AUTHORIZATION,
+                format!("Bearer {token}").parse().unwrap(),
+            );
+            outcomes.push(auth.authenticate(&headers).await);
+        }
+
+        assert!(matches!(outcomes[0], Err(AdminRejection::Unauthenticated)));
+        assert!(outcomes[1].is_ok());
+        assert!(
+            matches!(outcomes[2], Err(AdminRejection::Unauthenticated)),
+            "fails closed"
+        );
+    }
+}
+
+/// The process-wide revocation checker for this crate's tests. It can be
+/// installed only once per process, so every test that needs one installs
+/// this one, whichever runs first. It refuses tokens in [`REVOKED`] and every
+/// token of [`DELETED_TENANT`], fails for [`UNREACHABLE_TENANT`] as a lookup
+/// that cannot reach the database would, and passes everything else, so no
+/// other test notices it.
+#[cfg(test)]
+pub(crate) mod test_revocation {
+    pub(crate) static REVOKED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    pub(crate) const DELETED_TENANT: &str = "deleted-tenant";
+    pub(crate) const UNREACHABLE_TENANT: &str = "unreachable-tenant";
+
+    struct Checker;
+
+    #[async_trait::async_trait]
+    impl wslvault_core::auth::TokenRevocation for Checker {
+        async fn is_revoked(
+            &self,
+            token: &str,
+            tenant_id: &str,
+        ) -> Result<bool, wslvault_core::auth::AuthFailure> {
+            if tenant_id == UNREACHABLE_TENANT {
+                return Err(wslvault_core::auth::AuthFailure("unreachable".into()));
+            }
+            Ok(tenant_id == DELETED_TENANT || REVOKED.lock().unwrap().iter().any(|t| t == token))
+        }
+    }
+
+    pub(crate) fn install() {
+        wslvault_core::auth::set_token_revocation(std::sync::Arc::new(Checker));
     }
 }
 
