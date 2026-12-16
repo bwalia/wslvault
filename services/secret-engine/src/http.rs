@@ -12,6 +12,9 @@
 //! | POST   | /v1/secret/destroy/*path      | DestroySecret   |
 //! | GET    | /v1/secret/metadata/*path     | GetMetadata     |
 //! | GET    | /v1/secret/list               | ListSecrets     |
+//! | GET    | /v1/secret/rotation-schedule/*path | Read the rotation schedule |
+//! | PUT    | /v1/secret/rotation-schedule/*path | Set it          |
+//! | DELETE | /v1/secret/rotation-schedule/*path | Clear it        |
 //!
 //! All endpoints require a `X-Tenant-Id` header to scope the operation.
 
@@ -1489,6 +1492,7 @@ pub async fn list_secrets(
 pub struct InitiateRotationBody {
     /// Base64-encoded plaintext for the new (pending) version.
     pub data: String,
+    /// Held to the same rules as a rotation schedule's webhook URL.
     #[serde(default)]
     pub webhook_url: Option<String>,
     /// Rotation confirmation timeout in seconds (default 86400 = 24 h), within
@@ -1623,6 +1627,9 @@ pub async fn initiate_rotation(
     info!("http initiate_rotation");
 
     if let Err(e) = check_rotation_timeout(body.timeout_secs) {
+        return vault_err_to_response(e);
+    }
+    if let Some(Err(e)) = body.webhook_url.as_deref().map(check_webhook) {
         return vault_err_to_response(e);
     }
 
@@ -2102,6 +2109,225 @@ pub async fn list_versions(
         .into_response()
 }
 
+// ─── Rotation schedule ───────────────────────────────────────────────────────
+
+/// How often a scheduled secret must be rotated: an hour at least, ten years
+/// at most (the lease-manager's renotify interval has the same ceiling).
+pub const ROTATION_INTERVAL_SECS: std::ops::RangeInclusive<i64> = 3600..=10 * 365 * 86_400;
+
+#[derive(Debug, Deserialize)]
+pub struct RotationScheduleBody {
+    /// How often the secret must be rotated, within [`ROTATION_INTERVAL_SECS`].
+    pub interval_seconds: i64,
+    /// Where the lease-manager POSTs the reminder once the secret is due:
+    /// https on port 443 to a public host, with no user name or password
+    /// (`wslvault_core::webhook::check_webhook_url`).
+    pub webhook_url: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct RotationScheduleResponse {
+    pub path: String,
+    /// ROTATION_REQUIRED while a schedule is set.
+    pub secret_type: String,
+    pub interval_seconds: Option<i64>,
+    pub webhook_url: Option<String>,
+    /// When the reminder is due; an interval after each confirmed rotation.
+    pub next_rotation_at: Option<String>,
+    pub last_rotated_at: Option<String>,
+}
+
+/// Check a schedule; returns its interval as stored.
+fn check_rotation_schedule(body: &RotationScheduleBody) -> Result<i32, VaultError> {
+    if !ROTATION_INTERVAL_SECS.contains(&body.interval_seconds) {
+        return Err(VaultError::ValidationError {
+            field: "interval_seconds".into(),
+            reason: format!(
+                "must be between {} and {} seconds",
+                ROTATION_INTERVAL_SECS.start(),
+                ROTATION_INTERVAL_SECS.end()
+            ),
+        });
+    }
+    check_webhook(&body.webhook_url)?;
+    Ok(body.interval_seconds as i32)
+}
+
+/// A webhook URL a tenant gives: https on 443 to a public host
+/// (`wslvault_core::webhook`).
+fn check_webhook(url: &str) -> Result<(), VaultError> {
+    wslvault_core::webhook::check_webhook_url(url)
+        .map(drop)
+        .map_err(|reason| VaultError::ValidationError {
+            field: "webhook_url".into(),
+            reason,
+        })
+}
+
+enum ScheduleRequest {
+    Read,
+    Set(RotationScheduleBody),
+    Clear,
+}
+
+/// GET /v1/secret/rotation-schedule/*path
+pub async fn get_rotation_schedule(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(path): Path<String>,
+) -> Response {
+    rotation_schedule(state, headers, path, ScheduleRequest::Read).await
+}
+
+/// PUT /v1/secret/rotation-schedule/*path with `{interval_seconds, webhook_url}`
+pub async fn put_rotation_schedule(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(path): Path<String>,
+    Json(body): Json<RotationScheduleBody>,
+) -> Response {
+    rotation_schedule(state, headers, path, ScheduleRequest::Set(body)).await
+}
+
+/// DELETE /v1/secret/rotation-schedule/*path
+pub async fn delete_rotation_schedule(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(path): Path<String>,
+) -> Response {
+    rotation_schedule(state, headers, path, ScheduleRequest::Clear).await
+}
+
+/// Read, set or clear a secret's rotation schedule: when the lease-manager
+/// reminds its webhook to rotate it. See `secret_store::set_rotation_schedule`
+/// for what setting and clearing do.
+///
+/// Authorised against the secret's metadata, as `GET /v1/secret/metadata` and
+/// the version list are: `read` to see the schedule, `write` to set or clear
+/// it. A schedule touches no value, so it needs no access to the value; Vault
+/// likewise asks for metadata access to change a KV secret's metadata.
+#[instrument(skip(state, headers, request), fields(path, tenant_id))]
+async fn rotation_schedule(
+    state: AppState,
+    headers: HeaderMap,
+    path: String,
+    request: ScheduleRequest,
+) -> Response {
+    let identity = match authenticate(&headers).await {
+        Ok(i) => i,
+        Err(r) => return r,
+    };
+    let principal_id = identity.principal_id.clone();
+    let (tenant_id, crossed_tenant) = wslvault_core::auth::act_as_tenant(&identity, &headers);
+    if crossed_tenant {
+        warn!(
+            principal_id = %principal_id,
+            acting_on = %tenant_id,
+            "SUPERUSER acting on another tenant"
+        );
+    }
+    let client_ip = extract_client_ip(&headers);
+    let (action, event) = match request {
+        ScheduleRequest::Read => ("read", "secret.rotation_schedule.read"),
+        ScheduleRequest::Set(_) => ("write", "secret.rotation_schedule.set"),
+        ScheduleRequest::Clear => ("write", "secret.rotation_schedule.clear"),
+    };
+    // A deleted tenant may not change its secrets.
+    if action == "write" {
+        if let Err(resp) = validate_secret_environment(&state, &tenant_id, None).await {
+            return resp.into_response();
+        }
+    }
+
+    let normalized_path = match normalize_and_validate(&path) {
+        Ok(p) => p,
+        Err(e) => return vault_err_to_response(e),
+    };
+    tracing::Span::current().record("path", &normalized_path.as_str());
+    tracing::Span::current().record("tenant_id", &tenant_id.as_str());
+
+    // Authorised, then checked: a refused caller learns nothing of the rules.
+    let resource = format!("secret/metadata/{}", normalized_path);
+    let result = match state
+        .policy_client
+        .authorize(
+            &tenant_id,
+            &principal_id,
+            &identity.policies,
+            action,
+            &resource,
+        )
+        .await
+    {
+        Err(e) => Err(e),
+        Ok(()) => match &request {
+            ScheduleRequest::Read => {
+                state
+                    .store
+                    .rotation_schedule(&tenant_id, &normalized_path)
+                    .await
+            }
+            ScheduleRequest::Set(body) => match check_rotation_schedule(body) {
+                Ok(interval) => {
+                    state
+                        .store
+                        .set_rotation_schedule(
+                            &tenant_id,
+                            &normalized_path,
+                            Some((interval, body.webhook_url.as_str())),
+                        )
+                        .await
+                }
+                Err(e) => Err(e),
+            },
+            ScheduleRequest::Clear => {
+                state
+                    .store
+                    .set_rotation_schedule(&tenant_id, &normalized_path, None)
+                    .await
+            }
+        },
+    };
+    let (outcome, detail) = match (&result, &request) {
+        (Err(e), _) => ("failure", e.to_string()),
+        (Ok(_), ScheduleRequest::Set(body)) => (
+            "success",
+            format!("interval_seconds={}", body.interval_seconds),
+        ),
+        (Ok(_), _) => ("success", String::new()),
+    };
+    state
+        .audit_client
+        .emit(
+            &tenant_id,
+            &principal_id,
+            event,
+            &normalized_path,
+            outcome,
+            &detail,
+            "",
+            &client_ip,
+        )
+        .await;
+    let meta = match result {
+        Ok(m) => m,
+        Err(e) => return vault_err_to_response(e),
+    };
+
+    (
+        StatusCode::OK,
+        Json(RotationScheduleResponse {
+            path: meta.path,
+            secret_type: meta.secret_type.as_str().to_string(),
+            interval_seconds: meta.rotation_policy.rotation_interval_seconds,
+            webhook_url: meta.rotation_policy.webhook_url,
+            next_rotation_at: meta.next_rotation_at.map(|t| t.to_rfc3339()),
+            last_rotated_at: meta.last_rotated_at.map(|t| t.to_rfc3339()),
+        }),
+    )
+        .into_response()
+}
+
 // ─── Router factory ───────────────────────────────────────────────────────────
 
 /// Build the axum `Router` for the REST API.
@@ -2142,6 +2368,12 @@ pub fn build_router(
         .route("/v1/secret/confirm/*path", post(confirm_rotation))
         .route("/v1/secret/rollback/*path", post(rollback_secret))
         .route("/v1/secret/versions/*path", get(list_versions))
+        .route(
+            "/v1/secret/rotation-schedule/*path",
+            get(get_rotation_schedule)
+                .put(put_rotation_schedule)
+                .delete(delete_rotation_schedule),
+        )
         // HashiCorp Vault KV v2-compatible surface (mount: /v1/kv/...), so
         // Vault clients — notably the External Secrets Operator — work against
         // wslvault unchanged. Merged here, INSIDE the gateway-auth layer below,
@@ -2310,6 +2542,9 @@ mod auth_tests {
             ("POST", "/v1/secret/confirm/a/b"),
             ("POST", "/v1/secret/rollback/a/b"),
             ("GET", "/v1/secret/versions/a/b"),
+            ("GET", "/v1/secret/rotation-schedule/a/b"),
+            ("PUT", "/v1/secret/rotation-schedule/a/b"),
+            ("DELETE", "/v1/secret/rotation-schedule/a/b"),
         ] {
             let mut b = Request::builder().uri(uri).method(method);
             for (k, v) in forged {
@@ -2544,8 +2779,13 @@ mod client_ip_tests {
 
     const SPOOF: [(&str, &str); 2] = [("x-client-ip", "6.6.6.6"), ("x-forwarded-for", "6.6.6.6")];
 
-    /// Both mounts: the native API and the KV v2 one audit separately.
-    const URIS: [&str; 2] = ["/v1/secret/data/a", "/v1/kv/data/a"];
+    /// Both mounts: the native API and the KV v2 one audit separately. The
+    /// rotation schedule audits on its own path too.
+    const URIS: [&str; 3] = [
+        "/v1/secret/data/a",
+        "/v1/kv/data/a",
+        "/v1/secret/rotation-schedule/a",
+    ];
 
     #[tokio::test]
     async fn with_no_trusted_proxy_the_peer_is_recorded() {
@@ -2778,7 +3018,7 @@ mod tenant_guard_tests {
 
     /// A deleted tenant's still-valid token cannot change its secrets through
     /// the routes that skipped the guard: rotate then confirm wrote a new
-    /// current version, and KV v2 write. The guard runs before the policy
+    /// current version, and KV v2 write. Nor its rotation schedules. The guard runs before the policy
     /// check, so the unreachable policy-engine here would answer without it.
     #[tokio::test]
     async fn a_deleted_tenant_cannot_rotate_roll_back_or_delete() {
@@ -2791,13 +3031,19 @@ mod tenant_guard_tests {
         std::env::set_var("VAULT_TRUST_GATEWAY_HEADERS", "true");
         let unused = "http://127.0.0.1:1".to_string();
         let mut answers = Vec::new();
-        for (uri, body) in [
-            ("/v1/secret/rotate/a/b", r#"{"data":"eA=="}"#),
-            ("/v1/secret/confirm/a/b", r#"{"rotation_id":"r"}"#),
-            ("/v1/secret/rollback/a/b", r#"{"target_version":1}"#),
-            ("/v1/secret/delete/a/b", "{}"),
-            ("/v1/secret/destroy/a/b", "{}"),
-            ("/v1/kv/data/a/b", r#"{"data":{"k":"v"}}"#),
+        for (method, uri, body) in [
+            ("POST", "/v1/secret/rotate/a/b", r#"{"data":"eA=="}"#),
+            ("POST", "/v1/secret/confirm/a/b", r#"{"rotation_id":"r"}"#),
+            ("POST", "/v1/secret/rollback/a/b", r#"{"target_version":1}"#),
+            ("POST", "/v1/secret/delete/a/b", "{}"),
+            ("POST", "/v1/secret/destroy/a/b", "{}"),
+            ("POST", "/v1/kv/data/a/b", r#"{"data":{"k":"v"}}"#),
+            (
+                "PUT",
+                "/v1/secret/rotation-schedule/a/b",
+                r#"{"interval_seconds":3600,"webhook_url":"https://example.com"}"#,
+            ),
+            ("DELETE", "/v1/secret/rotation-schedule/a/b", "{}"),
         ] {
             let router = super::build_router(
                 crate::kv_store::KvStore::new(),
@@ -2809,7 +3055,7 @@ mod tenant_guard_tests {
             );
             let req = Request::builder()
                 .uri(uri)
-                .method("POST")
+                .method(method)
                 .header("x-tenant-id", tenant.to_string())
                 .header("x-policies", "default")
                 .header("content-type", "application/json")
@@ -2831,6 +3077,537 @@ mod tenant_guard_tests {
                 "{uri}: {body}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+// Holds the shared env lock across `.await`, as `auth_tests` does.
+#[allow(clippy::await_holding_lock)]
+mod rotation_schedule_tests {
+    use super::*;
+    use crate::kv_store::KvStore;
+    use crate::policy_client::tests::{serve, Answer};
+    use axum::body::Body;
+    use axum::http::Request;
+    use tower::ServiceExt;
+    use wslvault_storage::pool::DbPool;
+
+    #[test]
+    fn the_interval_is_bounded() {
+        let check = |interval_seconds| {
+            check_rotation_schedule(&RotationScheduleBody {
+                interval_seconds,
+                webhook_url: "https://example.com/hook".into(),
+            })
+        };
+        assert_eq!(check(3600).unwrap(), 3600);
+        assert_eq!(check(315_360_000).unwrap(), 315_360_000);
+        for bad in [i64::MIN, -1, 0, 3599, 315_360_001, i64::from(i32::MAX) + 1] {
+            assert_eq!(check(bad).unwrap_err().http_status(), 400, "{bad}");
+        }
+    }
+
+    /// The router, trusting the gateway headers so a test names its tenant,
+    /// with a policy-engine that gives `answer`.
+    async fn router(
+        store: Arc<dyn SecretStoreBackend>,
+        answer: Answer,
+        pool: Option<DbPool>,
+    ) -> (Router, crate::policy_client::tests::Calls) {
+        let (policy_url, calls) = serve(answer, None).await;
+        let unused = "http://127.0.0.1:1".to_string();
+        let router = build_router(
+            store,
+            unused.clone(),
+            AuditClient::new(unused.clone()),
+            PolicyClient::new(policy_url),
+            LeaseClient::new(unused),
+            pool,
+        );
+        (router, calls)
+    }
+
+    /// The schedule of `path`, as `tenant` (through the gateway headers).
+    async fn call(
+        router: &Router,
+        method: &str,
+        path: &str,
+        tenant: &str,
+        body: Option<serde_json::Value>,
+    ) -> (StatusCode, serde_json::Value) {
+        let headers = [
+            ("x-tenant-id", tenant),
+            ("x-principal-id", "tester"),
+            ("x-policies", "default"),
+        ];
+        let uri = format!("/v1/secret/rotation-schedule/{path}");
+        send(router, method, &uri, &headers, body).await
+    }
+
+    async fn send(
+        router: &Router,
+        method: &str,
+        uri: &str,
+        headers: &[(&str, &str)],
+        body: Option<serde_json::Value>,
+    ) -> (StatusCode, serde_json::Value) {
+        let mut req = Request::builder()
+            .uri(uri)
+            .method(method)
+            .header("content-type", "application/json");
+        for (name, value) in headers {
+            req = req.header(*name, *value);
+        }
+        let req = req
+            .body(body.map_or(Body::empty(), |b| Body::from(b.to_string())))
+            .unwrap();
+        let resp = router.clone().oneshot(req).await.unwrap();
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap_or_default())
+    }
+
+    fn schedule(interval_seconds: i64, webhook_url: &str) -> Option<serde_json::Value> {
+        Some(serde_json::json!({
+            "interval_seconds": interval_seconds,
+            "webhook_url": webhook_url,
+        }))
+    }
+
+    /// Reading asks for read, and setting or clearing for write, on the
+    /// secret's metadata, in the caller's own tenant. A refusal stops there.
+    #[tokio::test]
+    async fn the_schedule_is_authorised_against_the_secrets_metadata() {
+        let _g = auth_tests::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        std::env::set_var("VAULT_TRUST_GATEWAY_HEADERS", "true");
+        let (router, calls) = router(KvStore::new(), Answer::Deny, None).await;
+        let mut asked = Vec::new();
+        for (method, body) in [
+            ("GET", None),
+            ("PUT", schedule(86_400, "https://example.com/hook")),
+            ("DELETE", None),
+        ] {
+            let (status, _) = call(&router, method, "app/db/", "acme", body).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{method}");
+            let r = calls
+                .lock()
+                .unwrap()
+                .pop()
+                .expect("policy-engine was asked");
+            asked.push((r.tenant_id, r.action, r.resource));
+        }
+        std::env::remove_var("VAULT_TRUST_GATEWAY_HEADERS");
+        let want = |action: &str| {
+            (
+                "acme".to_string(),
+                action.to_string(),
+                "secret/metadata/app/db".to_string(),
+            )
+        };
+        assert_eq!(asked, [want("read"), want("write"), want("write")]);
+    }
+
+    /// An interval out of bounds, or a webhook URL that is not https, carries
+    /// a password, names a private address or a port but 443, is a 400
+    /// naming the field.
+    #[tokio::test]
+    async fn an_unsafe_schedule_is_refused() {
+        let _g = auth_tests::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        std::env::set_var("VAULT_TRUST_GATEWAY_HEADERS", "true");
+        let (router, _) = router(KvStore::new(), Answer::Allow, None).await;
+        let mut answers = Vec::new();
+        for (body, field) in [
+            (
+                schedule(3599, "https://example.com/hook"),
+                "interval_seconds",
+            ),
+            (
+                schedule(315_360_001, "https://example.com/hook"),
+                "interval_seconds",
+            ),
+            (schedule(3600, "http://example.com/hook"), "webhook_url"),
+            (
+                schedule(3600, "https://u:p@example.com/hook"),
+                "webhook_url",
+            ),
+            (
+                schedule(3600, "https://169.254.169.254/latest"),
+                "webhook_url",
+            ),
+            (schedule(3600, "https://[::1]/hook"), "webhook_url"),
+            (
+                schedule(3600, "https://example.com:8443/hook"),
+                "webhook_url",
+            ),
+        ] {
+            let (status, json) = call(&router, "PUT", "app/db", "acme", body).await;
+            answers.push((status, json["message"].to_string(), field));
+        }
+        // A rotation's webhook URL is held to the same rules, as is the
+        // in-memory backend's answer: it has no schedules.
+        let rotate = serde_json::json!({ "data": "eA==", "webhook_url": "http://example.com" });
+        let headers = [
+            ("x-tenant-id", "acme"),
+            ("x-principal-id", "tester"),
+            ("x-policies", "default"),
+        ];
+        let (status, json) = send(
+            &router,
+            "POST",
+            "/v1/secret/rotate/app/db",
+            &headers,
+            Some(rotate),
+        )
+        .await;
+        answers.push((status, json["message"].to_string(), "webhook_url"));
+        let (unsupported, _) = call(&router, "GET", "app/db", "acme", None).await;
+        std::env::remove_var("VAULT_TRUST_GATEWAY_HEADERS");
+        for (status, message, field) in answers {
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{message}");
+            assert!(message.contains(field), "{message}");
+        }
+        assert_eq!(unsupported, StatusCode::NOT_IMPLEMENTED);
+    }
+
+    /// A superuser's token acts on the tenant `X-Vault-Act-Tenant` names;
+    /// anyone else's header is ignored.
+    #[tokio::test]
+    async fn a_superuser_acts_on_the_tenant_it_names() {
+        use base64::Engine as _;
+        use jsonwebtoken::{encode, Algorithm, EncodingKey, Header};
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+
+        let _g = auth_tests::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        std::env::remove_var("VAULT_TRUST_GATEWAY_HEADERS");
+        // The system key, published as identity-service does.
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).unwrap();
+        let key = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let kid = format!("wslv-{}", uuid::Uuid::now_v7());
+        let jwks = serde_json::json!({ "keys": [{
+            "kty": "OKP", "crv": "Ed25519", "alg": "EdDSA", "kid": kid,
+            "x": base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(key.public_key()),
+            "wslv_owner": wslvault_core::auth::SYSTEM_KEY_OWNER,
+        }]});
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let jwks_url = format!("http://{}/jwks", listener.local_addr().unwrap());
+        let app = Router::new().route("/jwks", get(move || async move { Json(jwks) }));
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        std::env::set_var(wslvault_core::auth::JWKS_URL_ENV, jwks_url);
+
+        let (home, other) = (
+            uuid::Uuid::now_v7().to_string(),
+            uuid::Uuid::now_v7().to_string(),
+        );
+        let mut header = Header::new(Algorithm::EdDSA);
+        header.kid = Some(kid);
+        let claims = serde_json::json!({
+            "sub": "root", "tenant_id": home, "policies": [], "superuser": true,
+            "exp": chrono::Utc::now().timestamp() + 600,
+        });
+        let token = encode(&header, &claims, &EncodingKey::from_ed_der(pkcs8.as_ref())).unwrap();
+        let bearer = format!("Bearer {token}");
+
+        let (router, calls) = router(KvStore::new(), Answer::Deny, None).await;
+        let uri = "/v1/secret/rotation-schedule/app/db";
+        let mut asked = Vec::new();
+        for (method, body) in [
+            ("GET", None),
+            ("PUT", schedule(3600, "https://example.com/hook")),
+            ("DELETE", None),
+        ] {
+            let headers = [
+                ("authorization", bearer.as_str()),
+                ("x-vault-act-tenant", &other),
+            ];
+            let (status, json) = send(&router, method, uri, &headers, body).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{method}: {json}");
+            asked.push(calls.lock().unwrap().pop().expect("asked").tenant_id);
+        }
+        std::env::set_var("VAULT_TRUST_GATEWAY_HEADERS", "true");
+        let headers = [
+            ("x-tenant-id", "acme"),
+            ("x-principal-id", "tester"),
+            ("x-policies", "default"),
+            ("x-vault-act-tenant", &other),
+        ];
+        let (status, _) = send(&router, "GET", uri, &headers, None).await;
+        asked.push(calls.lock().unwrap().pop().expect("asked").tenant_id);
+        std::env::remove_var("VAULT_TRUST_GATEWAY_HEADERS");
+        std::env::remove_var(wslvault_core::auth::JWKS_URL_ENV);
+
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(asked, [&*other, &*other, &*other, "acme"]);
+    }
+
+    /// A pool and two new tenants, when `DATABASE_URL` is set.
+    async fn db_tenants() -> Option<(DbPool, uuid::Uuid, uuid::Uuid)> {
+        let url = std::env::var("DATABASE_URL").ok()?;
+        let pool = DbPool::connect(&wslvault_core::config::DatabaseConfig {
+            url,
+            ..Default::default()
+        })
+        .await
+        .expect("DATABASE_URL is set but unreachable");
+        let (a, b) = (uuid::Uuid::now_v7(), uuid::Uuid::now_v7());
+        // Cross-tenant: a new tenant's quota row is row-level secured.
+        let mut scope = pool.begin_cross_tenant("test: tenants").await.unwrap();
+        for t in [a, b] {
+            sqlx::query(
+                "INSERT INTO system.tenants (id, slug, display_name, tier, root_key_id)
+                 VALUES ($1, $2, 'schedule test', 'shared', 'test')",
+            )
+            .bind(t)
+            .bind(format!("schedule-test-{t}"))
+            .execute(scope.conn())
+            .await
+            .unwrap();
+        }
+        scope.commit().await.unwrap();
+        Some((pool, a, b))
+    }
+
+    /// Run `sql` on a secret of `tenant`, in its scope; returns the first
+    /// column of its row as text.
+    async fn sql(pool: &DbPool, tenant: uuid::Uuid, path: &str, sql: &str) -> Option<String> {
+        let tid = wslvault_core::TenantId(tenant);
+        let mut scope = pool.begin_tenant(&tid).await.unwrap();
+        let out = sqlx::query_scalar(sql)
+            .bind(tenant)
+            .bind(path)
+            .fetch_optional(scope.conn())
+            .await
+            .unwrap();
+        scope.commit().await.unwrap();
+        out
+    }
+
+    async fn updated_at(pool: &DbPool, tenant: uuid::Uuid, path: &str) -> String {
+        let q = "SELECT updated_at::text FROM shared.secrets WHERE tenant_id = $1 AND path = $2";
+        sql(pool, tenant, path, q).await.unwrap()
+    }
+
+    /// Seconds from now to a response's `next_rotation_at`.
+    fn due_in(json: &serde_json::Value) -> i64 {
+        let at = chrono::DateTime::parse_from_rfc3339(json["next_rotation_at"].as_str().unwrap());
+        (at.unwrap().with_timezone(&chrono::Utc) - chrono::Utc::now()).num_seconds()
+    }
+
+    /// The whole life of a schedule, in Postgres: set, read, never postponed
+    /// by a change, kept by a write, moved by a confirmed rotation, cleared.
+    /// None of it moves updated_at (replication's order). Another tenant can
+    /// neither see nor change it, and an EPHEMERAL secret takes none.
+    #[tokio::test]
+    async fn a_schedule_is_set_read_and_cleared_in_its_own_tenant() {
+        let Some((pool, a, b)) = db_tenants().await else {
+            return;
+        };
+        let _g = auth_tests::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        std::env::set_var("VAULT_TRUST_GATEWAY_HEADERS", "true");
+        let backend = Arc::new(crate::pg_store::PgSecretBackend::new(pool.clone()));
+        let (router, _) = router(backend.clone(), Answer::Allow, Some(pool.clone())).await;
+        let (ta, tb) = (a.to_string(), b.to_string());
+        let put = |tenant: &str, path: &'static str| {
+            let (backend, tenant) = (backend.clone(), tenant.to_string());
+            async move {
+                backend
+                    .put(
+                        &tenant,
+                        path,
+                        "ct".into(),
+                        "dek".into(),
+                        None,
+                        Default::default(),
+                        None,
+                    )
+                    .await
+                    .unwrap();
+            }
+        };
+        put(&ta, "app/db").await;
+        let written_at = updated_at(&pool, a, "app/db").await;
+        let hook = "https://example.com/hook";
+
+        let (status, set) = call(&router, "PUT", "app/db", &ta, schedule(86_400, hook)).await;
+        assert_eq!(status, StatusCode::OK, "{set}");
+        assert_eq!(set["secret_type"], "ROTATION_REQUIRED");
+        assert_eq!(set["interval_seconds"], 86_400);
+        assert_eq!(set["webhook_url"], hook);
+        assert!((86_340..=86_400).contains(&due_in(&set)), "{set}");
+        assert_eq!(
+            call(&router, "GET", "app/db", &ta, None).await,
+            (StatusCode::OK, set.clone())
+        );
+
+        // Another tenant's secret at the same path is its own: setting and
+        // clearing its schedule leaves this one alone...
+        put(&tb, "app/db").await;
+        let (status, theirs) = call(&router, "GET", "app/db", &tb, None).await;
+        assert_eq!(
+            (status, &theirs["secret_type"]),
+            (StatusCode::OK, &"STALE_TTL".into())
+        );
+        let (_, theirs) = call(&router, "PUT", "app/db", &tb, schedule(3600, hook)).await;
+        assert_eq!(theirs["interval_seconds"], 3600, "{theirs}");
+        let (_, theirs) = call(&router, "DELETE", "app/db", &tb, None).await;
+        assert_eq!(theirs["secret_type"], "STALE_TTL", "{theirs}");
+        assert_eq!(call(&router, "GET", "app/db", &ta, None).await.1, set);
+        // ...and a secret it does not have is not there for it.
+        put(&ta, "app/a-only").await;
+        for (method, body) in [
+            ("GET", None),
+            ("PUT", schedule(3600, hook)),
+            ("DELETE", None),
+        ] {
+            let (status, json) = call(&router, method, "app/a-only", &tb, body).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{method}: {json}");
+        }
+        let (_, mine) = call(&router, "GET", "app/a-only", &ta, None).await;
+        assert_eq!(mine["secret_type"], "STALE_TTL", "{mine}");
+        assert_eq!(
+            call(&router, "PUT", "app/none", &ta, schedule(3600, hook))
+                .await
+                .0,
+            StatusCode::NOT_FOUND
+        );
+
+        // A longer interval or a new webhook does not postpone it...
+        let other = "https://hooks.example.com/rotate";
+        let (_, later) = call(&router, "PUT", "app/db", &ta, schedule(30 * 86_400, other)).await;
+        assert_eq!(
+            (&later["interval_seconds"], &later["webhook_url"]),
+            (&serde_json::json!(30 * 86_400), &serde_json::json!(other))
+        );
+        assert_eq!(later["next_rotation_at"], set["next_rotation_at"]);
+        // ...a shorter one brings it forward...
+        let (_, sooner) = call(&router, "PUT", "app/db", &ta, schedule(7200, hook)).await;
+        assert!((7140..=7200).contains(&due_in(&sooner)), "{sooner}");
+        // ...and an overdue one stays overdue.
+        let q = "UPDATE shared.secrets SET next_rotation_at = now() - interval '1 day'
+                 WHERE tenant_id = $1 AND path = $2 RETURNING path";
+        sql(&pool, a, "app/db", q).await.unwrap();
+        let (_, overdue) = call(&router, "PUT", "app/db", &ta, schedule(7200, hook)).await;
+        assert!(due_in(&overdue) < -86_000, "{overdue}");
+        // None of it moved updated_at (046): replication orders by it.
+        assert_eq!(updated_at(&pool, a, "app/db").await, written_at);
+
+        // A write keeps it (039).
+        put(&ta, "app/db").await;
+        let (_, kept) = call(&router, "GET", "app/db", &ta, None).await;
+        assert_eq!(kept, overdue);
+
+        // A confirmed rotation moves it an interval ahead (047).
+        let (rotation, _) = backend
+            .initiate_rotation(&ta, "app/db", "ct2".into(), "dek".into(), "t", None, None)
+            .await
+            .unwrap();
+        backend
+            .confirm_rotation(&ta, "app/db", &rotation, "t")
+            .await
+            .unwrap();
+        let (_, rotated) = call(&router, "GET", "app/db", &ta, None).await;
+        assert!((7140..=7200).contains(&due_in(&rotated)), "{rotated}");
+        assert!(rotated["last_rotated_at"].is_string(), "{rotated}");
+        let rotated_at = updated_at(&pool, a, "app/db").await;
+        assert_ne!(rotated_at, written_at, "a write moves updated_at");
+
+        let cleared = serde_json::json!({
+            "path": "app/db",
+            "secret_type": "STALE_TTL",
+            "interval_seconds": null,
+            "webhook_url": null,
+            "next_rotation_at": null,
+            "last_rotated_at": rotated["last_rotated_at"],
+        });
+        for _ in 0..2 {
+            assert_eq!(
+                call(&router, "DELETE", "app/db", &ta, None).await,
+                (StatusCode::OK, cleared.clone())
+            );
+        }
+        assert_eq!(updated_at(&pool, a, "app/db").await, rotated_at);
+
+        // A due date left behind on an unscheduled secret is not inherited.
+        let q = "UPDATE shared.secrets SET next_rotation_at = now() - interval '1 day'
+                 WHERE tenant_id = $1 AND path = $2 RETURNING path";
+        sql(&pool, a, "app/db", q).await.unwrap();
+        let (_, fresh) = call(&router, "PUT", "app/db", &ta, schedule(3600, hook)).await;
+        assert!((3540..=3600).contains(&due_in(&fresh)), "{fresh}");
+
+        // An EPHEMERAL secret takes no schedule, and clearing keeps its type.
+        put(&ta, "app/eph").await;
+        let q = "UPDATE shared.secrets SET secret_type = 'EPHEMERAL'
+                 WHERE tenant_id = $1 AND path = $2 RETURNING path";
+        sql(&pool, a, "app/eph", q).await.unwrap();
+        let (status, json) = call(&router, "PUT", "app/eph", &ta, schedule(3600, hook)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+        assert!(
+            json["message"].as_str().unwrap().contains("EPHEMERAL"),
+            "{json}"
+        );
+        // Clearing removes a schedule set by hand, whatever the type, and
+        // keeps the type unless it is ROTATION_REQUIRED.
+        let hand_set = "UPDATE shared.secrets SET rotation_interval_seconds = 3600,
+                            webhook_url = 'https://example.com/x', next_rotation_at = now()
+                        WHERE tenant_id = $1 AND path = $2 RETURNING path";
+        for (path, kept) in [("app/eph", "EPHEMERAL"), ("app/a-only", "STALE_TTL")] {
+            sql(&pool, a, path, hand_set).await.unwrap();
+            let (status, json) = call(&router, "DELETE", path, &ta, None).await;
+            assert_eq!(status, StatusCode::OK, "{json}");
+            assert_eq!(
+                [
+                    &json["secret_type"],
+                    &json["interval_seconds"],
+                    &json["webhook_url"],
+                    &json["next_rotation_at"]
+                ],
+                [
+                    &serde_json::json!(kept),
+                    &serde_json::Value::Null,
+                    &serde_json::Value::Null,
+                    &serde_json::Value::Null
+                ],
+                "{path}"
+            );
+        }
+
+        // Setting or clearing resets the sweep's failure backoff (053).
+        let failing = "UPDATE shared.secrets SET rotation_failures = 3, rotation_failed_at = now()
+                       WHERE tenant_id = $1 AND path = $2 RETURNING path";
+        let failures = "SELECT rotation_failures::text || ',' || (rotation_failed_at IS NULL)
+                        FROM shared.secrets WHERE tenant_id = $1 AND path = $2";
+        for (method, body) in [("PUT", schedule(3600, hook)), ("DELETE", None)] {
+            sql(&pool, a, "app/db", failing).await.unwrap();
+            assert_eq!(
+                call(&router, method, "app/db", &ta, body).await.0,
+                StatusCode::OK
+            );
+            assert_eq!(
+                sql(&pool, a, "app/db", failures).await.as_deref(),
+                Some("0,true"),
+                "{method}"
+            );
+        }
+
+        // A secret whose every version is deleted takes no schedule.
+        put(&ta, "app/gone").await;
+        let delete_all = "UPDATE shared.secret_versions SET deleted_at = now()
+                          WHERE secret_id = (SELECT id FROM shared.secrets
+                                             WHERE tenant_id = $1 AND path = $2)
+                          RETURNING secret_id::text";
+        sql(&pool, a, "app/gone", delete_all).await.unwrap();
+        let (status, json) = call(&router, "PUT", "app/gone", &ta, schedule(3600, hook)).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{json}");
+        std::env::remove_var("VAULT_TRUST_GATEWAY_HEADERS");
     }
 }
 
@@ -2918,6 +3695,21 @@ mod list_tests {
             _: &str,
             _: &str,
         ) -> Result<Option<RotationInfo>, VaultError> {
+            unimplemented!()
+        }
+        async fn rotation_schedule(
+            &self,
+            _: &str,
+            _: &str,
+        ) -> Result<wslvault_core::types::secret::SecretMetadata, VaultError> {
+            unimplemented!()
+        }
+        async fn set_rotation_schedule(
+            &self,
+            _: &str,
+            _: &str,
+            _: Option<(i32, &str)>,
+        ) -> Result<wslvault_core::types::secret::SecretMetadata, VaultError> {
             unimplemented!()
         }
     }

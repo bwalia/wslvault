@@ -40,3 +40,7 @@ utoipa-swagger-ui = { workspace = true }
 
 [build-dependencies]
 tonic-build = { workspace = true }
+
+[dev-dependencies]
+# Signs the EdDSA superuser token the act-as test presents.
+ring = { workspace = true }

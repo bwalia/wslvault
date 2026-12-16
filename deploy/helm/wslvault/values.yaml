@@ -560,6 +560,11 @@ leaseManager:
     tag: ""
   httpPort: 8084
   grpcPort: 50055
+  # -- With networkPolicies.enabled, let the rotation sweep reach tenants'
+  # rotation webhooks: https (443) on public addresses only. Without it every
+  # rotation reminder fails at connect.
+  webhookEgress:
+    enabled: true
   resources:
     requests:
       cpu: "100m"

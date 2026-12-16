@@ -160,6 +160,8 @@ impl VaultError {
             | VaultError::InvalidPath { .. }
             | VaultError::InvalidOperation { .. } => 400,
             VaultError::ServiceUnavailable { .. } => 503,
+            // This backend lacks it (the in-memory one); retrying will not help.
+            VaultError::UnsupportedOperation { .. } => 501,
             VaultError::LeaseExpired { .. } => 403,
             _ => 500,
         }

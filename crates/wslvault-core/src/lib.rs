@@ -22,6 +22,7 @@ pub mod seal;
 pub mod traits;
 pub mod types;
 pub mod url_path;
+pub mod webhook;
 
 // Re-export the most commonly used types at crate root for ergonomics.
 pub use error::VaultError;

@@ -15,7 +15,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use tokio::sync::RwLock;
 use uuid::Uuid;
-use wslvault_core::types::secret::VersionStatus;
+use wslvault_core::types::secret::{SecretMetadata, VersionStatus};
 use wslvault_core::VaultError;
 use wslvault_storage::secret_store::ListedSecret;
 
@@ -154,6 +154,23 @@ pub trait SecretStoreBackend: Send + Sync + std::fmt::Debug {
         tenant_id: &str,
         path: &str,
     ) -> Result<Option<RotationInfo>, VaultError>;
+
+    /// A secret's metadata, which carries its rotation schedule. Postgres
+    /// only, as rotations are: the lease-manager's sweep reads it there.
+    async fn rotation_schedule(
+        &self,
+        tenant_id: &str,
+        path: &str,
+    ) -> Result<SecretMetadata, VaultError>;
+
+    /// Set (`Some((interval_secs, webhook_url))`) or clear (`None`) a secret's
+    /// rotation schedule, and return its metadata as it then is.
+    async fn set_rotation_schedule(
+        &self,
+        tenant_id: &str,
+        path: &str,
+        schedule: Option<(i32, &str)>,
+    ) -> Result<SecretMetadata, VaultError>;
 }
 
 /// Default maximum number of versions retained per secret when not specified by the caller.
@@ -709,6 +726,29 @@ impl SecretStoreBackend for KvStore {
         _path: &str,
     ) -> Result<Option<RotationInfo>, VaultError> {
         Ok(None)
+    }
+
+    async fn rotation_schedule(
+        &self,
+        _tenant_id: &str,
+        _path: &str,
+    ) -> Result<SecretMetadata, VaultError> {
+        Err(VaultError::UnsupportedOperation {
+            engine_type: "kv_memory".into(),
+            operation: "rotation_schedule".into(),
+        })
+    }
+
+    async fn set_rotation_schedule(
+        &self,
+        _tenant_id: &str,
+        _path: &str,
+        _schedule: Option<(i32, &str)>,
+    ) -> Result<SecretMetadata, VaultError> {
+        Err(VaultError::UnsupportedOperation {
+            engine_type: "kv_memory".into(),
+            operation: "set_rotation_schedule".into(),
+        })
     }
 }
 

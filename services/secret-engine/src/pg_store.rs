@@ -10,7 +10,9 @@
 use std::collections::HashMap;
 
 use async_trait::async_trait;
-use wslvault_core::types::secret::{SecretEngine, SecretEnvironment, VersionStatus};
+use wslvault_core::types::secret::{
+    SecretEngine, SecretEnvironment, SecretMetadata, VersionStatus,
+};
 use wslvault_core::types::tenant::TenantId;
 use wslvault_core::VaultError;
 use wslvault_storage::pool::DbPool;
@@ -556,6 +558,33 @@ impl SecretStoreBackend for PgSecretBackend {
             grace_ends_at: r.grace_ends_at,
             expires_at: r.expires_at,
         }))
+    }
+
+    async fn rotation_schedule(
+        &self,
+        tenant_id: &str,
+        path: &str,
+    ) -> Result<SecretMetadata, VaultError> {
+        let tid = Self::parse_tenant_id(tenant_id)?;
+        let mut scope = self.pool.begin_tenant(&tid).await?;
+        let meta = secret_store::get_secret_metadata(scope.conn(), &tid, path).await?;
+        scope.commit().await?;
+        Ok(meta)
+    }
+
+    /// Not announced to peers: see `secret_store::set_rotation_schedule`.
+    async fn set_rotation_schedule(
+        &self,
+        tenant_id: &str,
+        path: &str,
+        schedule: Option<(i32, &str)>,
+    ) -> Result<SecretMetadata, VaultError> {
+        let tid = Self::parse_tenant_id(tenant_id)?;
+        let mut scope = self.pool.begin_tenant(&tid).await?;
+        secret_store::set_rotation_schedule(scope.conn(), &tid, path, schedule).await?;
+        let meta = secret_store::get_secret_metadata(scope.conn(), &tid, path).await?;
+        scope.commit().await?;
+        Ok(meta)
     }
 }
 
