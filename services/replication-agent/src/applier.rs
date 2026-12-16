@@ -1069,7 +1069,8 @@ async fn apply_tenant_update(
 }
 
 /// Apply a `region_promote` event: promote the specified region to `active`
-/// status in the local `system.regions` table and emit an audit record.
+/// status in the local `system.regions` table, and log it (the agent has no
+/// audit client; see below).
 ///
 /// If the promoted region is THIS region (`local_region`), we additionally
 /// mark all other regions as `degraded` so that the gateway stops routing
@@ -1130,34 +1131,17 @@ async fn apply_region_promote(
         );
     }
 
-    // Write an audit record for the promotion event.
-    // We use the system-level audit_events table (tenant_id = nil UUID) so
-    // the event is not gated by any tenant's RLS policy.
-    let audit_detail = serde_json::json!({
-        "event": "region_promote",
-        "target_region": target_region,
-        "initiated_by": initiated_by,
-        "source_region": event.source_region,
-        "local_region": local_region,
-    });
-    sqlx::query(
-        r#"
-        INSERT INTO shared.audit_events
-            (id, tenant_id, principal_id, action, resource, outcome, details, origin_region)
-        VALUES
-            (gen_random_uuid(), '00000000-0000-0000-0000-000000000000'::uuid,
-             'replication-agent', 'region_promote', $1, 'success', $2, $3)
-        "#,
-    )
-    .bind(target_region)
-    .bind(&audit_detail)
-    .bind(local_region)
-    .execute(&mut *pool)
-    .await?;
-
-    info!(
+    // Logged, not written to shared.audit_events: a row inserted here carries
+    // no signature and no chain position, so it shows in the nil tenant's log
+    // as a record that can never verify. This agent has no audit client.
+    // ponytail: a promotion reaches no audit log (region-health's promote
+    // handler doesn't emit one either); emit it there via audit gRPC if needed.
+    warn!(
         target_region,
-        "region_promote applied: region status updated and audit record written"
+        initiated_by,
+        source_region = %event.source_region,
+        local_region,
+        "region_promote applied: region status updated"
     );
 
     Ok(())
