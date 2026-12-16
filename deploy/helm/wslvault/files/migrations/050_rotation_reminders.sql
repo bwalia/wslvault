@@ -20,27 +20,34 @@
 --   The sweep no longer reads or writes rotation_status; initiate, confirm
 --   and settle own it. A secret is due when next_rotation_at has passed, no
 --   live rotation (pending_activation, not yet past expires_at) exists, and
---   it was never reminded, or last reminded before next_rotation_at (a
---   confirm moved it), or longer ago than the sweep's ROTATION_RENOTIFY_SECS
---   (a day by default).
+--   its tenant is not deleted, and it was never reminded, or last reminded
+--   before next_rotation_at (a confirm moved it), or longer ago than the
+--   sweep's ROTATION_RENOTIFY_SECS (a day by default).
 --
 --   Secrets the old sweep marked 'pending' with no rotation in progress are
---   set back to 'none' here. One with a pending_activation rotation, live or
---   expired, keeps 'pending': settle resets it when it expires the rotation.
+--   set back to 'none' here, and count as reminded now: the old sweep has
+--   reminded them, so the new one waits ROTATION_RENOTIFY_SECS. An old pod
+--   still running may remind them once more, as it sees 'none'. One with a
+--   pending_activation rotation, live or expired, keeps 'pending': settle
+--   resets it when it expires the rotation.
 --
 --   Neither update moves updated_at: 046's trigger moves it only with
 --   current_version, and replication orders secrets by it. The old sweep
 --   ignores the new column, so it keeps working until its pod is replaced.
 
--- Adding the column takes an ACCESS EXCLUSIVE lock on shared.secrets, briefly.
--- Queue behind an open transaction for at most this long, rather than block
--- every secret read behind the queued lock. The migration job retries.
+-- Adding the column takes an ACCESS EXCLUSIVE lock on shared.secrets, and the
+-- migration job runs this file in one transaction, so the lock is held until
+-- the UPDATE below commits: every secret read and write waits for it, about a
+-- second per million secrets. Queue behind an open transaction for at most
+-- this long, rather than block every secret read behind the queued lock. The
+-- migration job retries.
 SET lock_timeout = '10s';
 
 ALTER TABLE shared.secrets ADD COLUMN IF NOT EXISTS rotation_notified_at TIMESTAMPTZ;
 
 UPDATE shared.secrets s
-SET rotation_status = 'none'
+SET rotation_status = 'none',
+    rotation_notified_at = COALESCE(s.rotation_notified_at, now())
 WHERE s.rotation_status = 'pending'
   AND NOT EXISTS (
       SELECT 1 FROM shared.secret_rotations r
