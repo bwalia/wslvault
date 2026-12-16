@@ -718,12 +718,21 @@ impl IdentityService for IdentityServiceImpl {
             return Err(Status::invalid_argument("name must not be empty"));
         }
 
-        let principal_id = Uuid::now_v7().to_string();
-        let ttl_seconds = if req.ttl_seconds > 0 {
-            req.ttl_seconds
-        } else {
-            DEFAULT_TTL_SECONDS
+        // 0 is proto3's "unset". Above the cap the token would outlive the
+        // lease that tracks it (lease-manager caps a token lease there), and
+        // the response carries no expiry, so a shortened token is refused
+        // rather than silently issued.
+        let ttl_seconds = match req.ttl_seconds {
+            0 => DEFAULT_TTL_SECONDS,
+            t if (1..=crate::lease_client::TOKEN_LEASE_MAX_TTL_SECONDS).contains(&t) => t,
+            _ => {
+                return Err(Status::invalid_argument(format!(
+                    "ttl_seconds must be between 1 and {}, or 0 for the default",
+                    crate::lease_client::TOKEN_LEASE_MAX_TTL_SECONDS
+                )))
+            }
         };
+        let principal_id = Uuid::now_v7().to_string();
 
         let record = PrincipalRecord {
             id: principal_id.clone(),
@@ -956,5 +965,38 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.code(), tonic::Code::Unavailable);
+    }
+
+    /// Mint with `ttl_seconds`; the token's lifetime on success.
+    async fn mint_with_ttl(ttl_seconds: i64) -> Result<i64, tonic::Code> {
+        let svc = svc();
+        let mut req = create_req("t1", Some(&admin_token("t1")));
+        req.get_mut().ttl_seconds = ttl_seconds;
+        let resp = svc
+            .create_service_account(req)
+            .await
+            .map_err(|e| e.code())?;
+        let claims = svc
+            .verify(&resp.into_inner().token)
+            .await
+            .expect("issued token verifies");
+        Ok(claims.exp - claims.iat)
+    }
+
+    /// A service-account token is bounded like a lease: no longer than the
+    /// lease that tracks it, never negative, and 0 means the default.
+    #[tokio::test]
+    async fn service_account_ttl_is_bounded() {
+        let max = crate::lease_client::TOKEN_LEASE_MAX_TTL_SECONDS;
+        assert_eq!(mint_with_ttl(0).await, Ok(DEFAULT_TTL_SECONDS));
+        assert_eq!(mint_with_ttl(1).await, Ok(1));
+        assert_eq!(mint_with_ttl(max).await, Ok(max));
+        for refused in [max + 1, i64::MAX, -1, i64::MIN] {
+            assert_eq!(
+                mint_with_ttl(refused).await,
+                Err(tonic::Code::InvalidArgument),
+                "ttl_seconds {refused}"
+            );
+        }
     }
 }

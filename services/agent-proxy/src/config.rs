@@ -87,12 +87,17 @@ impl Route {
         if self.allowed_principals.is_empty() {
             return true;
         }
+        // Kubernetes principals were `ns:sa` before they took the `k8s:`
+        // prefix, so a pattern written that way still matches them. A `k8s:`
+        // pattern matches only Kubernetes principals.
+        let unprefixed = principal.strip_prefix("k8s:");
+        let matches = |p: &str, principal: &str| match p.strip_suffix('*') {
+            Some(prefix) => principal.starts_with(prefix),
+            None => p == principal,
+        };
         self.allowed_principals
             .iter()
-            .any(|p| match p.strip_suffix('*') {
-                Some(prefix) => principal.starts_with(prefix),
-                None => p == principal,
-            })
+            .any(|p| matches(p, principal) || unprefixed.is_some_and(|u| matches(p, u)))
     }
 
     pub fn policy_allowed(&self, policies: &[String]) -> bool {
@@ -331,9 +336,25 @@ mod tests {
         let r = routes.get("anthropic").unwrap();
         assert!(r.principal_allowed("agents:claude-coder"));
         assert!(!r.principal_allowed("agents:other"));
+        // A pattern from before the `k8s:` prefix matches either form.
+        assert!(r.principal_allowed("k8s:agents:claude-coder"));
+        assert!(!r.principal_allowed("k8s:agents:other"));
+        assert!(!r.principal_allowed("azure:agents:claude-coder"));
         assert!(r.policy_allowed(&["x".into(), "agent-claude".into()]));
         assert!(!r.policy_allowed(&["x".into()]));
         assert!(!r.policy_allowed(&[]));
+    }
+
+    /// A `k8s:` pattern names Kubernetes service accounts only: an Azure
+    /// object id or an mTLS name that happens to look like `ns:sa` is not one.
+    #[test]
+    fn a_k8s_pattern_matches_only_kubernetes_principals() {
+        let raw = GOOD.replace("agents:claude-*", "k8s:azure:*");
+        let routes = Routes::parse(&raw, false).unwrap();
+        let r = routes.get("anthropic").unwrap();
+        assert!(r.principal_allowed("k8s:azure:3f2b8c1e"));
+        assert!(!r.principal_allowed("azure:3f2b8c1e"));
+        assert!(!r.principal_allowed("azure:x"));
     }
 
     #[test]

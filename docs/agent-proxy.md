@@ -61,7 +61,7 @@ same way under its own ServiceAccount and role.
 | Token verifies (HS256 or EdDSA via JWKS, not expired) | 401 / 407 |
 | Token tenant = the broker's tenant | 403 `tenant_mismatch` |
 | Token holds one of the route's `allowed_policies` | 403 `policy_denied` |
-| Principal (`namespace:serviceaccount`) matches `allowed_principals` | 403 `principal_denied` |
+| Principal (`k8s:namespace:serviceaccount`) matches `allowed_principals` | 403 `principal_denied` |
 | Method in `allowed_methods`, path under `allowed_path_prefixes`, no dot-segments | 403 / 400 |
 | Destination host is a configured route | 403 `egress_denied` |
 | `CONNECT` tunnels | 403 `tunnel_refused` |
@@ -184,9 +184,12 @@ Route fields:
 - **Required:** `upstream`, `allowed_policies`, `secret_path` and
   `inject_header`.
 - **Optional:** `hosts`, `allowed_principals` (a trailing `*` is a prefix
-  match), `secret_key`, `inject_format` (default `{secret}`, e.g.
-  `Bearer {secret}`), `allowed_methods`, `allowed_path_prefixes` and
-  `strip_headers`.
+  match). A Kubernetes login is `k8s:<namespace>:<serviceaccount>`. A
+  pattern without `k8s:` also matches it, and the `ns:sa` tokens issued before
+  the prefix; a `k8s:` pattern matches Kubernetes logins only, so move to it an
+  hour after identity-service runs the prefix. Also `secret_key`,
+  `inject_format` (default `{secret}`, e.g. `Bearer {secret}`),
+  `allowed_methods`, `allowed_path_prefixes` and `strip_headers`.
 - **Validation:** unknown fields, an empty `allowed_policies` and a non-https
   upstream all fail startup.
 
