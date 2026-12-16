@@ -281,6 +281,25 @@ pub async fn list_secrets(
         .collect())
 }
 
+/// The labels a write's custom metadata sets: `environment`, and `tags` as a
+/// comma-separated list. `None` keeps the stored value: KV v2 and gRPC writes
+/// carry no labels.
+pub fn labels_from_metadata(
+    custom_metadata: &HashMap<String, String>,
+) -> (Option<SecretEnvironment>, Option<Vec<String>>) {
+    let environment = custom_metadata
+        .get("environment")
+        .and_then(|s| s.parse().ok());
+    let tags = custom_metadata.get("tags").map(|s| {
+        s.split(',')
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(str::to_string)
+            .collect()
+    });
+    (environment, tags)
+}
+
 /// Write a new secret version using the atomic upsert function.
 #[allow(clippy::too_many_arguments)]
 pub async fn upsert_secret_version(

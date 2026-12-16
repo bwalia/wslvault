@@ -957,3 +957,48 @@ func TestClient_ConnectionError_ReturnsVaultConnectionError(t *testing.T) {
 		t.Fatalf("expected *VaultConnectionError, got %T: %v", err, err)
 	}
 }
+
+// A "." or ".." segment would be collapsed by URL handling or a proxy, so
+// Put("../destroy/x") would reach the destroy route. It must never be sent;
+// other reserved characters are encoded and stay inside the path.
+func TestPathsAreEncodedAndDotSegmentsRefused(t *testing.T) {
+	var seen []string
+	_, client := newHandlerServer(t, func(w http.ResponseWriter, r *http.Request) {
+		seen = append(seen, r.Method+" "+r.URL.EscapedPath())
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{}`))
+	})
+	ctx := context.Background()
+
+	var invalid *wslvault.VaultInvalidPathError
+	for _, p := range []string{"../destroy/x", "a/./b", "..", "", "/", "a//b", `..\x`} {
+		_, err := client.Secrets.Put(ctx, p, map[string]interface{}{"k": "v"})
+		if !errors.As(err, &invalid) {
+			t.Fatalf("Put(%q): want VaultInvalidPathError, got %v", p, err)
+		}
+	}
+	// A name is one segment: its "/" is encoded, and its dot parts still refused.
+	for _, id := range []string{"..", "", "../x", `x\..`} {
+		if err := client.Leases.Revoke(ctx, id); !errors.As(err, &invalid) {
+			t.Fatalf("Revoke(%q): want VaultInvalidPathError, got %v", id, err)
+		}
+	}
+	if _, err := client.Policies.Get(ctx, ""); !errors.As(err, &invalid) {
+		t.Fatalf(`Policies.Get(""): want VaultInvalidPathError, got %v`, err)
+	}
+	if len(seen) != 0 {
+		t.Fatalf("nothing may be sent for a dot segment, sent %v", seen)
+	}
+
+	_, _ = client.Secrets.Put(ctx, "/app/a?x#y/", map[string]interface{}{"k": "v"})
+	_, _ = client.Policies.Get(ctx, "wslvault:platform-admin")
+	_ = client.Leases.Revoke(ctx, "a/b")
+	want := []string{
+		"POST /v1/secret/data/app/a%3Fx%23y",
+		"GET /v1/policies/wslvault:platform-admin",
+		"POST /v1/leases/a%2Fb/revoke",
+	}
+	if strings.Join(seen, "\n") != strings.Join(want, "\n") {
+		t.Fatalf("paths sent:\n%s\nwant:\n%s", strings.Join(seen, "\n"), strings.Join(want, "\n"))
+	}
+}

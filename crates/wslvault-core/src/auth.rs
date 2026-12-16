@@ -499,12 +499,22 @@ pub const ACT_AS_TENANT_HEADER: &str = "x-vault-act-tenant";
 /// Returns the tenant actually operated on, and whether it differed from the
 /// superuser's home tenant — callers use that to audit the crossing rather than
 /// letting it pass as an ordinary request.
+///
+/// A UUID is returned in its canonical lowercase form. Tenant ids end up in
+/// strings (encryption AAD, key cache keys), so `ABC…`, `{abc…}` and
+/// `urn:uuid:abc…` must not name a different tenant than `abc…`: a tenant KEK
+/// minted under one spelling would never unwrap under another.
 pub fn act_as_tenant(identity: &Identity, headers: &HeaderMap) -> (String, bool) {
     if !identity.superuser {
         return (identity.tenant_id.clone(), false);
     }
-    match header_value(headers, ACT_AS_TENANT_HEADER) {
-        Some(t) if t != identity.tenant_id => (t.to_string(), true),
+    let named = header_value(headers, ACT_AS_TENANT_HEADER).map(|t| {
+        uuid::Uuid::parse_str(t)
+            .map(|u| u.to_string())
+            .unwrap_or_else(|_| t.to_string())
+    });
+    match named {
+        Some(t) if t != identity.tenant_id => (t, true),
         _ => (identity.tenant_id.clone(), false),
     }
 }
@@ -1001,6 +1011,30 @@ mod tests {
         let (tenant, crossed) = act_as_tenant(&identity(true), &h);
         assert_eq!(tenant, "home-tenant");
         assert!(!crossed);
+    }
+
+    /// Every spelling of a tenant's UUID names that tenant, in one form.
+    #[test]
+    fn the_named_tenant_is_canonicalised() {
+        let canonical = "0193e5a2-7c1d-7b3e-8f00-0123456789ab";
+        for spelling in [
+            "0193E5A2-7C1D-7B3E-8F00-0123456789AB",
+            "{0193e5a2-7c1d-7b3e-8f00-0123456789ab}",
+            "urn:uuid:0193e5a2-7c1d-7b3e-8f00-0123456789ab",
+            "0193e5a27c1d7b3e8f000123456789ab",
+        ] {
+            let h = headers(&[(ACT_AS_TENANT_HEADER, spelling)]);
+            assert_eq!(act_as_tenant(&identity(true), &h), (canonical.into(), true));
+        }
+
+        let mut home = identity(true);
+        home.tenant_id = canonical.into();
+        let h = headers(&[(ACT_AS_TENANT_HEADER, "0193E5A2-7C1D-7B3E-8F00-0123456789AB")]);
+        assert_eq!(
+            act_as_tenant(&home, &h),
+            (canonical.into(), false),
+            "another spelling of the home tenant is not a crossing"
+        );
     }
 
     /// The superuser flag must never be derivable from a request. This pins

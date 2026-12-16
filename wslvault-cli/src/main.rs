@@ -6,6 +6,20 @@ mod mcp;
 mod output;
 #[allow(dead_code)]
 mod secrets;
+// One copy of the rule, shared with the SDK and MCP server without making the
+// CLI depend on wslvault-core.
+#[path = "../../crates/wslvault-core/src/url_path.rs"]
+mod url_path_rules;
+
+/// A secret path from user input, as URL path segments (no `.`/`..`).
+fn url_path(path: &str) -> anyhow::Result<String> {
+    url_path_rules::encode_path(path).map_err(anyhow::Error::msg)
+}
+
+/// A name from user input (id, policy, key, region) as one URL path segment.
+fn url_segment(name: &str) -> anyhow::Result<String> {
+    url_path_rules::encode_segment(name).map_err(anyhow::Error::msg)
+}
 
 use clap::Parser;
 use colored::Colorize;

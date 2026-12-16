@@ -37,7 +37,11 @@ pub async fn execute(args: SyncArgs, ctx: &CommandContext) -> anyhow::Result<()>
             println!("{}", serde_json::to_string_pretty(&body)?);
         }
         SyncCommands::Logs { job_id } => {
-            let url = format!("{}/v1/sys/sync/jobs/{}/logs", base, job_id);
+            let url = format!(
+                "{}/v1/sys/sync/jobs/{}/logs",
+                base,
+                crate::url_segment(&job_id)?
+            );
             let mut req = client.get(&url);
             if let Some(ref t) = ctx.token {
                 req = req.bearer_auth(t);

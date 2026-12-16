@@ -36,7 +36,9 @@ import asyncio
 import base64
 import json as _json
 import logging
+import re
 from typing import Any, Optional, Type, TypeVar
+from urllib.parse import quote, unquote
 
 import httpx
 
@@ -44,6 +46,7 @@ from .exceptions import (
     VaultApiError,
     VaultAuthError,
     VaultConnectionError,
+    VaultInvalidPathError,
     VaultNotFoundError,
     VaultPermissionError,
 )
@@ -82,6 +85,38 @@ _T = TypeVar("_T")
 # resolve on retry.
 _RETRYABLE_STATUSES = frozenset({408, 429, 500, 502, 503, 504})
 
+# RFC 3986 path characters that need no encoding, so names that work today
+# (e.g. "wslvault:platform-admin") keep their wire form.
+_PCHAR = "!$&'()*+,;=:@"
+
+
+def _seg(name: str) -> str:
+    """A name (key, lease, policy, tenant) as one URL path segment."""
+    return quote(name, safe=_PCHAR)
+
+
+def _path(path: str) -> str:
+    """A secret path as URL path segments, outer slashes dropped as the server does."""
+    return quote(path.strip("/"), safe=_PCHAR + "/")
+
+
+def _safe_path(path: str) -> bool:
+    """Whether a request path may be sent.
+
+    The route templates never contain an empty, "." or ".." segment, so one
+    here came from a caller's path or name. URL handling (httpx included) and
+    proxies collapse dot segments, so "../destroy/x" would reach another
+    route, and an empty name would address the collection route. A name's own
+    "/" or "\\" arrives encoded; its parts are checked too, in case a hop
+    decodes them before cleaning the path.
+    """
+    for seg in path.split("/")[1:]:
+        if not seg or any(
+            part in (".", "..") for part in re.split(r"[/\\]", unquote(seg))
+        ):
+            return False
+    return True
+
 
 def _is_retryable(exc: Exception) -> bool:
     """Return True when *exc* represents an error worth retrying."""
@@ -117,7 +152,7 @@ class _SecretsSection(_BaseSection):
 
     async def get(self, path: str) -> SecretData:
         """Read a secret at *path*."""
-        data = await self._get(f"/v1/secret/data/{path}")
+        data = await self._get(f"/v1/secret/data/{_path(path)}")
         # On the wire `data` is base64(JSON object), not an object.
         data["data"] = _json.loads(base64.b64decode(data["data"], validate=True))
         return SecretData.model_validate(data)
@@ -125,14 +160,14 @@ class _SecretsSection(_BaseSection):
     async def put(self, path: str, data: dict[str, Any]) -> WriteResponse:
         """Write *data* to a secret at *path*."""
         encoded = base64.b64encode(_json.dumps(data).encode()).decode()
-        resp = await self._post(f"/v1/secret/data/{path}", json={"data": encoded})
+        resp = await self._post(f"/v1/secret/data/{_path(path)}", json={"data": encoded})
         return WriteResponse.model_validate(resp)
 
     async def delete(self, path: str, versions: Optional[list[int]] = None) -> None:
         """Soft-delete specific *versions* of a secret (or all if omitted)."""
         await self._client._request(
             "POST",
-            f"/v1/secret/delete/{path}",
+            f"/v1/secret/delete/{_path(path)}",
             json={"versions": versions or []},
             expect_body=False,
         )
@@ -149,20 +184,20 @@ class _TransitSection(_BaseSection):
     async def encrypt(self, key_name: str, plaintext: str) -> TransitEncryptResponse:
         """Encrypt base64-encoded *plaintext* using the named transit key."""
         data = await self._post(
-            f"/v1/transit/encrypt/{key_name}", json={"plaintext": plaintext}
+            f"/v1/transit/encrypt/{_seg(key_name)}", json={"plaintext": plaintext}
         )
         return TransitEncryptResponse.model_validate(data)
 
     async def decrypt(self, key_name: str, ciphertext: str) -> TransitDecryptResponse:
         """Decrypt a versioned ciphertext using the named transit key."""
         data = await self._post(
-            f"/v1/transit/decrypt/{key_name}", json={"ciphertext": ciphertext}
+            f"/v1/transit/decrypt/{_seg(key_name)}", json={"ciphertext": ciphertext}
         )
         return TransitDecryptResponse.model_validate(data)
 
     async def sign(self, key_name: str, data: str) -> TransitSignResponse:
         """Sign base64-encoded *data* with the named transit key."""
-        resp = await self._post(f"/v1/transit/sign/{key_name}", json={"data": data})
+        resp = await self._post(f"/v1/transit/sign/{_seg(key_name)}", json={"data": data})
         return TransitSignResponse.model_validate(resp)
 
     async def verify(
@@ -170,24 +205,24 @@ class _TransitSection(_BaseSection):
     ) -> TransitVerifyResponse:
         """Verify a signature over base64-encoded *data* using the named transit key."""
         resp = await self._post(
-            f"/v1/transit/verify/{key_name}",
+            f"/v1/transit/verify/{_seg(key_name)}",
             json={"data": data, "signature": signature},
         )
         return TransitVerifyResponse.model_validate(resp)
 
     async def hmac(self, key_name: str, data: str) -> TransitHmacResponse:
         """Compute an HMAC over base64-encoded *data* using the named transit key."""
-        resp = await self._post(f"/v1/transit/hmac/{key_name}", json={"data": data})
+        resp = await self._post(f"/v1/transit/hmac/{_seg(key_name)}", json={"data": data})
         return TransitHmacResponse.model_validate(resp)
 
     async def create_key(self, key_name: str) -> TransitKeyResponse:
         """Create a new named transit key."""
-        resp = await self._post(f"/v1/transit/keys/{key_name}", json={})
+        resp = await self._post(f"/v1/transit/keys/{_seg(key_name)}", json={})
         return TransitKeyResponse.model_validate(resp)
 
     async def rotate_key(self, key_name: str) -> TransitKeyRotateResponse:
         """Rotate the named transit key, adding a new key version."""
-        resp = await self._post(f"/v1/transit/keys/{key_name}/rotate", json={})
+        resp = await self._post(f"/v1/transit/keys/{_seg(key_name)}/rotate", json={})
         return TransitKeyRotateResponse.model_validate(resp)
 
 
@@ -201,7 +236,7 @@ class _TenantsSection(_BaseSection):
 
     async def get(self, tenant_id: str) -> TenantResponse:
         """Get a single tenant by its UUID."""
-        data = await self._get(f"/v1/tenants/{tenant_id}")
+        data = await self._get(f"/v1/tenants/{_seg(tenant_id)}")
         return TenantResponse.model_validate(data)
 
     async def list(self) -> list[TenantResponse]:
@@ -211,7 +246,7 @@ class _TenantsSection(_BaseSection):
 
     async def delete(self, tenant_id: str) -> None:
         """Soft-delete a tenant by its UUID."""
-        await self._delete(f"/v1/tenants/{tenant_id}")
+        await self._delete(f"/v1/tenants/{_seg(tenant_id)}")
 
 
 class _ApiKeysSection(_BaseSection):
@@ -233,11 +268,11 @@ class _ApiKeysSection(_BaseSection):
 
     async def revoke(self, key_id: str) -> None:
         """Revoke an API key by its UUID."""
-        await self._delete(f"/v1/api-keys/{key_id}")
+        await self._delete(f"/v1/api-keys/{_seg(key_id)}")
 
     async def rotate(self, key_id: str) -> ApiKeyCreateResponse:
         """Rotate an API key: revoke the existing key and return a replacement."""
-        data = await self._post(f"/v1/api-keys/{key_id}/rotate", json={})
+        data = await self._post(f"/v1/api-keys/{_seg(key_id)}/rotate", json={})
         return ApiKeyCreateResponse.model_validate(data)
 
     async def authenticate(self, api_key: str) -> ApiKeyAuthResponse:
@@ -260,12 +295,12 @@ class _PoliciesSection(_BaseSection):
 
     async def get(self, name: str) -> PolicyResponse:
         """Get a policy by name."""
-        data = await self._get(f"/v1/policies/{name}")
+        data = await self._get(f"/v1/policies/{_seg(name)}")
         return PolicyResponse.model_validate(data)
 
     async def delete(self, name: str) -> None:
         """Delete a policy by name."""
-        await self._delete(f"/v1/policies/{name}")
+        await self._delete(f"/v1/policies/{_seg(name)}")
 
     async def list(self) -> PolicyListResponse:
         """List all policies for the configured tenant."""
@@ -308,19 +343,19 @@ class _LeasesSection(_BaseSection):
 
     async def get(self, lease_id: str) -> LeaseRecord:
         """Retrieve a lease by its UUID."""
-        data = await self._get(f"/v1/leases/{lease_id}")
+        data = await self._get(f"/v1/leases/{_seg(lease_id)}")
         return LeaseRecord.model_validate(data)
 
     async def revoke(self, lease_id: str) -> None:
         """Revoke a lease immediately."""
         await self._client._request(
-            "POST", f"/v1/leases/{lease_id}/revoke", json={}, expect_body=False
+            "POST", f"/v1/leases/{_seg(lease_id)}/revoke", json={}, expect_body=False
         )
 
     async def renew(self, lease_id: str, increment_seconds: int) -> LeaseRenewResponse:
         """Renew a lease by extending its TTL by *increment_seconds*."""
         data = await self._post(
-            f"/v1/leases/{lease_id}/renew",
+            f"/v1/leases/{_seg(lease_id)}/renew",
             json={"increment_seconds": increment_seconds},
         )
         return LeaseRenewResponse.model_validate(data)
@@ -421,6 +456,9 @@ class WslVaultClient:
 
         Retries on :data:`_RETRYABLE_STATUSES` and network-level errors.
         """
+        if not _safe_path(path):
+            raise VaultInvalidPathError(path)
+
         delay_ms = 0.1  # seconds; doubles each retry, capped at 10 s
         last_exc: Optional[Exception] = None
 

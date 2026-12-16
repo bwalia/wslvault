@@ -26,7 +26,7 @@ func (s *SecretsClient) Get(ctx context.Context, path string) (*SecretData, erro
 		SecretData
 		Data string `json:"data"`
 	}
-	if err := s.c.do(ctx, "GET", fmt.Sprintf("/v1/secret/data/%s", path), requestOptions{expectBody: true}, &raw); err != nil {
+	if err := s.c.do(ctx, "GET", "/v1/secret/data/"+escapePath(path), requestOptions{expectBody: true}, &raw); err != nil {
 		return nil, err
 	}
 	plain, err := base64.StdEncoding.DecodeString(raw.Data)
@@ -50,7 +50,7 @@ func (s *SecretsClient) Put(ctx context.Context, path string, data map[string]in
 	// The server takes `data` as base64 of the stored bytes, not as an object.
 	body := map[string]interface{}{"data": base64.StdEncoding.EncodeToString(plain)}
 	var out WriteResponse
-	if err := s.c.do(ctx, "POST", fmt.Sprintf("/v1/secret/data/%s", path), requestOptions{body: body, expectBody: true}, &out); err != nil {
+	if err := s.c.do(ctx, "POST", "/v1/secret/data/"+escapePath(path), requestOptions{body: body, expectBody: true}, &out); err != nil {
 		return nil, err
 	}
 	return &out, nil
@@ -64,7 +64,7 @@ func (s *SecretsClient) Delete(ctx context.Context, path string, versions []int)
 		versions = []int{}
 	}
 	body := SecretDeleteRequest{Versions: versions}
-	return s.c.do(ctx, "POST", fmt.Sprintf("/v1/secret/delete/%s", path), requestOptions{body: body, expectBody: false}, nil)
+	return s.c.do(ctx, "POST", "/v1/secret/delete/"+escapePath(path), requestOptions{body: body, expectBody: false}, nil)
 }
 
 // Destroy permanently removes specific versions of a secret. Unlike [Delete],
@@ -74,7 +74,7 @@ func (s *SecretsClient) Destroy(ctx context.Context, path string, versions []int
 		versions = []int{}
 	}
 	body := SecretDeleteRequest{Versions: versions}
-	return s.c.do(ctx, "POST", fmt.Sprintf("/v1/secret/destroy/%s", path), requestOptions{body: body, expectBody: false}, nil)
+	return s.c.do(ctx, "POST", "/v1/secret/destroy/"+escapePath(path), requestOptions{body: body, expectBody: false}, nil)
 }
 
 // List returns all secret paths stored under prefix.

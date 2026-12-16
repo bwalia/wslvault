@@ -32,6 +32,10 @@ pub fn lazy_channel(endpoint: &str) -> Result<Channel, VaultError> {
         // Keepalives so a silently dropped connection is noticed before a
         // request is routed onto it.
         .tcp_keepalive(Some(std::time::Duration::from_secs(30)))
+        // A connect to a black-holed address (a pod on a dead node, a dropped
+        // packet) otherwise waits out the OS SYN timeout, about two minutes,
+        // holding every call queued on the channel. Every caller is in-cluster.
+        .connect_timeout(std::time::Duration::from_secs(3))
         .connect_lazy())
 }
 

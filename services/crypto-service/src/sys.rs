@@ -212,12 +212,13 @@ async fn unseal(State(state): State<Arc<SysState>>, Json(req): Json<UnsealReques
     if was_sealed && !status.sealed {
         info!("vault unsealed; warm-loading keys");
         if let Err(e) = state.kek_store.load_from_db().await {
-            // Fail closed. A cache miss in `get_or_create_tenant_kek` mints a
-            // fresh KEK rather than loading the stored one, so serving without
-            // the warm load would encrypt new data under keys that do not match
-            // the database. This used to answer 200 with a warning.
+            // Fail closed: a root key under which no stored KEK unwraps is the
+            // wrong key, and serving would mint KEKs under it. Drop whatever
+            // the partial load cached, as a seal does. This used to answer 200
+            // with a warning.
             error!(error = %e, "failed to warm-load keys after unseal — re-sealing");
             state.seal.seal().await;
+            state.kek_store.forget_keys().await;
             return err(
                 StatusCode::SERVICE_UNAVAILABLE,
                 format!("key warm-load failed ({e}); vault re-sealed, retry the unseal"),

@@ -189,11 +189,14 @@ async fn list_events(
         )
         .await
     {
-        Ok((records, total)) => Json(EventsResponse {
-            events: records.into_iter().map(AuditEventView::from).collect(),
-            total,
-        })
-        .into_response(),
+        Ok((records, total)) => {
+            crate::store::check_chain_soon(store.clone(), identity.tenant_id.clone());
+            Json(EventsResponse {
+                events: records.into_iter().map(AuditEventView::from).collect(),
+                total,
+            })
+            .into_response()
+        }
         Err(e) => {
             // The detail goes to the log, not the caller: query errors can echo
             // filter values back, and this endpoint is reachable by any

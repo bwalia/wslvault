@@ -93,7 +93,11 @@ pub async fn execute(args: PolicyArgs, ctx: &CommandContext) -> anyhow::Result<(
             output::print_value(&resp_body, &ctx.format)?;
         }
         PolicyCommands::Get { name } => {
-            let mut req = client.get(format!("{}/v1/policies/{}", base, name));
+            let mut req = client.get(format!(
+                "{}/v1/policies/{}",
+                base,
+                crate::url_segment(&name)?
+            ));
             if let Some(ref t) = ctx.token {
                 req = req.bearer_auth(t);
             }
@@ -110,7 +114,11 @@ pub async fn execute(args: PolicyArgs, ctx: &CommandContext) -> anyhow::Result<(
             output::print_value(&resp_body, &ctx.format)?;
         }
         PolicyCommands::Delete { name } => {
-            let mut req = client.delete(format!("{}/v1/policies/{}", base, name));
+            let mut req = client.delete(format!(
+                "{}/v1/policies/{}",
+                base,
+                crate::url_segment(&name)?
+            ));
             if let Some(ref t) = ctx.token {
                 req = req.bearer_auth(t);
             }
