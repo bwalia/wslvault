@@ -57,7 +57,19 @@ pub async fn get_events_handler(
         return Ok(Json(Vec::new()));
     };
     let limit = q.limit.unwrap_or(100).clamp(1, 1000);
-    let offset = q.after_seq.unwrap_or(0).max(0);
+    let offset = q.after_seq.unwrap_or(0);
+    // Only an agent from before 044, rolled back to, sends a negative offset:
+    // the stored form of a frozen offset (consumer.rs `stored_offset`). Served
+    // from anywhere, it would replay through an applier that undoes newer
+    // API key edits. Refuse until it is rolled forward; not with 409, which
+    // tells an upgraded agent to halt.
+    if offset < 0 {
+        let msg = "this peer's agent predates 044 but its cursor is a position: roll it \
+                   forward to resume replication from here"
+            .to_string();
+        error!(peer = region, "{msg}");
+        return Err((StatusCode::BAD_REQUEST, msg));
+    }
     let db = pool.inner();
 
     // The last event the peer read from here must still be here. If not, this
@@ -335,6 +347,35 @@ mod tests {
         assert!(ask(id).await.is_ok());
         let refused = ask(uuid::Uuid::now_v7()).await.unwrap_err();
         assert_eq!(refused.0, StatusCode::CONFLICT);
+    }
+
+    /// A rolled-back agent's stored offset is refused, not served from: it
+    /// would replay the outbox through the old applier.
+    #[tokio::test]
+    async fn a_rolled_back_agents_offset_is_refused() {
+        let Some(pool) = pool().await else {
+            return;
+        };
+        sqlx::query(
+            "INSERT INTO system.replication_events (event_type, source_region, payload)
+             VALUES ('region_failover', 'here', '{}')",
+        )
+        .execute(pool.inner())
+        .await
+        .unwrap();
+        let ask = |after_seq| {
+            get_events_handler(
+                State(pool.clone()),
+                Query(EventsQuery {
+                    source_region: Some("peer".into()),
+                    after_seq: Some(after_seq),
+                    ..Default::default()
+                }),
+            )
+        };
+        assert!(ask(0).await.is_ok());
+        let refused = ask(-1).await.unwrap_err();
+        assert_eq!(refused.0, StatusCode::BAD_REQUEST);
     }
 
     /// Events restored from another cluster, ahead of this one's transaction

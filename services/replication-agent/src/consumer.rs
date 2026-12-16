@@ -447,8 +447,9 @@ async fn retry_parked(
 
 /// The offset as `region_sequences.sequence` holds it. Once the peer serves
 /// positions it is stored as `-(offset + 1)`. An agent from before 044, rolled
-/// back to, sends it to the peer as its offset and is served nothing, so it
-/// applies nothing: it would otherwise replay every event since the frozen
+/// back to, sends it to the peer as its offset and is served nothing (an
+/// upgraded peer refuses it; one from before 044 fails on a negative OFFSET),
+/// so it applies nothing: it would otherwise replay every event since the frozen
 /// offset through its applier, which applies an API key's fields whatever
 /// their age and so undoes newer edits. Replication from the peer pauses
 /// until the agent is rolled forward, which resumes from the position.
