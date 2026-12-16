@@ -2,6 +2,7 @@
 name = "wslvault-connectors"
 version = "0.1.0"
 edition = "2021"
+rust-version.workspace = true
 description = "External secret management connectors: sync secrets to/from AWS, Azure, GCP, and database credential rotation"
 license = "Apache-2.0"
 

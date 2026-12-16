@@ -1,2 +1,2 @@
 # Deny all clippy warnings in CI
-msrv = "1.94.0"
+msrv = "1.94.1"
