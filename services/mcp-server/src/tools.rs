@@ -16,6 +16,7 @@ use reqwest::RequestBuilder;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tracing::{error, warn};
+use wslvault_core::url_path::{encode_path, encode_segment};
 
 use crate::AppState;
 
@@ -481,7 +482,11 @@ async fn handle_read_secret(
         .as_str()
         .ok_or("missing 'tenant_id' argument")?;
 
-    let mut url = format!("{}/v1/secret/data/{}", state.secret_engine_url, path);
+    let mut url = format!(
+        "{}/v1/secret/data/{}",
+        state.secret_engine_url,
+        encode_path(path)?
+    );
     if let Some(version) = args["version"].as_u64() {
         url.push_str(&format!("?version={version}"));
     }
@@ -535,7 +540,11 @@ async fn handle_write_secret(
     // The server takes `data` as base64 of the stored bytes, not as an object.
     let encoded = BASE64.encode(serde_json::to_vec(data).map_err(|e| e.to_string())?);
 
-    let url = format!("{}/v1/secret/data/{}", state.secret_engine_url, path);
+    let url = format!(
+        "{}/v1/secret/data/{}",
+        state.secret_engine_url,
+        encode_path(path)?
+    );
 
     let client = reqwest::Client::new();
     let resp = apply_caller_headers(client.post(&url), tenant_id, ctx)
@@ -567,13 +576,11 @@ async fn handle_list_secrets(
         .as_str()
         .ok_or("missing 'tenant_id' argument")?;
 
-    let url = format!(
-        "{}/v1/secret/list?prefix={}",
-        state.secret_engine_url, prefix
-    );
+    let url = format!("{}/v1/secret/list", state.secret_engine_url);
 
     let client = reqwest::Client::new();
-    let resp = apply_caller_headers(client.get(&url), tenant_id, ctx)
+    let req = client.get(&url).query(&[("prefix", prefix)]);
+    let resp = apply_caller_headers(req, tenant_id, ctx)
         .send()
         .await
         .map_err(|e| format!("request failed: {}", e))?;
@@ -603,7 +610,8 @@ async fn handle_encrypt(
 
     let url = format!(
         "{}/v1/transit/encrypt/{}",
-        state.transit_engine_url, key_name
+        state.transit_engine_url,
+        encode_segment(key_name)?
     );
 
     let client = reqwest::Client::new();
@@ -638,7 +646,8 @@ async fn handle_decrypt(
 
     let url = format!(
         "{}/v1/transit/decrypt/{}",
-        state.transit_engine_url, key_name
+        state.transit_engine_url,
+        encode_segment(key_name)?
     );
 
     let client = reqwest::Client::new();
@@ -671,7 +680,11 @@ async fn handle_delete_secret(
         .as_str()
         .ok_or("missing 'tenant_id' argument")?;
 
-    let url = format!("{}/v1/secret/data/{}", state.secret_engine_url, path);
+    let url = format!(
+        "{}/v1/secret/data/{}",
+        state.secret_engine_url,
+        encode_path(path)?
+    );
 
     let client = reqwest::Client::new();
     let resp = apply_caller_headers(client.delete(&url), tenant_id, ctx)
@@ -711,7 +724,11 @@ async fn handle_destroy_secret_version(
         .as_i64()
         .ok_or("missing or invalid 'version' argument (must be an integer)")?;
 
-    let url = format!("{}/v1/secret/destroy/{}", state.secret_engine_url, path);
+    let url = format!(
+        "{}/v1/secret/destroy/{}",
+        state.secret_engine_url,
+        encode_path(path)?
+    );
 
     let client = reqwest::Client::new();
     let resp = apply_caller_headers(client.post(&url), tenant_id, ctx)
@@ -753,7 +770,8 @@ async fn handle_rotate_transit_key(
 
     let url = format!(
         "{}/v1/transit/keys/{}/rotate",
-        state.transit_engine_url, key_name
+        state.transit_engine_url,
+        encode_segment(key_name)?
     );
 
     let client = reqwest::Client::new();
@@ -786,13 +804,13 @@ async fn handle_list_leases(
     args: Value,
     ctx: &CallerContext,
 ) -> Result<String, String> {
-    let mut url = format!("{}/v1/leases", state.lease_manager_url);
+    let url = format!("{}/v1/leases", state.lease_manager_url);
+    let mut req = reqwest::Client::new().get(&url);
     if let Some(filter) = args["state"].as_str().filter(|s| !s.is_empty()) {
-        url.push_str(&format!("?state={}", filter));
+        req = req.query(&[("state", filter)]);
     }
 
-    let client = reqwest::Client::new();
-    let resp = apply_caller_headers(client.get(&url), "", ctx)
+    let resp = apply_caller_headers(req, "", ctx)
         .send()
         .await
         .map_err(|e| format!("request failed: {}", e))?;
@@ -821,7 +839,11 @@ async fn handle_revoke_lease(
         .as_str()
         .ok_or("missing 'lease_id' argument")?;
 
-    let url = format!("{}/v1/leases/{}/revoke", state.lease_manager_url, lease_id);
+    let url = format!(
+        "{}/v1/leases/{}/revoke",
+        state.lease_manager_url,
+        encode_segment(lease_id)?
+    );
 
     let client = reqwest::Client::new();
     let resp = apply_caller_headers(client.post(&url), "", ctx)

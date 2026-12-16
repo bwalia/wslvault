@@ -133,3 +133,20 @@ func (e *VaultConflictError) Error() string {
 }
 
 func (e *VaultConflictError) isVaultError() {}
+
+// ---------------------------------------------------------------------------
+// VaultInvalidPathError
+// ---------------------------------------------------------------------------
+
+// VaultInvalidPathError is returned, before anything is sent, when a secret
+// path or a name contains a "." or ".." segment.
+type VaultInvalidPathError struct {
+	// Path is the request path the client refused.
+	Path string
+}
+
+func (e *VaultInvalidPathError) Error() string {
+	return fmt.Sprintf("wslvault: %q must not contain '.' or '..' segments", e.Path)
+}
+
+func (e *VaultInvalidPathError) isVaultError() {}

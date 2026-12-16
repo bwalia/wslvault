@@ -2,7 +2,7 @@ package wslvault
 
 import (
 	"context"
-	"fmt"
+	"net/url"
 )
 
 // TransitClient provides methods for the transit encryption engine.
@@ -17,7 +17,7 @@ type TransitClient struct {
 func (t *TransitClient) Encrypt(ctx context.Context, keyName, plaintext string) (*TransitEncryptResponse, error) {
 	body := map[string]string{"plaintext": plaintext}
 	var out TransitEncryptResponse
-	if err := t.c.do(ctx, "POST", fmt.Sprintf("/v1/transit/encrypt/%s", keyName), requestOptions{body: body, expectBody: true}, &out); err != nil {
+	if err := t.c.do(ctx, "POST", "/v1/transit/encrypt/"+url.PathEscape(keyName), requestOptions{body: body, expectBody: true}, &out); err != nil {
 		return nil, err
 	}
 	return &out, nil
@@ -28,7 +28,7 @@ func (t *TransitClient) Encrypt(ctx context.Context, keyName, plaintext string) 
 func (t *TransitClient) Decrypt(ctx context.Context, keyName, ciphertext string) (*TransitDecryptResponse, error) {
 	body := map[string]string{"ciphertext": ciphertext}
 	var out TransitDecryptResponse
-	if err := t.c.do(ctx, "POST", fmt.Sprintf("/v1/transit/decrypt/%s", keyName), requestOptions{body: body, expectBody: true}, &out); err != nil {
+	if err := t.c.do(ctx, "POST", "/v1/transit/decrypt/"+url.PathEscape(keyName), requestOptions{body: body, expectBody: true}, &out); err != nil {
 		return nil, err
 	}
 	return &out, nil
@@ -39,7 +39,7 @@ func (t *TransitClient) Decrypt(ctx context.Context, keyName, ciphertext string)
 func (t *TransitClient) Sign(ctx context.Context, keyName, data string) (*TransitSignResponse, error) {
 	body := map[string]string{"data": data}
 	var out TransitSignResponse
-	if err := t.c.do(ctx, "POST", fmt.Sprintf("/v1/transit/sign/%s", keyName), requestOptions{body: body, expectBody: true}, &out); err != nil {
+	if err := t.c.do(ctx, "POST", "/v1/transit/sign/"+url.PathEscape(keyName), requestOptions{body: body, expectBody: true}, &out); err != nil {
 		return nil, err
 	}
 	return &out, nil
@@ -51,7 +51,7 @@ func (t *TransitClient) Sign(ctx context.Context, keyName, data string) (*Transi
 func (t *TransitClient) Verify(ctx context.Context, keyName, data, signature string) (*TransitVerifyResponse, error) {
 	body := map[string]string{"data": data, "signature": signature}
 	var out TransitVerifyResponse
-	if err := t.c.do(ctx, "POST", fmt.Sprintf("/v1/transit/verify/%s", keyName), requestOptions{body: body, expectBody: true}, &out); err != nil {
+	if err := t.c.do(ctx, "POST", "/v1/transit/verify/"+url.PathEscape(keyName), requestOptions{body: body, expectBody: true}, &out); err != nil {
 		return nil, err
 	}
 	return &out, nil
@@ -61,7 +61,7 @@ func (t *TransitClient) Verify(ctx context.Context, keyName, data, signature str
 func (t *TransitClient) HMAC(ctx context.Context, keyName, data string) (*TransitHmacResponse, error) {
 	body := map[string]string{"data": data}
 	var out TransitHmacResponse
-	if err := t.c.do(ctx, "POST", fmt.Sprintf("/v1/transit/hmac/%s", keyName), requestOptions{body: body, expectBody: true}, &out); err != nil {
+	if err := t.c.do(ctx, "POST", "/v1/transit/hmac/"+url.PathEscape(keyName), requestOptions{body: body, expectBody: true}, &out); err != nil {
 		return nil, err
 	}
 	return &out, nil
@@ -71,7 +71,7 @@ func (t *TransitClient) HMAC(ctx context.Context, keyName, data string) (*Transi
 // algorithm (typically AES-256-GCM96).
 func (t *TransitClient) CreateKey(ctx context.Context, keyName string) (*TransitKeyResponse, error) {
 	var out TransitKeyResponse
-	if err := t.c.do(ctx, "POST", fmt.Sprintf("/v1/transit/keys/%s", keyName), requestOptions{body: map[string]interface{}{}, expectBody: true}, &out); err != nil {
+	if err := t.c.do(ctx, "POST", "/v1/transit/keys/"+url.PathEscape(keyName), requestOptions{body: map[string]interface{}{}, expectBody: true}, &out); err != nil {
 		return nil, err
 	}
 	return &out, nil
@@ -81,7 +81,7 @@ func (t *TransitClient) CreateKey(ctx context.Context, keyName string) (*Transit
 // ciphertexts encrypted with older versions can still be decrypted.
 func (t *TransitClient) RotateKey(ctx context.Context, keyName string) (*TransitKeyRotateResponse, error) {
 	var out TransitKeyRotateResponse
-	if err := t.c.do(ctx, "POST", fmt.Sprintf("/v1/transit/keys/%s/rotate", keyName), requestOptions{body: map[string]interface{}{}, expectBody: true}, &out); err != nil {
+	if err := t.c.do(ctx, "POST", "/v1/transit/keys/"+url.PathEscape(keyName)+"/rotate", requestOptions{body: map[string]interface{}{}, expectBody: true}, &out); err != nil {
 		return nil, err
 	}
 	return &out, nil

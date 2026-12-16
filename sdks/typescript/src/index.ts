@@ -38,6 +38,7 @@ export {
   VaultConflictError,
   VaultConnectionError,
   VaultError,
+  VaultInvalidPathError,
   VaultNotFoundError,
   VaultPermissionError,
 } from "./errors";

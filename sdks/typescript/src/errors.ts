@@ -74,3 +74,12 @@ export class VaultConnectionError extends VaultError {
     super(message);
   }
 }
+
+/**
+ * A path or name contains a "." or ".." segment; nothing was sent.
+ */
+export class VaultInvalidPathError extends VaultError {
+  constructor(public readonly path: string) {
+    super(`${JSON.stringify(path)} must not contain '.' or '..' segments`);
+  }
+}

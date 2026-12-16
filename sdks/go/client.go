@@ -54,11 +54,11 @@ import (
 // server-side conditions which may resolve on retry.
 var retryableStatuses = map[int]bool{
 	http.StatusRequestTimeout:      true, // 408
-	http.StatusTooManyRequests:      true, // 429
-	http.StatusInternalServerError:  true, // 500
-	http.StatusBadGateway:           true, // 502
-	http.StatusServiceUnavailable:   true, // 503
-	http.StatusGatewayTimeout:       true, // 504
+	http.StatusTooManyRequests:     true, // 429
+	http.StatusInternalServerError: true, // 500
+	http.StatusBadGateway:          true, // 502
+	http.StatusServiceUnavailable:  true, // 503
+	http.StatusGatewayTimeout:      true, // 504
 }
 
 // ---------------------------------------------------------------------------
@@ -227,6 +227,14 @@ type requestOptions struct {
 // is true and out is non-nil). On failure one of the typed errors from
 // errors.go is returned.
 func (c *Client) do(ctx context.Context, method, path string, opts requestOptions, out interface{}) error {
+	// The route templates never contain a "." or ".." segment, so one here came
+	// from a caller's path or name. URL handling and proxies collapse them, and
+	// "../destroy/x" would reach another route: refuse before sending.
+	for _, seg := range strings.Split(path, "/") {
+		if seg == "." || seg == ".." {
+			return &VaultInvalidPathError{Path: path}
+		}
+	}
 	rawURL := c.endpoint + path
 	if len(opts.params) > 0 {
 		q := url.Values{}
@@ -364,4 +372,13 @@ func (c *Client) do(ctx context.Context, method, path string, opts requestOption
 		return lastErr
 	}
 	return &VaultConnectionError{Message: "request failed after all retry attempts"}
+}
+
+// escapePath percent-encodes each "/"-separated segment of a secret path.
+func escapePath(p string) string {
+	segs := strings.Split(p, "/")
+	for i, s := range segs {
+		segs[i] = url.PathEscape(s)
+	}
+	return strings.Join(segs, "/")
 }

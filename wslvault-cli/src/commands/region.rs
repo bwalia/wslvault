@@ -42,7 +42,7 @@ pub async fn execute(args: RegionArgs, ctx: &CommandContext) -> anyhow::Result<(
             println!("{}", serde_json::to_string_pretty(&body)?);
         }
         RegionCommands::Status { region } => {
-            let url = format!("{}/v1/sys/regions/{}", base, region);
+            let url = format!("{}/v1/sys/regions/{}", base, crate::url_segment(&region)?);
             let mut req = client.get(&url);
             if let Some(ref t) = ctx.token {
                 req = req.bearer_auth(t);
@@ -52,7 +52,11 @@ pub async fn execute(args: RegionArgs, ctx: &CommandContext) -> anyhow::Result<(
             println!("{}", serde_json::to_string_pretty(&body)?);
         }
         RegionCommands::Failover { target } => {
-            let url = format!("{}/v1/sys/regions/{}/promote", base, target);
+            let url = format!(
+                "{}/v1/sys/regions/{}/promote",
+                base,
+                crate::url_segment(&target)?
+            );
             let mut req = client.post(&url);
             if let Some(ref t) = ctx.token {
                 req = req.bearer_auth(t);

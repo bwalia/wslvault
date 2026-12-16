@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import json
 
 import httpx
@@ -10,7 +11,7 @@ import pytest
 import respx
 
 from wslvault.client import WslVaultClient
-from wslvault.exceptions import VaultNotFoundError
+from wslvault.exceptions import VaultInvalidPathError, VaultNotFoundError
 
 
 async def test_get_secret(client: WslVaultClient, mock_api: respx.MockRouter) -> None:
@@ -65,3 +66,39 @@ async def test_get_secret_not_found(
 
     with pytest.raises(VaultNotFoundError):
         await client.secrets.get("missing")
+
+
+async def test_dot_segments_are_refused_and_names_encoded(
+    client: WslVaultClient, mock_api: respx.MockRouter
+) -> None:
+    """A "." or ".." segment would be collapsed before sending, so
+    put("../destroy/x") would reach the destroy route: it must never be sent.
+    Other reserved characters are encoded and stay inside the path."""
+    seen: list[str] = []
+
+    def record(request: httpx.Request) -> httpx.Response:
+        seen.append(f"{request.method} {request.url.raw_path.decode()}")
+        return httpx.Response(200, json={})
+
+    mock_api.route().mock(side_effect=record)
+
+    for bad in ["../destroy/x", "a/./b", ".."]:
+        with pytest.raises(VaultInvalidPathError):
+            await client.secrets.put(bad, {"k": "v"})
+    with pytest.raises(VaultInvalidPathError):
+        await client.leases.revoke("..")
+    assert seen == []
+
+    # The canned "{}" doesn't parse as every response model; only the path matters.
+    for call in (
+        client.secrets.put("app/a?x#y", {"k": "v"}),
+        client.policies.get("wslvault:platform-admin"),
+        client.leases.revoke("a/b"),
+    ):
+        with contextlib.suppress(Exception):
+            await call
+    assert seen == [
+        "POST /v1/secret/data/app/a%3Fx%23y",
+        "GET /v1/policies/wslvault:platform-admin",
+        "POST /v1/leases/a%2Fb/revoke",
+    ]

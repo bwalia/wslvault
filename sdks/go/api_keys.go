@@ -2,7 +2,7 @@ package wslvault
 
 import (
 	"context"
-	"fmt"
+	"net/url"
 )
 
 // APIKeysClient provides methods for API key lifecycle management.
@@ -35,14 +35,14 @@ func (a *APIKeysClient) List(ctx context.Context) ([]ApiKeyMetadata, error) {
 // Revoke immediately revokes an API key by its UUID. Revoked keys cannot be
 // used for authentication.
 func (a *APIKeysClient) Revoke(ctx context.Context, keyID string) error {
-	return a.c.do(ctx, "DELETE", fmt.Sprintf("/v1/api-keys/%s", keyID), requestOptions{expectBody: false}, nil)
+	return a.c.do(ctx, "DELETE", "/v1/api-keys/"+url.PathEscape(keyID), requestOptions{expectBody: false}, nil)
 }
 
 // Rotate revokes the existing API key identified by keyID and returns a new
 // replacement key with the same configuration. Store the new key immediately.
 func (a *APIKeysClient) Rotate(ctx context.Context, keyID string) (*ApiKeyCreateResponse, error) {
 	var out ApiKeyCreateResponse
-	if err := a.c.do(ctx, "POST", fmt.Sprintf("/v1/api-keys/%s/rotate", keyID), requestOptions{body: map[string]interface{}{}, expectBody: true}, &out); err != nil {
+	if err := a.c.do(ctx, "POST", "/v1/api-keys/"+url.PathEscape(keyID)+"/rotate", requestOptions{body: map[string]interface{}{}, expectBody: true}, &out); err != nil {
 		return nil, err
 	}
 	return &out, nil

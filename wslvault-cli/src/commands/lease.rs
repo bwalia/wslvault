@@ -39,11 +39,10 @@ pub async fn execute(args: LeaseArgs, ctx: &CommandContext) -> anyhow::Result<()
 
     match args.command {
         LeaseCommands::List { state } => {
-            let mut url = format!("{}/v1/leases", base);
+            let mut req = client.get(format!("{}/v1/leases", base));
             if let Some(s) = state {
-                url.push_str(&format!("?state={}", s));
+                req = req.query(&[("state", s)]);
             }
-            let mut req = client.get(url);
             if let Some(ref t) = ctx.token {
                 req = req.bearer_auth(t);
             }
@@ -61,7 +60,11 @@ pub async fn execute(args: LeaseArgs, ctx: &CommandContext) -> anyhow::Result<()
             increment,
         } => {
             let mut req = client
-                .post(format!("{}/v1/leases/{}/renew", base, lease_id))
+                .post(format!(
+                    "{}/v1/leases/{}/renew",
+                    base,
+                    crate::url_segment(&lease_id)?
+                ))
                 .json(&serde_json::json!({ "increment_seconds": increment }));
             if let Some(ref t) = ctx.token {
                 req = req.bearer_auth(t);
@@ -79,7 +82,11 @@ pub async fn execute(args: LeaseArgs, ctx: &CommandContext) -> anyhow::Result<()
             }
         }
         LeaseCommands::Revoke { lease_id } => {
-            let mut req = client.post(format!("{}/v1/leases/{}/revoke", base, lease_id));
+            let mut req = client.post(format!(
+                "{}/v1/leases/{}/revoke",
+                base,
+                crate::url_segment(&lease_id)?
+            ));
             if let Some(ref t) = ctx.token {
                 req = req.bearer_auth(t);
             }

@@ -24,8 +24,22 @@ export const encodeSecretPath = (path: string): string =>
   path
     .split('/')
     .filter(Boolean)
-    .map(encodeURIComponent)
+    .map(encodeSegment)
     .join('/')
+
+/**
+ * Encode one URL path segment, refusing `.` and `..`.
+ *
+ * `encodeURIComponent` leaves dots alone, and the browser collapses dot
+ * segments before the request leaves: `delete('../destroy/x')` would reach the
+ * destroy route. Throws rather than send.
+ */
+export function encodeSegment(segment: string): string {
+  if (segment === '.' || segment === '..') {
+    throw new Error("A path or name must not contain '.' or '..' segments")
+  }
+  return encodeURIComponent(segment)
+}
 
 export const api = {
   secret: {
@@ -44,10 +58,10 @@ export const api = {
   },
   identity: {
     tenants: () => '/api/identity/v1/tenants',
-    tenant: (id: string) => `/api/identity/v1/tenants/${encodeURIComponent(id)}`,
+    tenant: (id: string) => `/api/identity/v1/tenants/${encodeSegment(id)}`,
     apiKeys: () => '/api/identity/v1/api-keys',
-    apiKey: (id: string) => `/api/identity/v1/api-keys/${encodeURIComponent(id)}`,
-    rotateApiKey: (id: string) => `/api/identity/v1/api-keys/${encodeURIComponent(id)}/rotate`,
+    apiKey: (id: string) => `/api/identity/v1/api-keys/${encodeSegment(id)}`,
+    rotateApiKey: (id: string) => `/api/identity/v1/api-keys/${encodeSegment(id)}/rotate`,
     authApiKey: () => '/api/identity/v1/auth/api-key',
     /** Completes a login that returned an MFA challenge. */
     mfaTotp: () => '/api/identity/v1/auth/mfa/totp',
@@ -83,10 +97,10 @@ export const api = {
 
     /** GET/POST — invitations for a tenant. Requires an administrator. */
     tenantInvitations: (tenantId: string) =>
-      `/api/identity/v1/tenants/${encodeURIComponent(tenantId)}/invitations`,
+      `/api/identity/v1/tenants/${encodeSegment(tenantId)}/invitations`,
     /** DELETE — withdraw a pending invitation. */
     tenantInvitation: (tenantId: string, id: string) =>
-      `/api/identity/v1/tenants/${encodeURIComponent(tenantId)}/invitations/${encodeURIComponent(id)}`,
+      `/api/identity/v1/tenants/${encodeSegment(tenantId)}/invitations/${encodeSegment(id)}`,
     /**
      * GET — what an invitation is for, without spending it.
      *
@@ -95,14 +109,14 @@ export const api = {
      * looked up by hash, single-use and expiring.
      */
     invitationPreview: (token: string) =>
-      `/api/identity/v1/invitations/${encodeURIComponent(token)}`,
+      `/api/identity/v1/invitations/${encodeSegment(token)}`,
     /** POST — spend the invitation and mint the recipient's key. Public. */
     invitationAccept: (token: string) =>
-      `/api/identity/v1/invitations/${encodeURIComponent(token)}/accept`,
+      `/api/identity/v1/invitations/${encodeSegment(token)}/accept`,
   },
   policy: {
     list: () => '/api/policy/v1/policies',
-    byName: (name: string) => `/api/policy/v1/policies/${encodeURIComponent(name)}`,
+    byName: (name: string) => `/api/policy/v1/policies/${encodeSegment(name)}`,
   },
   /**
    * NOTE: the transit paths below include the `/transit` segment that the
@@ -110,12 +124,12 @@ export const api = {
    * strips only the `/api/transit` prefix — it does not re-add `/transit`.
    */
   transit: {
-    key: (name: string) => `/api/transit/v1/transit/keys/${encodeURIComponent(name)}`,
-    rotateKey: (name: string) => `/api/transit/v1/transit/keys/${encodeURIComponent(name)}/rotate`,
-    encrypt: (name: string) => `/api/transit/v1/transit/encrypt/${encodeURIComponent(name)}`,
-    decrypt: (name: string) => `/api/transit/v1/transit/decrypt/${encodeURIComponent(name)}`,
-    sign: (name: string) => `/api/transit/v1/transit/sign/${encodeURIComponent(name)}`,
-    verify: (name: string) => `/api/transit/v1/transit/verify/${encodeURIComponent(name)}`,
-    rewrap: (name: string) => `/api/transit/v1/transit/rewrap/${encodeURIComponent(name)}`,
+    key: (name: string) => `/api/transit/v1/transit/keys/${encodeSegment(name)}`,
+    rotateKey: (name: string) => `/api/transit/v1/transit/keys/${encodeSegment(name)}/rotate`,
+    encrypt: (name: string) => `/api/transit/v1/transit/encrypt/${encodeSegment(name)}`,
+    decrypt: (name: string) => `/api/transit/v1/transit/decrypt/${encodeSegment(name)}`,
+    sign: (name: string) => `/api/transit/v1/transit/sign/${encodeSegment(name)}`,
+    verify: (name: string) => `/api/transit/v1/transit/verify/${encodeSegment(name)}`,
+    rewrap: (name: string) => `/api/transit/v1/transit/rewrap/${encodeSegment(name)}`,
   },
 } as const

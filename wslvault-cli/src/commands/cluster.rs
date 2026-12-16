@@ -37,8 +37,8 @@ pub async fn execute(args: ClusterArgs, ctx: &CommandContext) -> anyhow::Result<
             println!("{}", serde_json::to_string_pretty(&body)?);
         }
         ClusterCommands::Nodes { service } => {
-            let url = format!("{}/v1/sys/cluster/nodes?service={}", base, service);
-            let mut req = client.get(&url);
+            let url = format!("{}/v1/sys/cluster/nodes", base);
+            let mut req = client.get(&url).query(&[("service", service)]);
             if let Some(ref t) = ctx.token {
                 req = req.bearer_auth(t);
             }

@@ -39,6 +39,7 @@ import {
   VaultApiError,
   VaultAuthError,
   VaultConnectionError,
+  VaultInvalidPathError,
   VaultNotFoundError,
   VaultPermissionError,
 } from "./errors";
@@ -123,6 +124,20 @@ class BaseSection {
   }
 }
 
+// RFC 3986 path characters other than unreserved ones that need no encoding,
+// so names that work today (e.g. "wslvault:platform-admin") keep their form.
+const PCHAR = /[^A-Za-z0-9\-._~!$&'()*+,;=:@]/gu;
+
+/** A name (key, lease, policy, tenant) as one URL path segment. */
+function encodeSeg(name: string): string {
+  return name.replace(PCHAR, (c) => encodeURIComponent(c));
+}
+
+/** A secret path as URL path segments. */
+function encodePath(path: string): string {
+  return path.split("/").map(encodeSeg).join("/");
+}
+
 // ---------------------------------------------------------------------------
 // Service sections
 // ---------------------------------------------------------------------------
@@ -132,21 +147,21 @@ class SecretsSection extends BaseSection {
   /** Read a secret at *path*. */
   async get(path: string): Promise<SecretData> {
     const raw = await super.get<Omit<SecretData, "data"> & { data: string }>(
-      `/v1/secret/data/${path}`,
+      `/v1/secret/data/${encodePath(path)}`,
     );
     return { ...raw, data: decodeSecretData(raw.data) };
   }
 
   /** Write *data* to a secret at *path*. */
   async put(path: string, data: Record<string, unknown>): Promise<WriteResponse> {
-    return this.post<WriteResponse>(`/v1/secret/data/${path}`, {
+    return this.post<WriteResponse>(`/v1/secret/data/${encodePath(path)}`, {
       data: encodeSecretData(data),
     });
   }
 
   /** Soft-delete specific *versions* of a secret (or pass an empty array for all). */
   async delete(path: string, versions: number[] = []): Promise<void> {
-    await this.client._request<void>("POST", `/v1/secret/delete/${path}`, {
+    await this.client._request<void>("POST", `/v1/secret/delete/${encodePath(path)}`, {
       body: { versions },
       expectBody: false,
     });
@@ -162,17 +177,17 @@ class SecretsSection extends BaseSection {
 class TransitSection extends BaseSection {
   /** Encrypt base64-encoded *plaintext* using the named transit key. */
   async encrypt(keyName: string, plaintext: string): Promise<TransitEncryptResponse> {
-    return this.post<TransitEncryptResponse>(`/v1/transit/encrypt/${keyName}`, { plaintext });
+    return this.post<TransitEncryptResponse>(`/v1/transit/encrypt/${encodeSeg(keyName)}`, { plaintext });
   }
 
   /** Decrypt a versioned *ciphertext* using the named transit key. */
   async decrypt(keyName: string, ciphertext: string): Promise<TransitDecryptResponse> {
-    return this.post<TransitDecryptResponse>(`/v1/transit/decrypt/${keyName}`, { ciphertext });
+    return this.post<TransitDecryptResponse>(`/v1/transit/decrypt/${encodeSeg(keyName)}`, { ciphertext });
   }
 
   /** Sign base64-encoded *data* with the named transit key. */
   async sign(keyName: string, data: string): Promise<TransitSignResponse> {
-    return this.post<TransitSignResponse>(`/v1/transit/sign/${keyName}`, { data });
+    return this.post<TransitSignResponse>(`/v1/transit/sign/${encodeSeg(keyName)}`, { data });
   }
 
   /** Verify a *signature* over base64-encoded *data* using the named transit key. */
@@ -181,7 +196,7 @@ class TransitSection extends BaseSection {
     data: string,
     signature: string,
   ): Promise<TransitVerifyResponse> {
-    return this.post<TransitVerifyResponse>(`/v1/transit/verify/${keyName}`, {
+    return this.post<TransitVerifyResponse>(`/v1/transit/verify/${encodeSeg(keyName)}`, {
       data,
       signature,
     });
@@ -189,17 +204,17 @@ class TransitSection extends BaseSection {
 
   /** Compute an HMAC over base64-encoded *data* using the named transit key. */
   async hmac(keyName: string, data: string): Promise<TransitHmacResponse> {
-    return this.post<TransitHmacResponse>(`/v1/transit/hmac/${keyName}`, { data });
+    return this.post<TransitHmacResponse>(`/v1/transit/hmac/${encodeSeg(keyName)}`, { data });
   }
 
   /** Create a new named transit key. */
   async createKey(keyName: string): Promise<TransitKeyResponse> {
-    return this.post<TransitKeyResponse>(`/v1/transit/keys/${keyName}`, {});
+    return this.post<TransitKeyResponse>(`/v1/transit/keys/${encodeSeg(keyName)}`, {});
   }
 
   /** Rotate the named transit key, adding a new key version. */
   async rotateKey(keyName: string): Promise<TransitKeyRotateResponse> {
-    return this.post<TransitKeyRotateResponse>(`/v1/transit/keys/${keyName}/rotate`, {});
+    return this.post<TransitKeyRotateResponse>(`/v1/transit/keys/${encodeSeg(keyName)}/rotate`, {});
   }
 }
 
@@ -212,7 +227,7 @@ class TenantsSection extends BaseSection {
 
   /** Get a single tenant by its UUID. */
   async get(tenantId: string): Promise<TenantResponse> {
-    return super.get<TenantResponse>(`/v1/tenants/${tenantId}`);
+    return super.get<TenantResponse>(`/v1/tenants/${encodeSeg(tenantId)}`);
   }
 
   /** List all active tenants. */
@@ -222,7 +237,7 @@ class TenantsSection extends BaseSection {
 
   /** Soft-delete a tenant by its UUID. */
   async delete(tenantId: string): Promise<void> {
-    await super.delete(`/v1/tenants/${tenantId}`);
+    await super.delete(`/v1/tenants/${encodeSeg(tenantId)}`);
   }
 }
 
@@ -245,7 +260,7 @@ class ApiKeysSection extends BaseSection {
 
   /** Revoke an API key by its UUID. */
   async revoke(keyId: string): Promise<void> {
-    await this.delete(`/v1/api-keys/${keyId}`);
+    await this.delete(`/v1/api-keys/${encodeSeg(keyId)}`);
   }
 
   /**
@@ -253,7 +268,7 @@ class ApiKeysSection extends BaseSection {
    * with the same configuration.
    */
   async rotate(keyId: string): Promise<ApiKeyCreateResponse> {
-    return this.post<ApiKeyCreateResponse>(`/v1/api-keys/${keyId}/rotate`, {});
+    return this.post<ApiKeyCreateResponse>(`/v1/api-keys/${encodeSeg(keyId)}/rotate`, {});
   }
 
   /**
@@ -276,12 +291,12 @@ class PoliciesSection extends BaseSection {
 
   /** Get a policy by name. */
   async get(name: string): Promise<PolicyResponse> {
-    return super.get<PolicyResponse>(`/v1/policies/${name}`);
+    return super.get<PolicyResponse>(`/v1/policies/${encodeSeg(name)}`);
   }
 
   /** Delete a policy by name. */
   async delete(name: string): Promise<void> {
-    await super.delete(`/v1/policies/${name}`);
+    await super.delete(`/v1/policies/${encodeSeg(name)}`);
   }
 
   /** List all policies for the configured tenant. */
@@ -322,12 +337,12 @@ class LeasesSection extends BaseSection {
 
   /** Retrieve a lease by its UUID. */
   async get(leaseId: string): Promise<LeaseRecord> {
-    return super.get<LeaseRecord>(`/v1/leases/${leaseId}`);
+    return super.get<LeaseRecord>(`/v1/leases/${encodeSeg(leaseId)}`);
   }
 
   /** Revoke a lease immediately. */
   async revoke(leaseId: string): Promise<void> {
-    await this.client._request<void>("POST", `/v1/leases/${leaseId}/revoke`, {
+    await this.client._request<void>("POST", `/v1/leases/${encodeSeg(leaseId)}/revoke`, {
       body: {},
       expectBody: false,
     });
@@ -335,7 +350,7 @@ class LeasesSection extends BaseSection {
 
   /** Renew a lease by extending its TTL by *incrementSeconds*. */
   async renew(leaseId: string, incrementSeconds: number): Promise<LeaseRenewResponse> {
-    return this.post<LeaseRenewResponse>(`/v1/leases/${leaseId}/renew`, {
+    return this.post<LeaseRenewResponse>(`/v1/leases/${encodeSeg(leaseId)}/renew`, {
       increment_seconds: incrementSeconds,
     });
   }
@@ -444,6 +459,13 @@ export class WslVaultClient {
     options: RequestOptions = {},
   ): Promise<T> {
     const { params, body, expectBody = true } = options;
+
+    // The route templates never contain a "." or ".." segment, so one here
+    // came from a caller's path or name. URL parsing (fetch included) and
+    // proxies collapse them, and "../destroy/x" would reach another route.
+    if (path.split("/").some((seg) => seg === "." || seg === "..")) {
+      throw new VaultInvalidPathError(path);
+    }
 
     let url = `${this.endpoint}${path}`;
     if (params && Object.keys(params).length > 0) {
