@@ -97,3 +97,83 @@ fn describe(status: &tonic::Status) -> String {
     }
     format!("crypto-service: {}", status.message())
 }
+
+/// A crypto-service for tests, on a local port. Its "ciphertext" carries the
+/// tenant and the AAD, and decrypt refuses any other, as AES-GCM would.
+#[cfg(test)]
+pub(crate) async fn fake() -> CryptoClient {
+    use crypto_proto as pb;
+    use pb::crypto_service_server::{CryptoService, CryptoServiceServer};
+    use tonic::{Request, Response, Status};
+
+    struct Fake;
+
+    #[tonic::async_trait]
+    impl CryptoService for Fake {
+        async fn encrypt(
+            &self,
+            req: Request<pb::EncryptRequest>,
+        ) -> Result<Response<pb::EncryptResponse>, Status> {
+            let req = req.into_inner();
+            Ok(Response::new(pb::EncryptResponse {
+                ciphertext_b64: format!(
+                    "{}.{}.{}",
+                    hex::encode(req.tenant_id),
+                    hex::encode(req.aad),
+                    hex::encode(req.plaintext)
+                ),
+                dek_id: "fake".into(),
+            }))
+        }
+
+        async fn decrypt(
+            &self,
+            req: Request<pb::DecryptRequest>,
+        ) -> Result<Response<pb::DecryptResponse>, Status> {
+            let req = req.into_inner();
+            let want = format!(
+                "fake:{}.{}.",
+                hex::encode(&req.tenant_id),
+                hex::encode(&req.aad)
+            );
+            let plaintext = req
+                .ciphertext_b64
+                .strip_prefix(&want)
+                .and_then(|pt| hex::decode(pt).ok())
+                .ok_or_else(|| Status::invalid_argument("wrong tenant or AAD"))?;
+            Ok(Response::new(pb::DecryptResponse { plaintext }))
+        }
+
+        async fn generate_dek(
+            &self,
+            _: Request<pb::GenerateDekRequest>,
+        ) -> Result<Response<pb::GenerateDekResponse>, Status> {
+            Err(Status::unimplemented("fake"))
+        }
+
+        async fn rotate_key(
+            &self,
+            _: Request<pb::RotateKeyRequest>,
+        ) -> Result<Response<pb::RotateKeyResponse>, Status> {
+            Err(Status::unimplemented("fake"))
+        }
+
+        async fn get_key_descriptor(
+            &self,
+            _: Request<pb::GetKeyDescriptorRequest>,
+        ) -> Result<Response<pb::GetKeyDescriptorResponse>, Status> {
+            Err(Status::unimplemented("fake"))
+        }
+    }
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let incoming =
+        tonic::transport::server::TcpIncoming::from_listener(listener, true, None).unwrap();
+    tokio::spawn(
+        tonic::transport::Server::builder()
+            .add_service(CryptoServiceServer::new(Fake))
+            .serve_with_incoming(incoming),
+    );
+    CryptoClient::new(&format!("http://{addr}"))
+}

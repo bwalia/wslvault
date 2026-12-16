@@ -186,7 +186,8 @@ pub async fn try_consume_step(
 }
 
 /// How long the key stays locked out after too many wrong codes, in seconds
-/// rounded up, or `None` if it is not locked out.
+/// rounded up and at most `max_secs`, or `None` if it is not locked out. A
+/// lock set by hand to `'infinity'` is reported as `max_secs`.
 ///
 /// Locks the enrolment row until the transaction ends. Without that, parallel
 /// guesses all read the count before any of them recorded a failure, so a
@@ -195,14 +196,21 @@ pub async fn try_consume_step(
 pub async fn locked_out_for(
     conn: &mut PgConnection,
     api_key_id: Uuid,
+    max_secs: i64,
 ) -> Result<Option<i64>, VaultError> {
+    // Epochs, not `locked_until - now()`: an infinite timestamp cannot be
+    // subtracted, and that error made a hand-set lock answer 503.
     let remaining: Option<Option<i64>> = sqlx::query_scalar(
         "SELECT CASE WHEN locked_until > now()
-                     THEN ceil(extract(epoch FROM locked_until - now()))::bigint END
+                     THEN LEAST(
+                         ceil(extract(epoch FROM locked_until) - extract(epoch FROM now())),
+                         $2
+                     )::bigint END
          FROM shared.mfa_totp WHERE api_key_id = $1
          FOR UPDATE",
     )
     .bind(api_key_id)
+    .bind(max_secs)
     .fetch_optional(&mut *conn)
     .await
     .map_err(|e| VaultError::Database {
@@ -226,13 +234,17 @@ pub async fn record_failed_code(
     max_lock_secs: i32,
 ) -> Result<(), VaultError> {
     // The exponent stops at 20 only so the shift cannot overflow: the cap is
-    // reached long before.
+    // reached long before. The count stops one short of the largest int:
+    // incrementing that raised an error, which rolled the failure back.
     sqlx::query(
         "UPDATE shared.mfa_totp
-            SET failed_attempts = failed_attempts + 1,
-                locked_until = CASE WHEN failed_attempts + 1 >= $2
+            SET failed_attempts = LEAST(failed_attempts, 2147483646) + 1,
+                locked_until = CASE WHEN LEAST(failed_attempts, 2147483646) + 1 >= $2
                                     THEN now() + LEAST(
-                                        $3::bigint << LEAST(failed_attempts + 1 - $2, 20),
+                                        $3::bigint << LEAST(
+                                            LEAST(failed_attempts, 2147483646) + 1 - $2,
+                                            20
+                                        ),
                                         $4::bigint
                                     ) * interval '1 second'
                                     ELSE locked_until END
@@ -381,6 +393,7 @@ mod tests {
     use wslvault_core::types::tenant::TenantId;
 
     const MINUTE: i64 = 60;
+    const DAY: i64 = 24 * 60 * MINUTE;
 
     /// Seconds the key is locked for past this transaction's `now()`.
     async fn lock_secs(conn: &mut PgConnection, key: Uuid) -> Option<i64> {
@@ -405,22 +418,8 @@ mod tests {
         locks
     }
 
-    /// The 5th wrong code locks for 15 minutes and each one after it doubles
-    /// the lock, up to a day. A correct code starts the count again. Needs
-    /// Postgres; skipped when DATABASE_URL is unset. Runs in a tenant scope,
-    /// so it passes as the RLS-bound app role too.
-    #[tokio::test]
-    async fn each_wrong_code_past_the_threshold_doubles_the_lock() {
-        let Ok(url) = std::env::var("DATABASE_URL") else {
-            return;
-        };
-        let config = wslvault_core::config::DatabaseConfig {
-            url,
-            ..Default::default()
-        };
-        let pool = crate::pool::DbPool::connect(&config)
-            .await
-            .expect("connect DATABASE_URL");
+    /// A tenant and a key in it, committed.
+    async fn new_key(pool: &crate::pool::DbPool) -> (Uuid, Uuid) {
         let (tenant, key) = (Uuid::now_v7(), Uuid::now_v7());
         let mut setup = pool.begin_cross_tenant("test setup").await.unwrap();
         sqlx::query(
@@ -443,6 +442,80 @@ mod tests {
         .await
         .unwrap();
         setup.commit().await.unwrap();
+        (tenant, key)
+    }
+
+    async fn remove(pool: &crate::pool::DbPool, tenant: Uuid, key: Uuid) {
+        let mut cleanup = pool.begin_cross_tenant("test cleanup").await.unwrap();
+        for (sql, id) in [
+            ("DELETE FROM shared.api_keys WHERE id = $1", key),
+            ("DELETE FROM system.tenants WHERE id = $1", tenant),
+        ] {
+            sqlx::query(sql)
+                .bind(id)
+                .execute(cleanup.conn())
+                .await
+                .unwrap();
+        }
+        cleanup.commit().await.unwrap();
+    }
+
+    /// The lockout check holds the enrolment row until its transaction ends,
+    /// so parallel guesses queue: a second check waits for the first guess to
+    /// be recorded rather than reading the count before it. Needs Postgres.
+    #[tokio::test]
+    async fn the_lockout_check_holds_the_row() {
+        let Ok(url) = std::env::var("DATABASE_URL") else {
+            return;
+        };
+        let config = wslvault_core::config::DatabaseConfig {
+            url,
+            ..Default::default()
+        };
+        let pool = crate::pool::DbPool::connect(&config)
+            .await
+            .expect("connect DATABASE_URL");
+        let (tenant, key) = new_key(&pool).await;
+        let mut setup = pool.begin_tenant(&TenantId(tenant)).await.unwrap();
+        upsert_pending(setup.conn(), key, tenant, "w")
+            .await
+            .unwrap();
+        setup.commit().await.unwrap();
+
+        let mut first = pool.begin_tenant(&TenantId(tenant)).await.unwrap();
+        assert_eq!(locked_out_for(first.conn(), key, DAY).await.unwrap(), None);
+        let mut second = pool.begin_tenant(&TenantId(tenant)).await.unwrap();
+        sqlx::query("SET LOCAL lock_timeout = '200ms'")
+            .execute(second.conn())
+            .await
+            .unwrap();
+        let waited = locked_out_for(second.conn(), key, DAY).await;
+        second.rollback().await.unwrap();
+        first.rollback().await.unwrap();
+        remove(&pool, tenant, key).await;
+        assert!(
+            waited.is_err(),
+            "the second check must wait for the first transaction: {waited:?}"
+        );
+    }
+
+    /// The 5th wrong code locks for 15 minutes and each one after it doubles
+    /// the lock, up to a day. A correct code starts the count again. Needs
+    /// Postgres; skipped when DATABASE_URL is unset. Runs in a tenant scope,
+    /// so it passes as the RLS-bound app role too.
+    #[tokio::test]
+    async fn each_wrong_code_past_the_threshold_doubles_the_lock() {
+        let Ok(url) = std::env::var("DATABASE_URL") else {
+            return;
+        };
+        let config = wslvault_core::config::DatabaseConfig {
+            url,
+            ..Default::default()
+        };
+        let pool = crate::pool::DbPool::connect(&config)
+            .await
+            .expect("connect DATABASE_URL");
+        let (tenant, key) = new_key(&pool).await;
 
         // One transaction, so `now()` stands still and the locks are exact.
         let mut scope = pool.begin_tenant(&TenantId(tenant)).await.unwrap();
@@ -456,7 +529,7 @@ mod tests {
             .collect();
         assert_eq!(schedule, expected);
         assert_eq!(
-            locked_out_for(scope.conn(), key).await.unwrap(),
+            locked_out_for(scope.conn(), key, DAY).await.unwrap(),
             Some(1440 * MINUTE)
         );
 
@@ -471,26 +544,35 @@ mod tests {
         .unwrap();
         assert_eq!(fail(scope.conn(), key, 1).await, [Some(1440 * MINUTE)]);
 
+        // At the largest count, a wrong code still counts and locks: the
+        // increment used to overflow, and its error undid the failure.
+        sqlx::query("UPDATE shared.mfa_totp SET failed_attempts = $2 WHERE api_key_id = $1")
+            .bind(key)
+            .bind(i32::MAX)
+            .execute(scope.conn())
+            .await
+            .unwrap();
+        assert_eq!(fail(scope.conn(), key, 1).await, [Some(1440 * MINUTE)]);
+
+        // A lock set by hand to 'infinity' is a lock, reported as the cap.
+        sqlx::query("UPDATE shared.mfa_totp SET locked_until = 'infinity' WHERE api_key_id = $1")
+            .bind(key)
+            .execute(scope.conn())
+            .await
+            .unwrap();
+        assert_eq!(
+            locked_out_for(scope.conn(), key, DAY).await.unwrap(),
+            Some(DAY)
+        );
+
         // A correct code clears it, and the next lock is 15 minutes again.
         clear_failed_codes(scope.conn(), key).await.unwrap();
-        assert_eq!(locked_out_for(scope.conn(), key).await.unwrap(), None);
+        assert_eq!(locked_out_for(scope.conn(), key, DAY).await.unwrap(), None);
         assert_eq!(
             fail(scope.conn(), key, 6).await,
             [None, None, None, None, Some(15 * MINUTE), Some(30 * MINUTE)]
         );
         scope.rollback().await.unwrap();
-
-        let mut cleanup = pool.begin_cross_tenant("test cleanup").await.unwrap();
-        for (sql, id) in [
-            ("DELETE FROM shared.api_keys WHERE id = $1", key),
-            ("DELETE FROM system.tenants WHERE id = $1", tenant),
-        ] {
-            sqlx::query(sql)
-                .bind(id)
-                .execute(cleanup.conn())
-                .await
-                .unwrap();
-        }
-        cleanup.commit().await.unwrap();
+        remove(&pool, tenant, key).await;
     }
 }

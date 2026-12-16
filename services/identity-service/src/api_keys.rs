@@ -2052,7 +2052,9 @@ async fn relock(
     read: &wslvault_storage::mfa_store::TotpEnrolment,
 ) -> Result<Relocked, wslvault_core::VaultError> {
     use wslvault_storage::mfa_store;
-    if let Some(secs) = mfa_store::locked_out_for(conn, read.api_key_id).await? {
+    if let Some(secs) =
+        mfa_store::locked_out_for(conn, read.api_key_id, MFA_MAX_LOCKOUT_SECS.into()).await?
+    {
         return Ok(Relocked::LockedOut(secs));
     }
     let now = mfa_store::find(conn, read.api_key_id).await?;
@@ -2095,6 +2097,23 @@ const MFA_LOCKOUT_SECS: i32 = 15 * 60;
 /// The longest lockout: one guess a day, per region.
 const MFA_MAX_LOCKOUT_SECS: i32 = 24 * 60 * 60;
 
+/// Count a wrong code against the key, under the lockout schedule. Every
+/// path that checks a code (login, enrolment confirm, recovery-code reissue)
+/// counts through here, so they cannot drift apart.
+async fn count_wrong_code(
+    conn: &mut sqlx::PgConnection,
+    api_key_id: Uuid,
+) -> Result<(), wslvault_core::VaultError> {
+    wslvault_storage::mfa_store::record_failed_code(
+        conn,
+        api_key_id,
+        MFA_MAX_FAILURES,
+        MFA_LOCKOUT_SECS,
+        MFA_MAX_LOCKOUT_SECS,
+    )
+    .await
+}
+
 /// Outcome of checking a second factor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SecondFactor {
@@ -2119,7 +2138,7 @@ async fn prove_second_factor(
 ) -> Result<SecondFactor, String> {
     use wslvault_storage::mfa_store;
 
-    if let Some(secs) = mfa_store::locked_out_for(conn, api_key_id)
+    if let Some(secs) = mfa_store::locked_out_for(conn, api_key_id, MFA_MAX_LOCKOUT_SECS.into())
         .await
         .map_err(|e| e.to_string())?
     {
@@ -2163,15 +2182,9 @@ async fn prove_second_factor(
             .map_err(|e| e.to_string())?;
         Ok(SecondFactor::Accepted)
     } else {
-        mfa_store::record_failed_code(
-            conn,
-            api_key_id,
-            MFA_MAX_FAILURES,
-            MFA_LOCKOUT_SECS,
-            MFA_MAX_LOCKOUT_SECS,
-        )
-        .await
-        .map_err(|e| e.to_string())?;
+        count_wrong_code(conn, api_key_id)
+            .await
+            .map_err(|e| e.to_string())?;
         Ok(SecondFactor::Rejected)
     }
 }
@@ -2495,14 +2508,7 @@ pub async fn handle_mfa_confirm(
     let now = chrono::Utc::now().timestamp();
     let Some(step) = crate::mfa::verify_code(&secret, &req.code, now) else {
         // Committed so the failure counts even though the request fails.
-        let recorded = wslvault_storage::mfa_store::record_failed_code(
-            scope.conn(),
-            validated.key_id,
-            MFA_MAX_FAILURES,
-            MFA_LOCKOUT_SECS,
-            MFA_MAX_LOCKOUT_SECS,
-        )
-        .await;
+        let recorded = count_wrong_code(scope.conn(), validated.key_id).await;
         if let Err(e) = recorded {
             error!(error = %e, "could not record the failed MFA code");
             return unavailable();
@@ -3951,5 +3957,225 @@ mod relock_tests {
             relock(&mut conn, &read).await.unwrap(),
             Relocked::LockedOut(_)
         ));
+    }
+}
+
+#[cfg(test)]
+mod lockout_tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::Request;
+    use tower::ServiceExt;
+    use wslvault_storage::mfa_store;
+
+    async fn pool_and_tenant() -> Option<(DbPool, Uuid)> {
+        let url = std::env::var("DATABASE_URL").ok()?;
+        let config = wslvault_core::config::DatabaseConfig {
+            url,
+            ..Default::default()
+        };
+        let pool = DbPool::connect(&config).await.expect("connect");
+        let tenant = Uuid::now_v7();
+        let mut setup = pool.begin_cross_tenant("test setup").await.unwrap();
+        sqlx::query(
+            "INSERT INTO system.tenants (id, slug, display_name, tier, root_key_id)
+             VALUES ($1, $2, 'lockout test', 'shared', 'test')",
+        )
+        .bind(tenant)
+        .bind(format!("lockout-{tenant}"))
+        .execute(setup.conn())
+        .await
+        .unwrap();
+        setup.commit().await.unwrap();
+        Some((pool, tenant))
+    }
+
+    async fn remove(pool: &DbPool, tenant: Uuid) {
+        let mut cleanup = pool.begin_cross_tenant("test cleanup").await.unwrap();
+        for sql in [
+            "DELETE FROM shared.api_keys WHERE tenant_id = $1",
+            "DELETE FROM system.tenants WHERE id = $1",
+        ] {
+            sqlx::query(sql)
+                .bind(tenant)
+                .execute(cleanup.conn())
+                .await
+                .unwrap();
+        }
+        cleanup.commit().await.unwrap();
+    }
+
+    fn new_key(tenant: Uuid) -> ApiKeyCreateRequest {
+        ApiKeyCreateRequest {
+            name: "lockout".into(),
+            tenant_id: tenant.to_string(),
+            policies: None,
+            path_prefixes: None,
+            expires_in_seconds: None,
+            rate_limit_per_minute: None,
+            is_superuser: false,
+            mfa_required: false,
+        }
+    }
+
+    async fn prove(
+        conn: &mut sqlx::PgConnection,
+        id: Uuid,
+        secret: &str,
+        code: &str,
+    ) -> SecondFactor {
+        prove_second_factor(conn, id, secret, code).await.unwrap()
+    }
+
+    /// Expire the lock and set the count, as if earlier locks had run out.
+    async fn after_failures(conn: &mut sqlx::PgConnection, key: Uuid, count: i32) {
+        sqlx::query(
+            "UPDATE shared.mfa_totp
+                SET failed_attempts = $2, locked_until = now() - interval '1 second'
+              WHERE api_key_id = $1",
+        )
+        .bind(key)
+        .bind(count)
+        .execute(conn)
+        .await
+        .unwrap();
+    }
+
+    /// Login, and recovery-code reissue, check codes through
+    /// `prove_second_factor`: the lock refuses even a right code, a right code
+    /// clears the count, and wrong codes escalate the lock up to the cap. One
+    /// transaction, so `now()` stands still and the waits are exact.
+    #[tokio::test]
+    async fn the_second_factor_is_locked_out_and_escalates() {
+        let Some((pool, tenant)) = pool_and_tenant().await else {
+            return;
+        };
+        let key = ApiKeyManager::with_pool(pool.clone())
+            .create_key(new_key(tenant), "op")
+            .await
+            .unwrap();
+        let secret = crate::mfa::generate_secret().unwrap();
+        let now = Utc::now().timestamp();
+        let right = crate::mfa::code_at(&secret, now);
+        let mut scope = pool.begin_tenant(&TenantId(tenant)).await.unwrap();
+        let conn = scope.conn();
+        mfa_store::upsert_pending(&mut *conn, key.id, tenant, "w")
+            .await
+            .unwrap();
+        mfa_store::confirm(&mut *conn, key.id, "w", crate::mfa::step_at(now) - 10)
+            .await
+            .unwrap();
+        let (id, secret) = (key.id, secret.as_str());
+
+        for _ in 0..4 {
+            assert_eq!(
+                prove(conn, id, secret, "nope").await,
+                SecondFactor::Rejected
+            );
+        }
+        assert_eq!(
+            prove(conn, id, secret, &right).await,
+            SecondFactor::Accepted
+        );
+        // Cleared: five more wrong codes before the lock, not one.
+        for _ in 0..5 {
+            assert_eq!(
+                prove(conn, id, secret, "nope").await,
+                SecondFactor::Rejected
+            );
+        }
+        // Locked: refused without looking at the code.
+        assert_eq!(
+            prove(conn, id, secret, &right).await,
+            SecondFactor::LockedOut(15 * 60)
+        );
+
+        // A wrong code after the lock runs out doubles it.
+        after_failures(conn, id, 5).await;
+        assert_eq!(
+            prove(conn, id, secret, "nope").await,
+            SecondFactor::Rejected
+        );
+        assert_eq!(
+            prove(conn, id, secret, "nope").await,
+            SecondFactor::LockedOut(30 * 60)
+        );
+        // Up to the cap.
+        after_failures(conn, id, 40).await;
+        assert_eq!(
+            prove(conn, id, secret, "nope").await,
+            SecondFactor::Rejected
+        );
+        assert_eq!(
+            prove(conn, id, secret, "nope").await,
+            SecondFactor::LockedOut(24 * 60 * 60)
+        );
+
+        scope.rollback().await.unwrap();
+        remove(&pool, tenant).await;
+    }
+
+    /// Enrolment confirm counts wrong codes on the same schedule, and its 429
+    /// says how long is left.
+    #[tokio::test]
+    async fn confirm_escalates_the_lock_and_says_how_long() {
+        let Some((pool, tenant)) = pool_and_tenant().await else {
+            return;
+        };
+        let crypto = crate::crypto_client::fake().await;
+        let token_manager = TokenManager::new(b"test-secret-that-is-at-least-32-bytes-long!!");
+        let state = ApiKeyState {
+            signing_keys: None,
+            mfa_pool: Some(pool.clone()),
+            crypto: Some(crypto.clone()),
+            challenges: crate::mfa::ChallengeStore::new(),
+            manager: ApiKeyManager::with_pool(pool.clone()),
+            token_manager: token_manager.clone(),
+        };
+        let key = state
+            .manager
+            .create_key(new_key(tenant), "op")
+            .await
+            .unwrap();
+        let secret = crate::mfa::generate_secret().unwrap();
+        let wrapped = crypto
+            .wrap(tenant.to_string(), secret.as_bytes(), totp_aad(key.id))
+            .await
+            .unwrap();
+        let mut scope = pool.begin_tenant(&TenantId(tenant)).await.unwrap();
+        mfa_store::upsert_pending(scope.conn(), key.id, tenant, &wrapped)
+            .await
+            .unwrap();
+        // Two locks already run out: the next wrong code locks for an hour.
+        after_failures(scope.conn(), key.id, 6).await;
+        scope.commit().await.unwrap();
+
+        let app = router(state, AdminAuth::new(token_manager, None, "admin"));
+        let confirm = |code: String| {
+            let body = serde_json::json!({ "api_key": &key.key, "code": code }).to_string();
+            let req = Request::builder()
+                .method("POST")
+                .uri("/v1/auth/mfa/totp/confirm")
+                .header("content-type", "application/json")
+                .body(Body::from(body))
+                .unwrap();
+            app.clone().oneshot(req)
+        };
+        let wrong = confirm("abcdef".into()).await.unwrap();
+        assert_eq!(wrong.status(), StatusCode::FORBIDDEN);
+        let right = crate::mfa::code_at(&secret, Utc::now().timestamp());
+        let locked = confirm(right).await.unwrap();
+        let status = locked.status();
+        let body = axum::body::to_bytes(locked.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        remove(&pool, tenant).await;
+
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            body["message"],
+            "too many wrong codes for this key; try again in 60 minutes"
+        );
     }
 }
