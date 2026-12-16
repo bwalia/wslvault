@@ -22,9 +22,8 @@ Traffic topology (allowed ingress paths):
   audit-service     <- all services (fire-and-forget audit events)
   transit-engine    <- gateway, mcp-server (transit tools)
   mcp-server        <- gateway (MCP HTTP sessions); egress to secret-engine,
-                       transit-engine, lease-manager and identity-service.
-                       Not audit-service: mcp-server POSTs its events to the
-                       HTTP API, which serves only GET (ingest is gRPC)
+                       transit-engine, lease-manager, identity-service and
+                       audit-service (gRPC EmitEvent)
   agent-proxy       <- agent sandboxes (agentProxy.agentNamespaceSelector);
                        egress to secret-engine, identity-service, audit-service
                        and public 443 only (templates/agent-proxy/networkpolicy.yaml)
@@ -670,7 +669,7 @@ spec:
 {{/*
 ────────────────────────────────────────────────────────────────────────────
 mcp-server: accept HTTP from gateway; call secret-engine, transit-engine,
-lease-manager and identity-service
+lease-manager, identity-service and audit-service
 ────────────────────────────────────────────────────────────────────────────
 */}}
 {{- if .Values.mcpServer.enabled }}
@@ -730,16 +729,21 @@ spec:
       ports:
         - port: {{ .Values.transitEngine.httpPort }}
           protocol: TCP
-    # No audit-service: mcp-server POSTs each tool call's event to
-    # VAULT_AUDIT_SERVICE_ADDR/v1/audit/events, which serves only GET; events
-    # are taken over gRPC EmitEvent. A lane would turn a dropped connection
-    # into a 405, and record nothing either way.
+    # Each tool call's audit record (AUDIT_SERVICE_ENDPOINT, gRPC EmitEvent).
+    - to:
+        - podSelector:
+            matchLabels:
+              {{- include "wslvault.componentSelectorLabels" (dict "component" "audit-service" "context" $) | nindent 14 }}
+      ports:
+        - port: {{ .Values.auditService.grpcPort }}
+          protocol: TCP
 {{- end }}
 
 {{/*
 ────────────────────────────────────────────────────────────────────────────
 pki-engine, region-health, replication-agent, sync-scheduler:
-accept HTTP from wslvault services and allow egress to PostgreSQL.
+accept HTTP from wslvault services and allow egress to PostgreSQL;
+pki-engine also calls policy-engine, and region-health calls audit-service.
 ────────────────────────────────────────────────────────────────────────────
 */}}
 {{- range $svc := tuple
@@ -788,6 +792,16 @@ spec:
               {{- include "wslvault.componentSelectorLabels" (dict "component" "policy-engine" "context" $) | nindent 14 }}
       ports:
         - port: {{ $.Values.policyEngine.grpcPort }}
+          protocol: TCP
+    {{- end }}
+    {{- if eq $svc.comp "region-health" }}
+    # The audit record of each region promote (gRPC EmitEvent).
+    - to:
+        - podSelector:
+            matchLabels:
+              {{- include "wslvault.componentSelectorLabels" (dict "component" "audit-service" "context" $) | nindent 14 }}
+      ports:
+        - port: {{ $.Values.auditService.grpcPort }}
           protocol: TCP
     {{- end }}
 {{- end }}

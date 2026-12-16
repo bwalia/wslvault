@@ -77,6 +77,14 @@ spec:
             # the whole point of moving off the shared HS256 secret.
             - name: VAULT_JWKS_URL
               value: "http://{{ include "wslvault.componentFullname" (dict "component" "identity-service" "context" $) }}:8082/v1/identity/.well-known/jwks.json"
+            {{- with $.Values.identityService.adminPolicy }}
+            - name: VAULT_ADMIN_POLICY
+              value: {{ . | quote }}
+            {{- end }}
+            # Origin region of the replication events this service's writes
+            # emit (database triggers read it); unset, they say 'unknown'.
+            - name: REGION_ID
+              value: {{ include "wslvault.regionId" $ | quote }}
             - name: DATABASE_URL
               value: {{ printf "postgresql://%s:$(DB_PASSWORD)@%s:%s/%s"
                           (include "wslvault.dbAppUser" .)

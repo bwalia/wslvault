@@ -40,7 +40,7 @@ Facts and line numbers are as of 2026-12-15. Check a line before acting on it.
 | policy-engine | 8083 | 50053 | policy CRUD and `Authorize` |
 | lease-manager | 8084 | 50055 | leases, rotation sweep, version cleanup |
 | audit-service | 8085 | 50056 | HMAC-chained audit log; env var is `AUDIT_SIGNING_KEY` |
-| transit-engine | 8086 | – | encryption as a service; uses `VAULT_ROOT_KEY` directly |
+| transit-engine | 8086 | – | encryption as a service; crypto-service wraps its keys (052), so `CRYPTO_SERVICE_ENDPOINT` is required with a DB; `/ready` waits for crypto-service |
 | mcp-server | 8087 | – | |
 | pki-engine | 8088 | – | per-tenant CA; uses `PKI_ROOT_KEY`; every route asks policy-engine (`pki/ca`, `pki/roles/<name>`, `pki/issue/<role>`, `pki/sign/<role>`, `pki/revoke`, `pki/crl`) |
 | replication-agent | 8091 | – | |
@@ -119,6 +119,8 @@ Helm's `HTTP_PORT`/`GRPC_PORT` env vars are **ignored** by the binaries. Each bi
    - `validate_aud=false`.
    - Then the revocation list (`system.revoked_tokens`, SHA-256 of the token) is checked, fail-closed, **but only if** the service called `revocation_store::install_auth_revocation_checker`. Every service with a database installs it (region-health once its pool connects); a new service must too.
 
+**Audit client address** (secret-engine, transit-engine): `wslvault_core::client_ip::set_client_ip` overwrites `X-Client-Ip` with the TCP peer, or, when the peer is in `VAULT_TRUSTED_PROXIES` (addresses/CIDRs), with the right-most `X-Forwarded-For` entry that isn't. Serve with `into_make_service_with_connect_info::<SocketAddr>()` or the address is blank. Helm renders the var from `global.trustedProxyCidrs`, empty by default (trusts no proxy).
+
 ### Internal gRPC (`crates/wslvault-core/src/grpc_auth.rs`)
 
 - Every gRPC server wraps its service with `with_interceptor(.., grpc_auth::check)`. Every client wraps its channel with `grpc_auth::authed(channel)` (or uses `grpc_auth::connect`).
@@ -136,7 +138,7 @@ Helm's `HTTP_PORT`/`GRPC_PORT` env vars are **ignored** by the binaries. Each bi
   - JWT admins are pinned to their own tenant for key management.
 - **Superuser**:
   - Granted only by the signed `superuser` claim, which comes from the `is_superuser` column. A DB CHECK forces MFA on such keys.
-  - Only a superuser can mint a superuser key.
+  - Only a superuser can mint, rotate or revoke a superuser key.
   - It crosses tenants with the `X-Vault-Act-Tenant` header (`act_as_tenant`). The crossing is meant to be audited; secret-engine only `warn!`s it.
 - `GatewayAuth` (header `x-gateway-auth` vs `VAULT_GATEWAY_SECRET`) **does nothing when the env var is unset**, and it is unset in Helm. Do not count it as a security layer.
 
@@ -205,6 +207,7 @@ Everything else uses the raw pool.
 - rotation sweep (×2)
 - version cleanup
 - `sys/init`'s check for any existing wrapped key
+- transit's startup sweep of keys wrapped only under `VAULT_ROOT_KEY` (`list_legacy_only_named_keys`)
 
 Also:
 - The `pki.*` schema has no RLS and no `wslvault_app` grants.
@@ -226,7 +229,7 @@ Where the root key comes from:
 - Sealing drops the root key and every cached KEK and DEK. A sealed crypto-service answers gRPC with UNAVAILABLE.
 - `aws-kms` is behind a Cargo feature.
 
-transit and pki keep their own keys outside the seal.
+transit keys are wrapped by crypto-service (AAD `wslvault:transit-key:{tenant}:{name}:v{version}`, column `crypto_wrapped_key`). They are not fully under the seal yet: while transit still has `VAULT_ROOT_KEY` it also keeps and reads a legacy copy under the root key (see Known issues). pki keeps its own keys outside the seal.
 
 ## Rules for changes
 
@@ -300,7 +303,7 @@ CI builds 15 amd64 images to `ghcr.io/bwalia/wslvault-*` on `main`. Deploy and p
 
 | Stack | What it runs | Notes |
 |---|---|---|
-| `docker-compose.yml` | the full stack | Host ports: postgres 5433, crypto 18080, identity 18082 (gRPC 15054), lease 18084/15055, audit 18085/15056, transit 18086, pki 18088, replication 18091, region-health 18092, sync 18093, gateway 8088, prometheus 9090, grafana 3000. **Broken parts:** audit (wrong env name), transit (no `VAULT_ROOT_KEY`), identity and policy (no DB, no admin token). |
+| `docker-compose.yml` | the full stack | Host ports: postgres 5433, crypto 18080, identity 18082 (gRPC 15054), lease 18084/15055, audit 18085/15056, transit 18086, pki 18088, replication 18091, region-health 18092, sync 18093, gateway 8088, prometheus 9090, grafana 3000. **Broken parts:** audit (wrong env name), identity and policy (no DB, no admin token), transit (no `VAULT_JWKS_URL` or `VAULT_JWT_SECRET`, and identity without a DB issues only HS256 tokens, so transit rejects every token). |
 | `start.sh` | `wv-*` containers per `docs/operations/local-testing.md` | Postgres on 55432, UI on 3012. |
 | `start-dev.sh` | compose plus the host UI | UI on 3011. |
 
@@ -323,10 +326,11 @@ Ports 8088, 3011 and 6379 are often held by the user's **other** projects' conta
 
 - **Internal gRPC is open until `VAULT_INTERNAL_TOKEN` is set and enforced** (the runbook is in `deploy/gitops/README.md`). With it unset, crypto `Encrypt`/`Decrypt`, audit `EmitEvent` and lease `Get`/`Renew`/`Revoke` trust whoever can reach the port. NetworkPolicy exists only in Helm.
 - **lease gRPC `Get`/`Renew`/`Revoke` take no tenant id.** Any authenticated internal caller can act on any lease. Fixing it needs a proto change.
-- **MCP tool calls are not audited by mcp-server.** It POSTs each call's event to audit-service's HTTP `/v1/audit/events`, which serves only GET (events are taken over gRPC `EmitEvent`), so nothing lands; the Helm NetworkPolicy doesn't open that lane either. Calls that reach secret-engine or transit-engine are audited there; lease calls (`list_leases`, `revoke_lease`) leave no record.
 - **API key `path_prefixes` and `rate_limit_per_minute`** are stored but never enforced. There is no rate limiting outside the compose gateway, except the MFA lockout.
 - **HS256 is still accepted** (never for superuser or the platform-admin policy) under a secret every service holds. Retiring it is a deployment change: drop `VAULT_JWT_SECRET` from every service except identity once per-tenant signing keys are on.
 - **Helm boots crypto from `VAULT_ROOT_KEY`**, not the Shamir seal.
+- **transit-engine still gets `VAULT_ROOT_KEY`** (C11 residual). Its keys are wrapped by crypto-service since 052, but while the variable is set transit reads the legacy copies in `wrapped_key` and keeps writing them, so a compromised transit pod still yields the root key. Removing it is a separate, later change in which transit verifies each version (unwraps both copies, compares) before blanking its legacy copy, row by row. **Never blank `wrapped_key` by hand**: a crypto-service copy can exist and still not unwrap. 052's header has a progress query (versions still lacking a crypto-service copy); an empty result is not enough to blank anything.
+- **crypto `Decrypt` is an oracle for any holder of `VAULT_INTERNAL_TOKEN`.** It takes the tenant from the request, so any internal caller can unwrap any tenant's DEK-wrapped data, transit keys and signing keys included, given the blob and its AAD. Only the token and NetworkPolicy stand in front of it.
 - **`GatewayAuth` does nothing while `VAULT_GATEWAY_SECRET` is unset**, and it is unset in Helm.
 - **Audit**: truncating the tail of the chain is undetectable.
 - **Replication**:

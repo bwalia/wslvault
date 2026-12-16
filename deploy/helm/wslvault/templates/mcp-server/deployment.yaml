@@ -56,6 +56,8 @@ spec:
               containerPort: {{ .Values.mcpServer.httpPort }}
               protocol: TCP
           env:
+            # Shared token on internal gRPC calls: its audit events.
+            {{- include "wslvault.internalTokenEnv" . | nindent 12 }}
             - name: HTTP_PORT
               value: {{ .Values.mcpServer.httpPort | quote }}
             # HTTP endpoints the mcp-server calls. The binary reads the
@@ -71,10 +73,16 @@ spec:
               value: {{ printf "http://%s:%s"
                           (include "wslvault.componentFullname" (dict "component" "transit-engine" "context" $))
                           (.Values.transitEngine.httpPort | toString) }}
-            - name: VAULT_AUDIT_SERVICE_ADDR
+            # Every tool call's audit record, over gRPC EmitEvent. The HTTP
+            # VAULT_AUDIT_SERVICE_ADDR it used to POST to serves only reads.
+            - name: AUDIT_SERVICE_ENDPOINT
               value: {{ printf "http://%s:%s"
                           (include "wslvault.componentFullname" (dict "component" "audit-service" "context" $))
-                          (.Values.auditService.httpPort | toString) }}
+                          (.Values.auditService.grpcPort | toString) }}
+            # The audit record names the caller's tenant and principal, so the
+            # caller's token is verified for it (the backends verify it again).
+            - name: VAULT_JWKS_URL
+              value: "http://{{ include "wslvault.componentFullname" (dict "component" "identity-service" "context" $) }}:8082/v1/identity/.well-known/jwks.json"
             - name: VAULT_LEASE_MANAGER_ADDR
               value: {{ printf "http://%s:%s"
                           (include "wslvault.componentFullname" (dict "component" "lease-manager" "context" $))

@@ -40,6 +40,7 @@ use crate::policy_client::PolicyClient;
 
 use wslvault_core::metrics::collector::{SECRETS_MANAGED, SECRET_OPERATIONS_TOTAL};
 use wslvault_core::VaultError;
+use wslvault_storage::secret_store::ListedSecret;
 
 // ─── Shared app state ────────────────────────────────────────────────────────
 
@@ -227,11 +228,12 @@ fn vault_err_to_response(err: VaultError) -> Response {
     (status, Json(body)).into_response()
 }
 
-/// Extract the `X-Client-Ip` header from the request, returning an empty
-/// string when the header is absent or not valid UTF-8.
+/// The client address for audit records. `build_router`'s
+/// `wslvault_core::client_ip` layer sets this header; whatever the caller sent
+/// in it is gone by now.
 fn extract_client_ip(headers: &HeaderMap) -> String {
     headers
-        .get("x-client-ip")
+        .get(wslvault_core::client_ip::CLIENT_IP_HEADER)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_string()
@@ -1319,6 +1321,7 @@ pub async fn get_metadata(
         (status = 200, description = "List of secret paths", body = ListResponseBody),
         (status = 400, description = "Missing X-Tenant-Id header or invalid prefix"),
         (status = 403, description = "Authorization denied by policy-engine"),
+        (status = 500, description = "The secret store failed"),
     ),
     tag = "secrets"
 )]
@@ -1394,8 +1397,29 @@ pub async fn list_secrets(
         return vault_err_to_response(e);
     }
 
-    let mut paths = state.store.list(&tenant_id, &prefix).await;
-    paths.sort();
+    // A store error fails the request. It used to be swallowed, so a failed
+    // list answered 200 with no secrets. Environment and tags come from the
+    // same read: one query, so one failure point.
+    let listed = state.store.list(&tenant_id, &prefix).await;
+    let mut labelled = match listed {
+        Ok(l) => l,
+        Err(e) => {
+            state
+                .audit_client
+                .emit(
+                    &tenant_id,
+                    &principal_id,
+                    "secret.list",
+                    &prefix,
+                    "failure",
+                    &e.to_string(),
+                    "",
+                    &client_ip,
+                )
+                .await;
+            return vault_err_to_response(e);
+        }
+    };
 
     let env_filter = query
         .environment
@@ -1410,13 +1434,16 @@ pub async fn list_secrets(
         .filter(|s| !s.is_empty())
         .map(|s| s.to_lowercase());
 
+    labelled.sort_by(|a, b| a.path.cmp(&b.path));
     let mut secrets = Vec::new();
     let mut filtered_paths = Vec::new();
-    for path in paths {
-        let (environment, tags) = match state.store.get_metadata(&tenant_id, &path).await {
-            Ok(entry) => (entry.environment, entry.tags),
-            Err(_) => ("INT".to_string(), Vec::new()),
-        };
+    for ListedSecret {
+        path,
+        environment,
+        tags,
+    } in labelled
+    {
+        let environment = environment.to_string();
         if let Some(ref want) = env_filter {
             if environment.to_uppercase() != *want {
                 continue;
@@ -2363,6 +2390,12 @@ pub fn build_router(
             wslvault_core::middleware::GatewayAuth::from_env(),
             wslvault_core::middleware::require_gateway_auth,
         ))
+        // Audit records' client address: the peer, or what a trusted proxy
+        // forwarded, never a header the caller chose.
+        .layer(axum::middleware::from_fn_with_state(
+            wslvault_core::client_ip::TrustedProxies::from_env(),
+            wslvault_core::client_ip::set_client_ip,
+        ))
         .merge(SwaggerUi::new("/swagger-ui").url("/api-docs/openapi.json", ApiDoc::openapi()))
 }
 
@@ -2620,6 +2653,211 @@ mod auth_tests {
 }
 
 #[cfg(test)]
+// Holds the shared env lock across `.await`, as `auth_tests` does.
+#[allow(clippy::await_holding_lock)]
+mod client_ip_tests {
+    //! The client address audit-service receives, through the real router.
+
+    use super::*;
+    use crate::audit_client::audit_proto::audit_service_server::{
+        AuditService, AuditServiceServer,
+    };
+    use crate::audit_client::audit_proto::*;
+    use crate::audit_client::AuditClient;
+    use crate::kv_store::KvStore;
+    use crate::lease_client::LeaseClient;
+    use axum::body::Body;
+    use axum::extract::ConnectInfo;
+    use axum::http::Request;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::sync::mpsc;
+    use tower::ServiceExt;
+
+    /// An audit-service that hands over each record's client_ip.
+    struct Capture(mpsc::UnboundedSender<String>);
+
+    #[tonic::async_trait]
+    impl AuditService for Capture {
+        async fn emit_event(
+            &self,
+            req: tonic::Request<EmitEventRequest>,
+        ) -> Result<tonic::Response<EmitEventResponse>, tonic::Status> {
+            let _ = self.0.send(req.into_inner().client_ip);
+            Ok(tonic::Response::new(EmitEventResponse::default()))
+        }
+        async fn query_events(
+            &self,
+            _: tonic::Request<QueryEventsRequest>,
+        ) -> Result<tonic::Response<QueryEventsResponse>, tonic::Status> {
+            Err(tonic::Status::unimplemented("test"))
+        }
+    }
+
+    /// Where a request comes from.
+    enum Peer {
+        /// Handed to the router with this connect info.
+        At(&'static str),
+        /// Handed to the router without connect info.
+        Unknown,
+        /// Sent over TCP from 127.0.0.1 to the router as `server::serve`
+        /// serves it.
+        Served,
+    }
+
+    /// The client_ip of the audit record for one read of `uri`, sent from
+    /// `peer` with `headers`, while `VAULT_TRUSTED_PROXIES` is `trusted`. The
+    /// policy-engine is unreachable, so the read is refused and audited before
+    /// any other dependency is used.
+    async fn recorded_ip(uri: &str, trusted: &str, peer: Peer, headers: &[(&str, &str)]) -> String {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let incoming =
+            tonic::transport::server::TcpIncoming::from_listener(listener, true, None).unwrap();
+        tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_service(AuditServiceServer::new(Capture(tx)))
+                .serve_with_incoming(incoming),
+        );
+
+        let _g = super::auth_tests::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        std::env::set_var("VAULT_TRUST_GATEWAY_HEADERS", "true");
+        std::env::set_var(wslvault_core::client_ip::TRUSTED_PROXIES_ENV, trusted);
+        let unused = "http://127.0.0.1:1".to_string();
+        let router = build_router(
+            KvStore::new(),
+            unused.clone(),
+            AuditClient::new(format!("http://{addr}")),
+            PolicyClient::new(unused.clone()),
+            LeaseClient::new(unused),
+            None,
+        );
+        std::env::remove_var(wslvault_core::client_ip::TRUSTED_PROXIES_ENV);
+
+        let headers: Vec<_> = [("x-tenant-id", "acme"), ("x-policies", "reader")]
+            .iter()
+            .chain(headers)
+            .collect();
+        let status = if let Peer::Served = peer {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(crate::server::serve(listener, router));
+            let mut raw = format!("GET {uri} HTTP/1.1\r\nhost: t\r\nconnection: close\r\n");
+            for (k, v) in headers {
+                raw += &format!("{k}: {v}\r\n");
+            }
+            let mut conn = tokio::net::TcpStream::connect(addr).await.unwrap();
+            conn.write_all(format!("{raw}\r\n").as_bytes())
+                .await
+                .unwrap();
+            let mut resp = String::new();
+            conn.read_to_string(&mut resp).await.unwrap();
+            // "HTTP/1.1 503 Service Unavailable ..."
+            resp[9..12].parse::<StatusCode>().unwrap()
+        } else {
+            let mut b = Request::builder().uri(uri);
+            for (k, v) in headers {
+                b = b.header(*k, *v);
+            }
+            let mut req = b.body(Body::empty()).unwrap();
+            if let Peer::At(peer) = peer {
+                let peer: std::net::SocketAddr = peer.parse().unwrap();
+                req.extensions_mut().insert(ConnectInfo(peer));
+            }
+            router.oneshot(req).await.unwrap().status()
+        };
+        std::env::remove_var("VAULT_TRUST_GATEWAY_HEADERS");
+        assert!(!status.is_success(), "the read must be refused");
+
+        tokio::time::timeout(std::time::Duration::from_secs(10), rx.recv())
+            .await
+            .expect("no audit record arrived")
+            .unwrap()
+    }
+
+    const SPOOF: [(&str, &str); 2] = [("x-client-ip", "6.6.6.6"), ("x-forwarded-for", "6.6.6.6")];
+
+    /// Both mounts: the native API and the KV v2 one audit separately. The
+    /// rotation schedule audits on its own path too.
+    const URIS: [&str; 3] = [
+        "/v1/secret/data/a",
+        "/v1/kv/data/a",
+        "/v1/secret/rotation-schedule/a",
+    ];
+
+    #[tokio::test]
+    async fn with_no_trusted_proxy_the_peer_is_recorded() {
+        for uri in URIS {
+            let ip = recorded_ip(uri, "", Peer::At("203.0.113.7:4000"), &SPOOF).await;
+            assert_eq!(ip, "203.0.113.7", "{uri}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_untrusted_peer_cannot_forward_an_address() {
+        let ip = recorded_ip(
+            URIS[0],
+            "10.42.16.0/31",
+            Peer::At("203.0.113.7:4000"),
+            &SPOOF,
+        )
+        .await;
+        assert_eq!(ip, "203.0.113.7");
+    }
+
+    /// The trusted hop's own entry is recorded; the client's spoofed entry to
+    /// its left, and its X-Client-Ip, are not.
+    #[tokio::test]
+    async fn the_address_a_trusted_proxy_forwarded_is_recorded() {
+        for uri in URIS {
+            let ip = recorded_ip(
+                uri,
+                "10.42.16.0/31",
+                Peer::At("10.42.16.1:4000"),
+                &[
+                    ("x-client-ip", "6.6.6.6"),
+                    ("x-forwarded-for", "6.6.6.6, 198.51.100.9"),
+                ],
+            )
+            .await;
+            assert_eq!(ip, "198.51.100.9", "{uri}");
+        }
+    }
+
+    /// Served without connect info, the record has no address rather than
+    /// the caller's.
+    #[tokio::test]
+    async fn without_a_peer_the_callers_header_is_dropped() {
+        let ip = recorded_ip(URIS[0], "", Peer::Unknown, &SPOOF).await;
+        assert_eq!(ip, "");
+    }
+
+    /// Served as `server::run_http` serves it, the TCP peer reaches the audit
+    /// record: the caller's X-Client-Ip does not, nor does its X-Forwarded-For
+    /// until the peer is a trusted proxy.
+    #[tokio::test]
+    async fn served_over_tcp_the_socket_peer_is_recorded() {
+        for uri in URIS {
+            let ip = recorded_ip(uri, "", Peer::Served, &SPOOF).await;
+            assert_eq!(ip, "127.0.0.1", "{uri}");
+        }
+        let ip = recorded_ip(
+            URIS[0],
+            "127.0.0.1",
+            Peer::Served,
+            &[
+                ("x-client-ip", "6.6.6.6"),
+                ("x-forwarded-for", "6.6.6.6, 198.51.100.9"),
+            ],
+        )
+        .await;
+        assert_eq!(ip, "198.51.100.9");
+    }
+}
+
+#[cfg(test)]
 mod label_tests {
     #[test]
     fn rotation_timeout_is_bounded() {
@@ -2734,8 +2972,12 @@ mod tenant_guard_tests {
             .await
             .expect("connect");
         let tenant = uuid::Uuid::now_v7();
-        // Cross-tenant: a new tenant's quota row is row-level secured.
-        let mut scope = pool.begin_cross_tenant("test: tenant").await.unwrap();
+        // Cross-tenant: the tenant's quota row is row-level secured, so the
+        // app role cannot create it unscoped.
+        let mut scope = pool
+            .begin_cross_tenant("test: create tenant")
+            .await
+            .unwrap();
         sqlx::query(
             "INSERT INTO system.tenants
                  (id, slug, display_name, tier, root_key_id, tenant_kind,
@@ -3366,5 +3608,222 @@ mod rotation_schedule_tests {
         let (status, json) = call(&router, "PUT", "app/gone", &ta, schedule(3600, hook)).await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{json}");
         std::env::remove_var("VAULT_TRUST_GATEWAY_HEADERS");
+    }
+}
+
+#[cfg(test)]
+// Holds the shared env lock across `.await`, as `auth_tests` does.
+#[allow(clippy::await_holding_lock)]
+mod list_tests {
+    use super::*;
+    use crate::audit_client::audit_proto::EmitEventRequest;
+    use crate::kv_store::{KvStore, RotationInfo, SecretEntry, VersionEntry, VersionMeta};
+    use crate::policy_client::tests::{serve, Answer};
+    use axum::body::Body;
+    use axum::http::Request;
+    use std::collections::HashMap;
+    use tower::ServiceExt;
+
+    fn outage() -> VaultError {
+        VaultError::Database {
+            reason: "connection refused".into(),
+        }
+    }
+
+    /// Every list fails.
+    #[derive(Debug)]
+    struct Failing;
+
+    #[async_trait::async_trait]
+    impl SecretStoreBackend for Failing {
+        async fn list(&self, _: &str, _: &str) -> Result<Vec<ListedSecret>, VaultError> {
+            Err(outage())
+        }
+        async fn get_metadata(&self, _: &str, _: &str) -> Result<SecretEntry, VaultError> {
+            unimplemented!()
+        }
+        async fn get(&self, _: &str, _: &str, _: Option<u32>) -> Result<VersionEntry, VaultError> {
+            unimplemented!()
+        }
+        async fn put(
+            &self,
+            _: &str,
+            _: &str,
+            _: String,
+            _: String,
+            _: Option<u32>,
+            _: HashMap<String, String>,
+            _: Option<u32>,
+        ) -> Result<(String, u32), VaultError> {
+            unimplemented!()
+        }
+        async fn soft_delete(&self, _: &str, _: &str, _: &[u32]) -> Result<u32, VaultError> {
+            unimplemented!()
+        }
+        async fn destroy(&self, _: &str, _: &str, _: &[u32]) -> Result<u32, VaultError> {
+            unimplemented!()
+        }
+        async fn initiate_rotation(
+            &self,
+            _: &str,
+            _: &str,
+            _: String,
+            _: String,
+            _: &str,
+            _: Option<&str>,
+            _: Option<i32>,
+        ) -> Result<(String, u32), VaultError> {
+            unimplemented!()
+        }
+        async fn confirm_rotation(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &str,
+        ) -> Result<(u32, u32, chrono::DateTime<chrono::Utc>), VaultError> {
+            unimplemented!()
+        }
+        async fn rollback(&self, _: &str, _: &str, _: u32, _: &str) -> Result<u32, VaultError> {
+            unimplemented!()
+        }
+        async fn list_versions(&self, _: &str, _: &str) -> Result<Vec<VersionMeta>, VaultError> {
+            unimplemented!()
+        }
+        async fn get_active_rotation(
+            &self,
+            _: &str,
+            _: &str,
+        ) -> Result<Option<RotationInfo>, VaultError> {
+            unimplemented!()
+        }
+        async fn rotation_schedule(
+            &self,
+            _: &str,
+            _: &str,
+        ) -> Result<wslvault_core::types::secret::SecretMetadata, VaultError> {
+            unimplemented!()
+        }
+        async fn set_rotation_schedule(
+            &self,
+            _: &str,
+            _: &str,
+            _: Option<(i32, &str)>,
+        ) -> Result<wslvault_core::types::secret::SecretMetadata, VaultError> {
+            unimplemented!()
+        }
+    }
+
+    /// `GET /v1/secret/list{query}` through the real router, with a
+    /// policy-engine that allows it. Also returns what the audit-service got.
+    async fn list(
+        store: Arc<dyn SecretStoreBackend>,
+        query: &str,
+    ) -> (StatusCode, serde_json::Value, Vec<EmitEventRequest>) {
+        let (policy, _) = serve(Answer::Allow, None).await;
+        let (audit, events) = crate::audit_client::tests::serve().await;
+        let unused = "http://127.0.0.1:1".to_string();
+        let router = build_router(
+            store,
+            unused.clone(),
+            AuditClient::new(audit),
+            PolicyClient::new(policy),
+            LeaseClient::new(unused),
+            None,
+        );
+        let _g = super::auth_tests::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        std::env::set_var("VAULT_TRUST_GATEWAY_HEADERS", "true");
+        let req = Request::builder()
+            .uri(format!("/v1/secret/list{query}"))
+            .header("x-tenant-id", "acme")
+            .header("x-policies", "reader")
+            .body(Body::empty())
+            .unwrap();
+        let resp = router.oneshot(req).await.unwrap();
+        std::env::remove_var("VAULT_TRUST_GATEWAY_HEADERS");
+        let status = resp.status();
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        // Events are sent from a spawned task: wait for the one this request
+        // emits.
+        for _ in 0..200 {
+            if !events.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let events = events.lock().unwrap().clone();
+        (status, serde_json::from_slice(&body).unwrap(), events)
+    }
+
+    /// The failure is also audited, as a failed `secret.list`.
+    #[tokio::test]
+    async fn a_failed_list_is_an_error_not_an_empty_list() {
+        let (status, body, events) = list(Arc::new(Failing), "?prefix=app").await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+        let [event] = events.as_slice() else {
+            panic!("one audit event expected: {events:?}");
+        };
+        assert_eq!(
+            (
+                event.action.as_str(),
+                event.outcome.as_str(),
+                event.tenant_id.as_str(),
+                event.resource.as_str()
+            ),
+            ("secret.list", "failure", "acme", "app")
+        );
+        assert!(
+            event.outcome_detail.contains("connection refused"),
+            "{event:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn secrets_are_listed_and_filtered() {
+        let store = KvStore::new();
+        // Enough paths that hash order is unlikely to be sorted by chance.
+        let secrets = [
+            ("app/b", "PROD"),
+            ("app/e", "INT"),
+            ("app/a", "TEST"),
+            ("app/f", "INT"),
+            ("app/c", "INT"),
+            ("app/d", "INT"),
+            ("other/c", "PROD"),
+        ];
+        for (path, env) in secrets {
+            let meta = HashMap::from([
+                ("environment".to_string(), env.to_string()),
+                ("tags".to_string(), format!("{env}-tag")),
+            ]);
+            SecretStoreBackend::put(
+                store.as_ref(),
+                "acme",
+                path,
+                "ct".into(),
+                "dek".into(),
+                None,
+                meta,
+                None,
+            )
+            .await
+            .unwrap();
+        }
+        let (status, body, events) = list(store.clone(), "?prefix=app").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            body["paths"],
+            serde_json::json!(["app/a", "app/b", "app/c", "app/d", "app/e", "app/f"])
+        );
+        assert_eq!(body["secrets"][1]["environment"], "PROD", "{body}");
+        assert_eq!(events[0].outcome, "success");
+        let (_, body, _) = list(store.clone(), "?prefix=app&environment=prod").await;
+        assert_eq!(body["paths"], serde_json::json!(["app/b"]));
+        let (_, body, _) = list(store, "?tag=TEST-TAG").await;
+        assert_eq!(body["paths"], serde_json::json!(["app/a"]));
     }
 }
