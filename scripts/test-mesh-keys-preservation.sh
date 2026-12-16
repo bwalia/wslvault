@@ -70,11 +70,17 @@ elif "get secret" in line:
     elif keys:
         sys.stdout.write(sec["data"].get(keys[0], ""))
 elif "get pods" in line:
+    # [uid, env names, ENFORCE value or one per container, phase (Running)]
+    pods = st["pods"]
+    if "--field-selector=status.phase!=Succeeded,status.phase!=Failed" in args:
+        pods = [p for p in pods if (p[3:] or ["Running"])[0] not in ("Succeeded", "Failed")]
     if "range" in opt("-o"):
-        for uid, names, enforce in st["pods"]:
-            print(f"{uid} {names} |{enforce}")
+        for p in pods:
+            vals = p[2] if isinstance(p[2], list) else [p[2]]
+            enf = "".join(f"={v} " for v in vals) if "VAULT_INTERNAL_TOKEN_ENFORCE" in p[1] else ""
+            print(f"{p[0]} {p[1]} |{enf}")
     else:
-        sys.stdout.write(" ".join(p[0] for p in st["pods"]))
+        sys.stdout.write(" ".join(p[0] for p in pods))
 elif "get deploy" in line:
     for name, token in st["deploys"]:
         print(f"{name} {'VAULT_INTERNAL_TOKEN' if token else ''}")
@@ -84,6 +90,8 @@ elif "rollout restart" in line:
     save()
 elif "set env" in line:
     log.write("SETENV " + line + "\n")
+    st["pods"] = st["after_restart"]
+    save()
 elif "patch secret" in line:
     log.write("PATCH " + line + "\n")
     p = json.loads(opt("-p"))
@@ -98,6 +106,8 @@ elif "patch secret" in line:
             else:
                 sec["data"][k] = v
         sec["rv"] = str(int(sec["rv"]) + 1)
+        if st.get("late_pod"):  # a pod starts while the Secret is written
+            st["pods"].append(st.pop("late_pod"))
         save()
 else:
     print("stub kubectl: unhandled: " + line, file=sys.stderr)
@@ -111,9 +121,9 @@ T="VAULT_INTERNAL_TOKEN VAULT_INTERNAL_TOKEN_ENFORCE"
 POD_OK="\"pods\": [[\"o1\", \"$T\", \"false\"], [\"o2\", \"$T\", \"false\"], [\"u1\", \"NEXT_PUBLIC_API\", \"\"]],
   \"after_restart\": [[\"n1\", \"$T\", \"false\"], [\"u1\", \"NEXT_PUBLIC_API\", \"\"]],
   \"deploys\": [[\"crypto\", true], [\"identity\", true], [\"ui\", false]]"
-pods() { # pods <enforce> [<uid kept by the restart>]: one token pod
-  printf '"pods": [["o1", "%s", "%s"]], "after_restart": [%s], "deploys": [["crypto", true]]' \
-    "$T" "$1" "${2:+[\"$2\", \"$T\", \"$1\"]}"
+pods() { # pods <enforce JSON> [<uid kept by the restart>]: one token pod
+  printf '"pods": [["o1", "%s", %s]], "after_restart": [%s], "deploys": [["crypto", true]]' \
+    "$T" "$1" "${2:+[\"$2\", \"$T\", $1]}"
 }
 
 state() { # state <json fields...>: "data" holds plain values
@@ -212,13 +222,13 @@ expect "  which passes once they are gone" 'run internal-token target check && g
 state '"data": {"internal-token": "OLD"}' "\"pods\": [[\"o1\", \"$T\", \"false\"], [\"o2\", \"VAULT_INTERNAL_TOKEN\", \"\"]], \"after_restart\": [], \"deploys\": [[\"crypto\", true]]"
 expect "a pod without the enforce switch stops a step" \
   '! run internal-token target rotate-begin && grep -q "without internalAuth" "$TMP/out" && [ "$(patches)" = 0 ]'
-for v in true flase '' 'false true'; do
+for v in '"true"' '"flase"' '""' '["false", "true"]' '["", "false"]'; do
   state '"data": {}' "$(pods "$v")"
-  expect "enable refuses while a pod enforces ('$v')" '! run internal-token target enable && [ "$(patches)" = 0 ]'
+  expect "enable refuses while a pod enforces ($v)" '! run internal-token target enable && [ "$(patches)" = 0 ]'
 done
 state '"data": {}' "\"pods\": [[\"o1\", \"$T\", \"0\"], [\"o2\", \"$T\", \"FALSE\"]], \"after_restart\": [], \"deploys\": [[\"crypto\", true]]"
 expect "  and reads 0 and FALSE as off" 'run internal-token target enable'
-state '"data": {"internal-token": "OLD"}' "$(pods true)"
+state '"data": {"internal-token": "OLD"}' "$(pods '"true"')"
 expect "rotation runs while enforcing" 'run internal-token target rotate-begin'
 state '"data": {}' "$POD_OK" '"fail": [".value}"]'
 expect "a failed pod listing stops a step" '! run internal-token target enable && [ "$(patches)" = 0 ]'
@@ -232,13 +242,36 @@ expect "a Secret changed since the read is not overwritten, and nothing restarts
 state '"data": {"internal-token": "OLD"}' "$POD_OK" '"drop_writes": true'
 expect "a write that did not land stops before the restart" \
   '! run internal-token target rotate-begin && grep -q "does not hold what was written" "$TMP/out" && ! grep -q ^RESTART "$LOG"'
-state '"data": {"internal-token": "OLD"}' "$(pods true o1)"
+state '"data": {"internal-token": "OLD"}' "$(pods '"true"' o1)"
 expect "a stuck rollout fails the step once the wait is over, with the step written" \
   '! run internal-token target rotate-begin && grep -q "still there after" "$TMP/out" && hex64 "$(key internal-token-secondary)"'
 expect "  and the next step refuses" '! run internal-token target rotate-swap && [ "$(patches)" = 1 ]'
+printf '\nstopped pods, late pods, stop-enforcing\n'
+state '"data": {"internal-token": "OLD"}' "\"pods\": [[\"o1\", \"$T\", \"false\"], [\"ev\", \"VAULT_INTERNAL_TOKEN\", \"\", \"Failed\"], [\"done\", \"$T\", \"true\", \"Succeeded\"]], \"after_restart\": [], \"deploys\": [[\"crypto\", true]]"
+expect "evicted and completed pods neither block a step nor are waited for" \
+  'run internal-token target rotate-begin && [ "$(pods_note)" = o1 ]'
+state '"data": {"internal-token": "OLD"}' "$POD_OK" '"annotations": {"wslvault.io/internal-token-pods": "ev"}' \
+  "\"pods\": [[\"o1\", \"$T\", \"false\"], [\"ev\", \"$T\", \"false\", \"Failed\"]]"
+expect "  and a recorded pod that was evicted doesn't hold check" 'run internal-token target check'
+state '"data": {}' "$POD_OK" "\"late_pod\": [\"late\", \"$T\", \"false\"]"
+expect "a pod that starts during the write is recorded and waited for" \
+  'run internal-token target enable && [ "$(pods_note)" = "o1 o2 late" ] && grep -q "enable done" "$TMP/out"'
+OFF="\"pods\": [[\"o1\", \"$T\", \"true\"], [\"o2\", \"$T\", \"false\"]], \"after_restart\": [[\"n1\", \"$T\", \"false\"]], \"deploys\": [[\"crypto\", true], [\"identity\", true], [\"ui\", false]]"
+state '"data": {"internal-token": "OLD", "internal-token-secondary": "NEW"}' "$OFF"
+expect "stop-enforcing switches off only the token deployments" \
+  'run internal-token target stop-enforcing && grep -q "set env deployment crypto identity VAULT_INTERNAL_TOKEN_ENFORCE=false" "$LOG"'
+expect "  changes no key" '[ "$(key internal-token)/$(key internal-token-secondary)" = OLD/NEW ]'
+expect "  and records and waits for the pods that enforced" \
+  '[ "$(pods_note)" = o1 ] && grep -q "stop-enforcing done" "$TMP/out" && ! grep -q ^RESTART "$LOG"'
+state '"data": {"internal-token": "OLD"}' "$OFF" '"annotations": {"wslvault.io/internal-token-pods": "o2 gone"}'
+expect "stop-enforcing runs while the last step's pods remain, and keeps them" \
+  'run internal-token target stop-enforcing && [ "$(pods_note)" = "o1 o2 gone" ]'
 state '"data": {"internal-token": "OLD"}' "$POD_OK"
-expect "stop-enforcing switches off only the token deployments, writing nothing" \
-  'run internal-token target stop-enforcing && grep -q "set env deployment crypto identity VAULT_INTERNAL_TOKEN_ENFORCE=false" "$LOG" && [ "$(patches)" = 0 ]'
+expect "stop-enforcing with no pod enforcing does nothing" \
+  'run internal-token target stop-enforcing && grep -q "nothing to do" "$TMP/out" && [ "$(patches)" = 0 ] && ! grep -q SETENV "$LOG"'
+state '"data": {"internal-token": "OLD"}' "\"pods\": [[\"o1\", \"VAULT_INTERNAL_TOKEN\", \"\"]], \"after_restart\": [], \"deploys\": [[\"crypto\", true]]"
+expect "stop-enforcing refuses pods that ignore the switch" \
+  '! run internal-token target stop-enforcing && grep -q "ignores" "$TMP/out" && ! grep -q SETENV "$LOG"'
 state '"data": {}' '"pods": [], "after_restart": [], "deploys": [["ui", false]]'
 expect "a namespace without token deployments is refused" '! run internal-token target enable'
 

@@ -289,19 +289,27 @@ snapshot() { # <namespace> <key>...
   kubectl -n "$ns" get secret "$SECRET_NAME" --ignore-not-found -o jsonpath="$path"
 }
 
-# The pods that carry the internal token, one per line: "<uid> <enforce>",
-# where <enforce> is - for a release without the enforce switch, else the
-# value of VAULT_INTERNAL_TOKEN_ENFORCE (<empty> when blank).
+# Pods that have stopped (Evicted, Completed) run nothing, and their
+# ReplicaSet never deletes them, so they are left out.
+LIVE_PODS="status.phase!=Succeeded,status.phase!=Failed"
+
+# The pods that carry the internal token, one per line: "<uid> <enforce>...",
+# with one VAULT_INTERNAL_TOKEN_ENFORCE value per container that sets it
+# (<empty> when blank), or - for a release without the enforce switch.
 token_pods() { # <namespace>
-  local out line names enforce
-  out="$(kubectl -n "$1" get pods -o jsonpath='{range .items[*]}{.metadata.uid}{" "}{range .spec.containers[*].env[*]}{.name}{" "}{end}{"|"}{.spec.containers[*].env[?(@.name=="VAULT_INTERNAL_TOKEN_ENFORCE")].value}{"\n"}{end}')" \
+  local out line names w enforce
+  out="$(kubectl -n "$1" get pods --field-selector="$LIVE_PODS" -o jsonpath='{range .items[*]}{.metadata.uid}{" "}{range .spec.containers[*].env[*]}{.name}{" "}{end}{"|"}{range .spec.containers[*].env[?(@.name=="VAULT_INTERNAL_TOKEN_ENFORCE")]}{"="}{.value}{" "}{end}{"\n"}{end}')" \
     || return 1
   while IFS= read -r line; do
     names=" ${line%%|*} "
-    enforce="${line#*|}"
     case "$names" in *" VAULT_INTERNAL_TOKEN "*) ;; *) continue ;; esac
-    case "$names" in *" VAULT_INTERNAL_TOKEN_ENFORCE "*) ;; *) enforce=- ;; esac
-    printf '%s %s\n' "${line%% *}" "${enforce:-<empty>}"
+    enforce=""
+    for w in ${line#*|}; do
+      w="${w#=}"
+      enforce="$enforce ${w:-<empty>}"
+    done
+    enforce="${enforce# }"
+    printf '%s %s\n' "${line%% *}" "${enforce:--}"
   done <<EOF
 $out
 EOF
@@ -333,11 +341,25 @@ new_token() {
 # How many of the recorded pod uids still exist (Terminating ones included).
 still_running() { # <namespace> <uids>
   local now uid n=0
-  now=" $(kubectl -n "$1" get pods -o jsonpath='{.items[*].metadata.uid}') " || return 1
+  now=" $(kubectl -n "$1" get pods --field-selector="$LIVE_PODS" -o jsonpath='{.items[*].metadata.uid}') " \
+    || return 1
   for uid in $2; do
     case "$now" in *" $uid "*) n=$((n + 1)) ;; esac
   done
   printf %s "$n"
+}
+
+# The uids a step waits for, space-separated: every token pod, or for
+# stop-enforcing only the pods that enforce (the others don't restart).
+step_uids() { # <step> <token_pods output>
+  local line
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    [ "$1" != stop-enforcing ] || enforces "${line#* }" || continue
+    printf '%s ' "${line%% *}"
+  done <<EOF
+$2
+EOF
 }
 
 cmd_internal_token() {
@@ -352,18 +374,6 @@ cmd_internal_token() {
   deploys="$(token_deploys "$ns")" || die "cannot list the deployments in $ns"
   [ -n "$deploys" ] || die "no deployment in $ns carries VAULT_INTERNAL_TOKEN (wrong namespace?)"
 
-  if [ "$step" = stop-enforcing ]; then
-    # Safe in any state: a service that does not enforce refuses nothing.
-    # Helm's next deploy sets the value back from internalAuth.enforce.
-    # shellcheck disable=SC2086
-    kubectl -n "$ns" set env deployment $deploys VAULT_INTERNAL_TOKEN_ENFORCE=false >/dev/null \
-      || die "kubectl set env failed"
-    note "$ns: enforcement off; the pods are rolling"
-    printf '  Set internalAuth.enforce: false in the region values before the next deploy,\n'
-    printf '  or that deploy switches it back on.\n'
-    return 0
-  fi
-
   local snap rv pending cur sec
   snap="$(snapshot "$ns" internal-token internal-token-secondary)" \
     || die "cannot read $SECRET_NAME in $ns"
@@ -375,12 +385,15 @@ EOF
   local pods left stale enforcing=0 line
   pods="$(token_pods "$ns")" || die "cannot list the pods in $ns"
   left="$(still_running "$ns" "$pending")" || die "cannot list the pods in $ns"
-  [ "$left" -eq 0 ] || die "$left pod(s) in $ns started before the last internal-token step and are
+  # stop-enforcing is the way out of any state, this one included: the pods it
+  # waits for below include the ones still pending.
+  [ "$left" -eq 0 ] || [ "$step" = stop-enforcing ] || die "$left pod(s) in $ns started before the last internal-token step and are
        still there. Wait for them to go (the last step restarted them):
          $0 internal-token $ns check"
   stale="$(printf '%s\n' "$pods" | awk '$2 == "-"' | wc -l | tr -d ' ')"
-  [ "$stale" -eq 0 ] || die "$stale pod(s) in $ns run a release without internalAuth.
-       Finish deploying a release that has it first."
+  [ "$stale" -eq 0 ] || die "$stale pod(s) in $ns run a release without internalAuth, which ignores
+       VAULT_INTERNAL_TOKEN_ENFORCE (v1.0.36 to v1.0.40 enforce whenever a token
+       is set). Finish deploying a release that has it first."
   while IFS= read -r line; do
     [ -n "$line" ] && enforces "${line#* }" && enforcing=$((enforcing + 1))
   done <<EOF
@@ -418,6 +431,16 @@ EOF
       want_cur="$sec" want_sec="$cur"
       patch="\"internal-token\":\"$want_cur\",\"internal-token-secondary\":\"$want_sec\""
       next="Next: $0 internal-token $ns rotate-end" ;;
+    stop-enforcing)
+      # Safe in any state: a service that does not enforce refuses nothing.
+      patch=""
+      next="Set internalAuth.enforce: false in the region values before the next deploy,
+  or that deploy switches it back on."
+      if [ "$enforcing" -eq 0 ]; then
+        note "$ns: no pod enforces the token; nothing to do"
+        printf '  %s\n' "$next"
+        return 0
+      fi ;;
     rotate-end)
       [ -n "$sec" ] || die "no rotation under way in $ns"
       [ -n "$cur" ] || die "$ns has internal-token-secondary but no internal-token; fix it by hand"
@@ -426,12 +449,16 @@ EOF
       next="The rotation is complete." ;;
   esac
 
-  # The keys and the pods running now, in one write that the API server
-  # refuses if anyone changed the Secret since it was read.
+  # The keys and the pods this step waits for, in one write that the API
+  # server refuses if anyone changed the Secret since it was read.
   local uids
-  uids="$(printf '%s\n' "$pods" | awk 'NF { print $1 }' | tr '\n' ' ')"
+  uids="$(step_uids "$step" "$pods")"
+  # stop-enforcing ran without waiting for the last step's pods: keep them.
+  [ "$step" != stop-enforcing ] || uids="$uids $pending"
+  # shellcheck disable=SC2086
+  uids="$(echo $uids)"
   kubectl -n "$ns" patch secret "$SECRET_NAME" --type merge -p \
-    "{\"metadata\":{\"resourceVersion\":\"$rv\",\"annotations\":{\"$PODS_ANNOTATION\":\"${uids% }\"}},\"data\":{$patch}}" \
+    "{\"metadata\":{\"resourceVersion\":\"$rv\",\"annotations\":{\"$PODS_ANNOTATION\":\"$uids\"}},\"data\":{$patch}}" \
     >/dev/null || die "could not write $SECRET_NAME (did it change since it was read?).
        Nothing was written; run the step again."
 
@@ -443,11 +470,33 @@ EOF
   [ "$cur" = "$want_cur" ] && [ "$sec" = "$want_sec" ] \
     || die "$SECRET_NAME in $ns does not hold what was written; check it by hand before restarting anything"
 
+  # A pod that started while the Secret was being written may hold either
+  # version: wait for it too, and record it for `check`.
+  local late="" uid
+  if pods="$(token_pods "$ns")"; then
+    for uid in $(step_uids "$step" "$pods"); do
+      case " $uids " in *" $uid "*) ;; *) late="$late $uid" ;; esac
+    done
+  else
+    printf '  warning: cannot list the pods in %s again; pods started during the write are not tracked\n' "$ns"
+  fi
+  if [ -n "$late" ]; then
+    uids="${uids:+$uids }${late# }"
+    kubectl -n "$ns" patch secret "$SECRET_NAME" --type merge -p \
+      "{\"metadata\":{\"resourceVersion\":\"$rv\",\"annotations\":{\"$PODS_ANNOTATION\":\"$uids\"}}}" \
+      >/dev/null || printf '  warning: could not record%s; this step still waits for them\n' "$late"
+  fi
+
   # shellcheck disable=SC2086
-  note "$step written in $ns; restarting $(echo $deploys)"
-  # shellcheck disable=SC2086
-  kubectl -n "$ns" rollout restart deployment $deploys >/dev/null \
-    || die "the restart failed. Restart them yourself, then wait for: $0 internal-token $ns check"
+  if [ "$step" = stop-enforcing ]; then
+    note "switching enforcement off in $ns: $(echo $deploys)"
+    kubectl -n "$ns" set env deployment $deploys VAULT_INTERNAL_TOKEN_ENFORCE=false >/dev/null \
+      || die "kubectl set env failed"
+  else
+    note "$step written in $ns; restarting $(echo $deploys)"
+    kubectl -n "$ns" rollout restart deployment $deploys >/dev/null \
+      || die "the restart failed. Restart them yourself, then wait for: $0 internal-token $ns check"
+  fi
 
   local waited=0
   while :; do

@@ -169,9 +169,19 @@ kubectl -n wslvault get secret wslvault-mesh-keys -o jsonpath='{.data.internal-t
 ```
 
 `0` means none, and the region values' `internalAuth.enforce: false` changes
-nothing. Anything else means its pods enforce the token today: set
-`internalAuth.enforce: true` in that region's values first, or the deploy
-switches enforcement off.
+nothing. Anything else depends on the release the region runs:
+
+```bash
+kubectl -n wslvault get deploy wslvault-crypto-service -o jsonpath='{.spec.template.spec.containers[0].image}'
+```
+
+- **v1.0.36 or later**: its services enforce the token today. Set
+  `internalAuth.enforce: true` in that region's values first, or the deploy
+  switches enforcement off.
+- **Older**: its services ignore the token. Keep `enforce: false`: with `true`,
+  the first new pods would refuse the old ones, which send nothing. After the
+  deploy, carry on from step 2 of "Switching it on" (`enable` refuses, as the
+  token exists).
 
 Pods read the token only when they start, and a server that has it refuses a
 client that doesn't yet. So it changes in steps:
@@ -200,8 +210,9 @@ rollout is stuck, then run `check` until it passes. Do the same in
    port-forward each of those pods' port 9090 and read `/metrics` twice, a
    while apart. A count still rising means something outside this chart calls
    those ports; find it before step 3.
-3. Set `internalAuth.enforce: true` in the region's values file and ship it as
-   a normal values change. That deploy rolls the pods by itself.
+3. Once `check` passes (`enable` stops waiting after 15 minutes), set
+   `internalAuth.enforce: true` in the region's values file and ship it as a
+   normal values change. That deploy rolls the pods by itself.
 
 **Rotating it:**
 
@@ -213,8 +224,10 @@ rollout is stuck, then run `check` until it passes. Do the same in
 3. `rotate-end` removes the old token.
 
 **If calls are refused:** `stop-enforcing` sets
-`VAULT_INTERNAL_TOKEN_ENFORCE=false` on the token deployments, which then
-accept every call again. Set `internalAuth.enforce: false` in the region values
+`VAULT_INTERNAL_TOKEN_ENFORCE=false` on the token deployments and waits until
+every pod that enforced has gone; then every call is accepted again. It runs
+in any state, mid-rotation included, but refuses pods of a release without
+`internalAuth`, which ignore the switch. Set `internalAuth.enforce: false` in the region values
 too, or the next deploy switches it back on. Never delete `internal-token` to
 switch it off: pods that still hold it refuse the calls of pods that restart
 without it.
@@ -224,7 +237,7 @@ is safe once `check` passes, since every pod then sends `internal-token`. But
 those releases enforce whenever a token is set, whatever
 `internalAuth.enforce` says, so a caller from outside the chart that step 2
 has not cleared is refused. Before v1.0.36, services send no token at all: run
-`stop-enforcing` and wait for `check` first.
+`stop-enforcing` first, and roll back once it has finished.
 
 A Secret managed by an external secret manager instead of the script takes the
 same steps in the same order by changing the same two keys. After each change,
