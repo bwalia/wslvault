@@ -225,11 +225,12 @@ fn vault_err_to_response(err: VaultError) -> Response {
     (status, Json(body)).into_response()
 }
 
-/// Extract the `X-Client-Ip` header from the request, returning an empty
-/// string when the header is absent or not valid UTF-8.
+/// The client address for audit records. `build_router`'s
+/// `wslvault_core::client_ip` layer sets this header; whatever the caller sent
+/// in it is gone by now.
 fn extract_client_ip(headers: &HeaderMap) -> String {
     headers
-        .get("x-client-ip")
+        .get(wslvault_core::client_ip::CLIENT_IP_HEADER)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_string()
@@ -2157,6 +2158,12 @@ pub fn build_router(
             wslvault_core::middleware::GatewayAuth::from_env(),
             wslvault_core::middleware::require_gateway_auth,
         ))
+        // Audit records' client address: the peer, or what a trusted proxy
+        // forwarded, never a header the caller chose.
+        .layer(axum::middleware::from_fn_with_state(
+            wslvault_core::client_ip::TrustedProxies::from_env(),
+            wslvault_core::client_ip::set_client_ip,
+        ))
         .merge(SwaggerUi::new("/swagger-ui").url("/api-docs/openapi.json", ApiDoc::openapi()))
 }
 
@@ -2407,6 +2414,206 @@ mod auth_tests {
         }
         std::env::remove_var("VAULT_TRUST_GATEWAY_HEADERS");
         assert_eq!(statuses, [StatusCode::BAD_REQUEST, StatusCode::BAD_REQUEST]);
+    }
+}
+
+#[cfg(test)]
+// Holds the shared env lock across `.await`, as `auth_tests` does.
+#[allow(clippy::await_holding_lock)]
+mod client_ip_tests {
+    //! The client address audit-service receives, through the real router.
+
+    use super::*;
+    use crate::audit_client::audit_proto::audit_service_server::{
+        AuditService, AuditServiceServer,
+    };
+    use crate::audit_client::audit_proto::*;
+    use crate::audit_client::AuditClient;
+    use crate::kv_store::KvStore;
+    use crate::lease_client::LeaseClient;
+    use axum::body::Body;
+    use axum::extract::ConnectInfo;
+    use axum::http::Request;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::sync::mpsc;
+    use tower::ServiceExt;
+
+    /// An audit-service that hands over each record's client_ip.
+    struct Capture(mpsc::UnboundedSender<String>);
+
+    #[tonic::async_trait]
+    impl AuditService for Capture {
+        async fn emit_event(
+            &self,
+            req: tonic::Request<EmitEventRequest>,
+        ) -> Result<tonic::Response<EmitEventResponse>, tonic::Status> {
+            let _ = self.0.send(req.into_inner().client_ip);
+            Ok(tonic::Response::new(EmitEventResponse::default()))
+        }
+        async fn query_events(
+            &self,
+            _: tonic::Request<QueryEventsRequest>,
+        ) -> Result<tonic::Response<QueryEventsResponse>, tonic::Status> {
+            Err(tonic::Status::unimplemented("test"))
+        }
+    }
+
+    /// Where a request comes from.
+    enum Peer {
+        /// Handed to the router with this connect info.
+        At(&'static str),
+        /// Handed to the router without connect info.
+        Unknown,
+        /// Sent over TCP from 127.0.0.1 to the router as `server::serve`
+        /// serves it.
+        Served,
+    }
+
+    /// The client_ip of the audit record for one read of `uri`, sent from
+    /// `peer` with `headers`, while `VAULT_TRUSTED_PROXIES` is `trusted`. The
+    /// policy-engine is unreachable, so the read is refused and audited before
+    /// any other dependency is used.
+    async fn recorded_ip(uri: &str, trusted: &str, peer: Peer, headers: &[(&str, &str)]) -> String {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let incoming =
+            tonic::transport::server::TcpIncoming::from_listener(listener, true, None).unwrap();
+        tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_service(AuditServiceServer::new(Capture(tx)))
+                .serve_with_incoming(incoming),
+        );
+
+        let _g = super::auth_tests::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        std::env::set_var("VAULT_TRUST_GATEWAY_HEADERS", "true");
+        std::env::set_var(wslvault_core::client_ip::TRUSTED_PROXIES_ENV, trusted);
+        let unused = "http://127.0.0.1:1".to_string();
+        let router = build_router(
+            KvStore::new(),
+            unused.clone(),
+            AuditClient::new(format!("http://{addr}")),
+            PolicyClient::new(unused.clone()),
+            LeaseClient::new(unused),
+            None,
+        );
+        std::env::remove_var(wslvault_core::client_ip::TRUSTED_PROXIES_ENV);
+
+        let headers: Vec<_> = [("x-tenant-id", "acme"), ("x-policies", "reader")]
+            .iter()
+            .chain(headers)
+            .collect();
+        let status = if let Peer::Served = peer {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(crate::server::serve(listener, router));
+            let mut raw = format!("GET {uri} HTTP/1.1\r\nhost: t\r\nconnection: close\r\n");
+            for (k, v) in headers {
+                raw += &format!("{k}: {v}\r\n");
+            }
+            let mut conn = tokio::net::TcpStream::connect(addr).await.unwrap();
+            conn.write_all(format!("{raw}\r\n").as_bytes())
+                .await
+                .unwrap();
+            let mut resp = String::new();
+            conn.read_to_string(&mut resp).await.unwrap();
+            // "HTTP/1.1 503 Service Unavailable ..."
+            resp[9..12].parse::<StatusCode>().unwrap()
+        } else {
+            let mut b = Request::builder().uri(uri);
+            for (k, v) in headers {
+                b = b.header(*k, *v);
+            }
+            let mut req = b.body(Body::empty()).unwrap();
+            if let Peer::At(peer) = peer {
+                let peer: std::net::SocketAddr = peer.parse().unwrap();
+                req.extensions_mut().insert(ConnectInfo(peer));
+            }
+            router.oneshot(req).await.unwrap().status()
+        };
+        std::env::remove_var("VAULT_TRUST_GATEWAY_HEADERS");
+        assert!(!status.is_success(), "the read must be refused");
+
+        tokio::time::timeout(std::time::Duration::from_secs(10), rx.recv())
+            .await
+            .expect("no audit record arrived")
+            .unwrap()
+    }
+
+    const SPOOF: [(&str, &str); 2] = [("x-client-ip", "6.6.6.6"), ("x-forwarded-for", "6.6.6.6")];
+
+    /// Both mounts: the native API and the KV v2 one audit separately.
+    const URIS: [&str; 2] = ["/v1/secret/data/a", "/v1/kv/data/a"];
+
+    #[tokio::test]
+    async fn with_no_trusted_proxy_the_peer_is_recorded() {
+        for uri in URIS {
+            let ip = recorded_ip(uri, "", Peer::At("203.0.113.7:4000"), &SPOOF).await;
+            assert_eq!(ip, "203.0.113.7", "{uri}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_untrusted_peer_cannot_forward_an_address() {
+        let ip = recorded_ip(
+            URIS[0],
+            "10.42.16.0/31",
+            Peer::At("203.0.113.7:4000"),
+            &SPOOF,
+        )
+        .await;
+        assert_eq!(ip, "203.0.113.7");
+    }
+
+    /// The trusted hop's own entry is recorded; the client's spoofed entry to
+    /// its left, and its X-Client-Ip, are not.
+    #[tokio::test]
+    async fn the_address_a_trusted_proxy_forwarded_is_recorded() {
+        for uri in URIS {
+            let ip = recorded_ip(
+                uri,
+                "10.42.16.0/31",
+                Peer::At("10.42.16.1:4000"),
+                &[
+                    ("x-client-ip", "6.6.6.6"),
+                    ("x-forwarded-for", "6.6.6.6, 198.51.100.9"),
+                ],
+            )
+            .await;
+            assert_eq!(ip, "198.51.100.9", "{uri}");
+        }
+    }
+
+    /// Served without connect info, the record has no address rather than
+    /// the caller's.
+    #[tokio::test]
+    async fn without_a_peer_the_callers_header_is_dropped() {
+        let ip = recorded_ip(URIS[0], "", Peer::Unknown, &SPOOF).await;
+        assert_eq!(ip, "");
+    }
+
+    /// Served as `server::run_http` serves it, the TCP peer reaches the audit
+    /// record: the caller's X-Client-Ip does not, nor does its X-Forwarded-For
+    /// until the peer is a trusted proxy.
+    #[tokio::test]
+    async fn served_over_tcp_the_socket_peer_is_recorded() {
+        for uri in URIS {
+            let ip = recorded_ip(uri, "", Peer::Served, &SPOOF).await;
+            assert_eq!(ip, "127.0.0.1", "{uri}");
+        }
+        let ip = recorded_ip(
+            URIS[0],
+            "127.0.0.1",
+            Peer::Served,
+            &[
+                ("x-client-ip", "6.6.6.6"),
+                ("x-forwarded-for", "6.6.6.6, 198.51.100.9"),
+            ],
+        )
+        .await;
+        assert_eq!(ip, "198.51.100.9");
     }
 }
 

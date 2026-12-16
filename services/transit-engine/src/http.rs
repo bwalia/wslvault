@@ -275,11 +275,11 @@ async fn authenticate(headers: &HeaderMap) -> Result<wslvault_core::auth::Identi
         })
 }
 
-/// Extract the `X-Client-Ip` header, returning an empty string when absent or
-/// not valid UTF-8.
+/// The client address for audit records. The `wslvault_core::client_ip` layer
+/// in `main.rs` sets this header; whatever the caller sent in it is gone.
 fn extract_client_ip(headers: &HeaderMap) -> String {
     headers
-        .get("x-client-ip")
+        .get(wslvault_core::client_ip::CLIENT_IP_HEADER)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_string()
