@@ -1209,28 +1209,6 @@ impl AdminAuth {
             .filter(|t| !t.is_empty())
             .ok_or(AdminRejection::Unauthenticated)?;
 
-        // Revocation is checked before the signature is even considered, so a
-        // revoked token cannot mint keys. This gate verifies tokens itself
-        // rather than going through `resolve_identity`, so it does not inherit
-        // that function's revocation check and had none of its own: a revoked
-        // administrator token could call POST /v1/api-keys, receive a working
-        // key, and exchange it for clean tokens.
-        //
-        // Fails closed. An unreachable revocation list denies the request,
-        // because answering "not revoked" when the answer is unknown is exactly
-        // how a revoked credential keeps working.
-        match wslvault_core::auth::is_token_revoked(bearer).await {
-            Ok(false) => {}
-            Ok(true) => {
-                warn!("a revoked token was presented to api key management");
-                return Err(AdminRejection::Unauthenticated);
-            }
-            Err(e) => {
-                error!(error = %e.0, "revocation lookup failed — denying");
-                return Err(AdminRejection::Unauthenticated);
-            }
-        }
-
         // Try the per-tenant EdDSA path first, then the legacy shared HS256.
         //
         // This used to be HS256 only, which broke every Bearer-authorised admin
@@ -1241,6 +1219,29 @@ impl AdminAuth {
             crate::signing_keys::verify(&self.token_manager, self.signing_keys.as_ref(), bearer)
                 .await
                 .map_err(|_| AdminRejection::Unauthenticated)?;
+
+        // Revocation, and the deletion of the token's tenant, are checked
+        // before the claims grant anything, so a revoked token cannot mint
+        // keys. This gate verifies tokens itself rather than going through
+        // `resolve_identity`, so it does not inherit that function's
+        // revocation check and had none of its own: a revoked administrator
+        // token could call POST /v1/api-keys, receive a working key, and
+        // exchange it for clean tokens.
+        //
+        // Fails closed. An unreachable revocation list denies the request,
+        // because answering "not revoked" when the answer is unknown is exactly
+        // how a revoked credential keeps working.
+        match wslvault_core::auth::is_token_revoked(bearer, &claims.tenant_id).await {
+            Ok(false) => {}
+            Ok(true) => {
+                warn!("a revoked token, or one of a deleted tenant, was presented to api key management");
+                return Err(AdminRejection::Unauthenticated);
+            }
+            Err(e) => {
+                error!(error = %e.0, "revocation lookup failed — denying");
+                return Err(AdminRejection::Unauthenticated);
+            }
+        }
 
         // A superuser is an administrator by definition: the claim already
         // grants cross-tenant access, so requiring a separate policy on top
@@ -3817,6 +3818,45 @@ mod tests {
             auth.authenticate(&headers).await,
             Err(AdminRejection::Unauthenticated)
         ));
+    }
+
+    /// The gate asks the revocation checker about the token's own tenant, so
+    /// a deleted tenant's administrator cannot mint keys with a token it still
+    /// holds. The checker here refuses one tenant only, so installing it
+    /// process-wide changes no other test.
+    #[tokio::test]
+    async fn the_gate_refuses_a_deleted_tenants_token() {
+        struct RefuseOneTenant;
+        #[async_trait::async_trait]
+        impl wslvault_core::auth::TokenRevocation for RefuseOneTenant {
+            async fn is_revoked(
+                &self,
+                _token: &str,
+                tenant_id: &str,
+            ) -> Result<bool, wslvault_core::auth::AuthFailure> {
+                Ok(tenant_id == "deleted-tenant")
+            }
+        }
+        wslvault_core::auth::set_token_revocation(Arc::new(RefuseOneTenant));
+
+        let tm = TokenManager::new(b"test-secret-that-is-at-least-32-bytes!!");
+        let auth = AdminAuth::new(tm.clone(), None, "ops:admin");
+        let mut outcomes = Vec::new();
+        for tenant in ["deleted-tenant", "live-tenant"] {
+            // One subject for both: a checker asked about it refuses both.
+            let (token, _) = tm
+                .issue_token("deleted-tenant", tenant, vec!["ops:admin".into()], 3600)
+                .expect("issue");
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                axum::http::header::AUTHORIZATION,
+                format!("Bearer {token}").parse().unwrap(),
+            );
+            outcomes.push(auth.authenticate(&headers).await);
+        }
+
+        assert!(matches!(outcomes[0], Err(AdminRejection::Unauthenticated)));
+        assert!(outcomes[1].is_ok());
     }
 }
 

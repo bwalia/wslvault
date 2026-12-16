@@ -1060,7 +1060,9 @@ async fn apply_tenant_update(
 
     // A deletion is never undone by a peer, and applies even from an event
     // older than a local edit: nothing in the product restores a tenant, so a
-    // peer's copy without it has only not heard of it yet.
+    // peer's copy without it has only not heard of it yet. It retires this
+    // region's signing keys for the tenant, as a local deletion does (signing
+    // keys are not replicated).
     if deleted_at.is_some() {
         sqlx::query(
             "UPDATE system.tenants SET deleted_at = $2
@@ -1070,6 +1072,8 @@ async fn apply_tenant_update(
         .bind(deleted_at)
         .execute(&mut *pool)
         .await?;
+        let tenant = uuid::Uuid::parse_str(tenant_id)?;
+        wslvault_storage::signing_key_store::retire_tenant_keys(&mut *pool, tenant).await?;
     }
 
     if let Some((local_ts,)) = local_updated_at {
@@ -1451,7 +1455,30 @@ mod tests {
         );
 
         // A tenant deletion applies even from an event older than the local
-        // row, and a newer copy without it does not undo it.
+        // row, and a newer copy without it does not undo it. It retires the
+        // tenant's signing keys here, and no other tenant's.
+        let other = uuid::Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO system.tenants (id, slug, display_name, tier, root_key_id)
+             VALUES ($1, $2, 'replication test', 'shared', 'test')",
+        )
+        .bind(other)
+        .bind(format!("repl-order-{other}"))
+        .execute(db)
+        .await
+        .unwrap();
+        for owner in [tenant, other] {
+            sqlx::query(
+                "INSERT INTO system.tenant_signing_keys
+                 (kid, tenant_id, public_key, wrapped_private_key, state)
+                 VALUES ($1, $2, 'x', 'w', 'active')",
+            )
+            .bind(format!("repl-order-{owner}"))
+            .bind(owner)
+            .execute(db)
+            .await
+            .unwrap();
+        }
         let tenant_update = |deleted_at: Option<chrono::DateTime<chrono::Utc>>, at| {
             event(
                 "tenant_update",
@@ -1475,6 +1502,27 @@ mod tests {
             deleted_at,
             Some(chrono::SubsecRound::trunc_subsecs(long_ago, 6))
         );
+        let states: Vec<(uuid::Uuid, String)> = sqlx::query_as(
+            "SELECT tenant_id, state FROM system.tenant_signing_keys
+             WHERE tenant_id = ANY($1) ORDER BY tenant_id = $2 DESC",
+        )
+        .bind(vec![tenant, other])
+        .bind(tenant)
+        .fetch_all(db)
+        .await
+        .unwrap();
+        assert_eq!(
+            states,
+            [
+                (tenant, "retired".to_string()),
+                (other, "active".to_string())
+            ]
+        );
+        sqlx::query("DELETE FROM system.tenant_signing_keys WHERE tenant_id = ANY($1)")
+            .bind(vec![tenant, other])
+            .execute(db)
+            .await
+            .unwrap();
     }
 
     /// A local policy delete emits `policy_delete`; applying a peer's

@@ -115,9 +115,10 @@ Helm's `HTTP_PORT`/`GRPC_PORT` env vars are **ignored** by the binaries. Each bi
 2. Tier 2 headers: `X-Vault-Tenant-ID`, `X-Vault-Principal-ID`, `X-Vault-Policies`.
    - Both header tiers apply **only** if `VAULT_TRUST_GATEWAY_HEADERS=true`. The default is off; leave it off.
 3. Tier 3: `X-Vault-Token` or `Authorization: Bearer`.
-   - EdDSA is verified via the JWKS (`VAULT_JWKS_URL`, cached, refetched at most every 10 s). Otherwise HS256.
+   - EdDSA is verified via the JWKS (`VAULT_JWKS_URL`). The key set is trusted for 300 s (`JWKS_CACHE_TTL`), then fetched again; an unknown kid refetches at most every 10 s (`JWKS_MIN_REFETCH`). If a refetch fails, the keys already known keep verifying for up to 1 h (`JWKS_MAX_STALE`). So a retired key stops verifying within 5 minutes, not seconds. Otherwise HS256.
    - `validate_aud=false`.
    - Then the revocation list (`system.revoked_tokens`, SHA-256 of the token) is checked, fail-closed, **but only if** the service called `revocation_store::install_auth_revocation_checker`. Every service with a database installs it (region-health once its pool connects); a new service must too.
+   - The same query refuses a token whose `tenant_id` claim names no live tenant (deleted, missing, or not a UUID), so deleting a tenant cuts off its existing tokens on the next request, in each region once the deletion reaches it. The deletion (local or replicated) also retires the tenant's signing keys, which reaches agent-proxy, the one token verifier with no database, within the JWKS times above.
 
 ### Internal gRPC (`crates/wslvault-core/src/grpc_auth.rs`)
 

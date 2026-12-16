@@ -118,21 +118,37 @@ pub async fn revoke_by_hash(
     Ok(())
 }
 
-/// Whether this exact token has been revoked.
+/// Whether this token must be refused: it has been revoked, or `tenant_id`
+/// (the token's own verified claim) names no live tenant.
+///
+/// Deleting a tenant only stamps `deleted_at`, and its tokens stayed valid
+/// until `exp` (an hour for a login, longer for a service account). Asking
+/// here, on every request, cuts them off as soon as the deletion commits, in
+/// this region or, once replicated, in a peer, whatever key or secret signed
+/// them. A missing tenant is refused as a deleted one is: no token can be
+/// issued for it either (`signing_keys::issue`).
 ///
 /// Propagates database errors rather than returning `false`. The caller must
 /// **fail closed** on the error: answering "not revoked" because the database
 /// was briefly unreachable is precisely the behaviour that made the old
 /// in-memory implementation unsafe (a poisoned lock was treated as
 /// "not revoked").
-pub async fn is_revoked(pool: &DbPool, token: &str) -> Result<bool, VaultError> {
+pub async fn is_revoked(pool: &DbPool, token: &str, tenant_id: &str) -> Result<bool, VaultError> {
+    // No tenant has an id that is not a UUID.
+    let Ok(tenant) = uuid::Uuid::parse_str(tenant_id) else {
+        return Ok(true);
+    };
     let row = sqlx::query(
         "SELECT EXISTS (
              SELECT 1 FROM system.revoked_tokens
              WHERE token_hash = $1 AND expires_at > now()
+         ) OR NOT EXISTS (
+             SELECT 1 FROM system.tenants
+             WHERE id = $2 AND deleted_at IS NULL
          ) AS revoked",
     )
     .bind(token_hash(token))
+    .bind(tenant)
     .fetch_one(pool.inner())
     .await
     .map_err(|e| VaultError::Database {
@@ -158,14 +174,19 @@ pub async fn reap_expired(pool: &DbPool) -> Result<i64, VaultError> {
 }
 
 /// Wire this pool into `resolve_identity` so every HTTP handler that uses it
-/// rejects revoked JWTs. Call once at service startup when DATABASE_URL is set.
+/// rejects revoked JWTs and those of deleted tenants. Call once at service
+/// startup when DATABASE_URL is set.
 pub fn install_auth_revocation_checker(pool: DbPool) {
     struct Checker(DbPool);
 
     #[async_trait::async_trait]
     impl wslvault_core::auth::TokenRevocation for Checker {
-        async fn is_revoked(&self, token: &str) -> Result<bool, wslvault_core::auth::AuthFailure> {
-            match is_revoked(&self.0, token).await {
+        async fn is_revoked(
+            &self,
+            token: &str,
+            tenant_id: &str,
+        ) -> Result<bool, wslvault_core::auth::AuthFailure> {
+            match is_revoked(&self.0, token, tenant_id).await {
                 Ok(v) => Ok(v),
                 Err(e) => {
                     tracing::error!(
@@ -205,5 +226,84 @@ mod tests {
     fn hash_does_not_contain_the_token() {
         let token = "wslv-super-secret-token-value";
         assert!(!token_hash(token).contains("secret"));
+    }
+
+    /// Deleting a tenant cuts off the tokens it already holds, and only its
+    /// own. A tenant that does not exist, or an id that is not a UUID, is
+    /// refused too. Skipped when DATABASE_URL is unset.
+    #[tokio::test]
+    async fn a_deleted_tenants_token_is_refused() {
+        let Ok(url) = std::env::var("DATABASE_URL") else {
+            return;
+        };
+        let config = wslvault_core::config::DatabaseConfig {
+            url,
+            ..Default::default()
+        };
+        let pool = DbPool::connect(&config)
+            .await
+            .expect("connect DATABASE_URL");
+        let (live, deleted) = (uuid::Uuid::now_v7(), uuid::Uuid::now_v7());
+        let mut scope = pool.begin_cross_tenant("test setup").await.unwrap();
+        for tenant in [live, deleted] {
+            sqlx::query(
+                "INSERT INTO system.tenants (id, slug, display_name, tier, root_key_id)
+                 VALUES ($1, $2, 'revocation test', 'shared', 'test')",
+            )
+            .bind(tenant)
+            .bind(format!("revocation-test-{tenant}"))
+            .execute(scope.conn())
+            .await
+            .expect("insert test tenant");
+        }
+        scope.commit().await.unwrap();
+        crate::tenant_store::soft_delete_tenant(
+            &pool,
+            &wslvault_core::types::tenant::TenantId(deleted),
+        )
+        .await
+        .expect("delete tenant");
+
+        // Never revoked: only the tenant decides.
+        let token = format!("token-{live}");
+        let refused = |tenant: String| {
+            let (pool, token) = (&pool, &token);
+            async move { is_revoked(pool, token, &tenant).await.unwrap() }
+        };
+        assert!(!refused(live.to_string()).await, "a live tenant's token");
+        assert!(
+            !refused(live.to_string().to_uppercase()).await,
+            "any spelling of the id"
+        );
+        assert!(
+            refused(deleted.to_string()).await,
+            "a deleted tenant's token"
+        );
+        assert!(
+            refused(uuid::Uuid::now_v7().to_string()).await,
+            "no such tenant"
+        );
+        assert!(refused("acme".into()).await, "not a tenant id");
+
+        // Through the checker every service installs.
+        install_auth_revocation_checker(pool.clone());
+        let checked = |tenant: uuid::Uuid| {
+            let token = &token;
+            async move {
+                wslvault_core::auth::is_token_revoked(token, &tenant.to_string())
+                    .await
+                    .unwrap()
+            }
+        };
+        assert!(!checked(live).await);
+        assert!(checked(deleted).await);
+
+        let mut scope = pool.begin_cross_tenant("test cleanup").await.unwrap();
+        sqlx::query("DELETE FROM system.tenants WHERE id = ANY($1)")
+            .bind(vec![live, deleted])
+            .execute(scope.conn())
+            .await
+            .expect("clean up");
+        scope.commit().await.unwrap();
     }
 }

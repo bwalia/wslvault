@@ -138,17 +138,24 @@ pub async fn create_tenant(pool: &DbPool, tenant: &Tenant) -> Result<(), VaultEr
     Ok(())
 }
 
-/// Soft-delete a tenant by stamping `deleted_at`.
+/// Soft-delete a tenant by stamping `deleted_at`, and retire its signing keys
+/// in the same transaction.
 ///
 /// Only affects rows that are not already deleted; returns `TenantNotFound`
 /// when no active row matches so callers can distinguish a no-op from success.
+///
+/// Every service refuses the tenant's existing tokens from the next request
+/// (`revocation_store::is_revoked`). Retiring the keys also takes them out of
+/// the JWKS, for verifiers that have no revocation check.
 pub async fn soft_delete_tenant(pool: &DbPool, tenant_id: &TenantId) -> Result<(), VaultError> {
+    // The tenant's own scope: its signing keys are under RLS.
+    let mut scope = pool.begin_tenant(tenant_id).await?;
     let result = sqlx::query(
         "UPDATE system.tenants SET deleted_at = now()
          WHERE id = $1 AND deleted_at IS NULL",
     )
     .bind(tenant_id.as_uuid())
-    .execute(pool.inner())
+    .execute(scope.conn())
     .await
     .map_err(|e| VaultError::Database {
         reason: e.to_string(),
@@ -160,7 +167,8 @@ pub async fn soft_delete_tenant(pool: &DbPool, tenant_id: &TenantId) -> Result<(
         });
     }
 
-    Ok(())
+    crate::signing_key_store::retire_tenant_keys(scope.conn(), *tenant_id.as_uuid()).await?;
+    scope.commit().await
 }
 
 /// List all active tenants.
