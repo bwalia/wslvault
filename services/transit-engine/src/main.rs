@@ -163,7 +163,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             "/v1/transit/keys/:key_name/public",
             get(public_keys_handler),
         )
-        .with_state(state);
+        .with_state(state)
+        // Audit records' client address: the peer, or what a trusted proxy
+        // forwarded, never a header the caller chose.
+        .layer(axum::middleware::from_fn_with_state(
+            wslvault_core::client_ip::TrustedProxies::from_env(),
+            wslvault_core::client_ip::set_client_ip,
+        ));
 
     let router = Router::new()
         // Health probe
@@ -177,7 +183,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     info!("HTTP server listening on {}", addr);
 
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    axum::serve(listener, router).await?;
+    // The peer address feeds the audit records' client address.
+    axum::serve(
+        listener,
+        router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .await?;
 
     Ok(())
 }

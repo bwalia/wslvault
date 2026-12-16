@@ -111,6 +111,14 @@ spec:
               value: {{ printf "http://%s:%s"
                           (include "wslvault.componentFullname" (dict "component" "lease-manager" "context" $))
                           (.Values.leaseManager.grpcPort | toString) }}
+            # Proxies whose X-Forwarded-For names the client in audit records:
+            # traefik-edge and wslproxy, host-networked on the edge node, reach
+            # pods from global.edgeHostCidrs. Every other peer is recorded as
+            # itself, whatever it forwards.
+            {{- with .Values.global.edgeHostCidrs }}
+            - name: VAULT_TRUSTED_PROXIES
+              value: {{ join "," . | quote }}
+            {{- end }}
             {{- with .Values.secretEngine.extraEnv }}
             {{- toYaml . | nindent 12 }}
             {{- end }}

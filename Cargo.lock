@@ -6535,6 +6535,7 @@ dependencies = [
  "criterion",
  "hex",
  "hkdf",
+ "ipnet",
  "jsonwebtoken",
  "once_cell",
  "prometheus",

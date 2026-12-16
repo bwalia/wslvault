@@ -133,7 +133,13 @@ async fn run_http(
         anyhow::anyhow!("HTTP bind failed: {}", e)
     })?;
 
-    axum::serve(listener, app).await.map_err(|e| {
+    // The peer address feeds the audit records' client address.
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .await
+    .map_err(|e| {
         error!(error = %e, "HTTP server error");
         anyhow::anyhow!("HTTP server failed: {}", e)
     })
