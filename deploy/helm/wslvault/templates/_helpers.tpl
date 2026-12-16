@@ -450,6 +450,71 @@ unrelated `helm upgrade`.
 {{- end }}
 
 {{/*
+Init container that holds a pod until the migrations Job has applied every
+migration in this chart. The Job is an ordinary resource, so `helm upgrade`
+starts the new pods alongside it, and new code would otherwise run against
+the old schema until the Job finishes. While a new pod waits, the old ones
+keep serving; if a migration fails, the rollout stops here instead of
+shipping code the schema cannot carry. Every file is checked, not only the
+newest: a file numbered below one already applied (two branches that took
+047 and 048) applies on a later run. Uses the pod's own database credentials.
+*/}}
+{{- define "wslvault.waitForMigrations" -}}
+{{- if .Values.migrations.enabled }}
+{{- $files := list }}
+{{- range $path, $_ := .Files.Glob "files/migrations/[0-9]*.sql" }}
+{{- $files = append $files (base $path) }}
+{{- end }}
+{{- if not $files }}
+{{- fail "migrations.enabled is true but the chart has no files/migrations/[0-9]*.sql" }}
+{{- end }}
+initContainers:
+  - name: wait-for-migrations
+    image: {{ printf "%s:%s" .Values.migrations.image.repository .Values.migrations.image.tag }}
+    imagePullPolicy: {{ .Values.global.imagePullPolicy }}
+    {{- include "wslvault.containerSecurityContext" . | nindent 4 }}
+    command: ["/bin/sh", "-c"]
+    args:
+      - |
+        n=0
+        while :; do
+          # Errors and server warnings land in $out too, so the answer is
+          # matched as a whole line: a warning on connect must not hide it.
+          out=$(psql --no-psqlrc -tAc "SELECT 'missing ' || count(*)
+              || coalesce(': ' || string_agg(name, ' ' ORDER BY name), '')
+            FROM unnest(string_to_array('$MIGRATIONS', ' ')) AS f(name)
+            WHERE name NOT IN (SELECT filename FROM system.schema_migrations)" 2>&1)
+          printf '%s\n' "$out" | grep -qx 'missing 0' && break
+          [ $((n % 20)) = 0 ] && echo "waiting for the migrations Job: $(printf '%s' "${out:-no answer}" | tr '\n' ' ')"
+          n=$((n + 1))
+          sleep 3
+        done
+        echo "schema has all {{ len $files }} migrations"
+    env:
+      - name: MIGRATIONS
+        value: {{ join " " $files | quote }}
+      - name: PGHOST
+        value: {{ include "wslvault.postgresHost" . | quote }}
+      - name: PGPORT
+        value: {{ include "wslvault.postgresPort" . | quote }}
+      - name: PGUSER
+        value: {{ include "wslvault.dbAppUser" . | quote }}
+      - name: PGDATABASE
+        value: {{ .Values.postgresql.auth.database | quote }}
+      - name: PGPASSWORD
+        valueFrom:
+          secretKeyRef:
+            name: {{ include "wslvault.dbCredentialsSecretName" . }}
+            key: {{ include "wslvault.dbAppPasswordSecretKey" . }}
+            optional: false
+      - name: PGCONNECT_TIMEOUT
+        value: "5"
+    resources:
+      {{- toYaml .Values.migrations.resources | nindent 6 }}
+{{- end }}
+{{- end }}
+
+{{/*
 Render a value as a PostgreSQL string literal.
 `quote` produces DOUBLE quotes, which PostgreSQL parses as an identifier — a
 region id rendered that way fails with `column "region-a" does not exist`.
