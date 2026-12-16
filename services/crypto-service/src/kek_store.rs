@@ -33,6 +33,7 @@ use wslvault_core::crypto::envelope::{decrypt_with_dek, encrypt_with_dek};
 use wslvault_core::error::VaultError;
 use wslvault_core::seal::Seal;
 use wslvault_core::types::key::{KeyAlgorithm, KeyDescriptor, KeyId, KeyPurpose, KeyState};
+use wslvault_core::types::tenant::TenantId;
 
 use wslvault_storage::key_store::{
     emit_dek_upsert_event, get_key_versions_with_wrapped_key, get_tenant_kek_with_wrapped_key,
@@ -537,104 +538,122 @@ impl KekStore {
             }
         }
 
-        // Slow path. The write lock is held across the database calls below so
-        // two callers cannot both decide the tenant has no KEK.
-        // ponytail: one lock for every tenant's first touch; it runs once per
-        // tenant per process. Per-tenant locks if onboarding bursts ever queue.
-        let mut writer = self.inner.tenant_keks.write().await;
-        // `forget_keys` takes this lock after a seal, so a KEK cached below is
-        // either refused here or cleared afterwards.
-        self.ensure_unsealed().await?;
-
-        // Re-check after acquiring the write lock to avoid a double-insert race.
-        if let Some(entry) = writer.get(tenant_id) {
-            let mut out = Zeroizing::new([0u8; 32]);
-            out.copy_from_slice(&*entry.raw_kek);
-            return Ok(out);
-        }
-
+        // Slow path. The database decides which KEK a tenant has, and its
+        // unique index on (tenant, purpose, version) settles a race between
+        // callers or replicas. No cache lock is held across it: a slow database
+        // or a damaged row stalls only this tenant's first touch, not every
+        // tenant's lookups.
         let aad = format!("tenant-kek:{tenant_id}");
         let root_kek = self.inner.seal.root_key().await?;
-
-        if let Some(pool) = &self.inner.db_pool {
-            let tenant_uuid = Uuid::parse_str(tenant_id).map_err(|e| VaultError::Internal {
-                reason: format!("tenant_id is not a valid UUID: {e}"),
-            })?;
-
-            if let Some(row) = get_tenant_kek_with_wrapped_key(pool, &tenant_uuid).await? {
-                // A KEK that exists but will not unwrap means the wrong root key
-                // or a damaged row. Minting a replacement would fork the tenant's
-                // key hierarchy, so refuse instead.
-                let plaintext = decrypt_with_dek(&root_kek, &row.wrapped_key, aad.as_bytes())
-                    .map_err(|e| VaultError::Internal {
-                        reason: format!(
-                            "tenant KEK for {tenant_id} exists but cannot be unwrapped: {e}"
-                        ),
-                    })?;
-                if plaintext.len() != 32 {
-                    return Err(VaultError::Internal {
-                        reason: format!("tenant KEK for {tenant_id} has the wrong length"),
-                    });
-                }
-                let mut raw_kek = Zeroizing::new([0u8; 32]);
-                raw_kek.copy_from_slice(&plaintext);
-                let mut out = Zeroizing::new([0u8; 32]);
-                out.copy_from_slice(&*raw_kek);
-                writer.insert(
-                    tenant_id.to_string(),
-                    TenantKekEntry {
-                        raw_kek,
-                        wrapped_kek_b64: row.wrapped_key,
-                        version: row.version,
-                    },
-                );
-                debug!(tenant_id, "Tenant KEK loaded from database on demand");
-                return Ok(out);
+        let (raw_kek, wrapped_kek_b64, version) = match &self.inner.db_pool {
+            Some(pool) => {
+                self.load_or_mint_tenant_kek(pool, tenant_id, &root_kek)
+                    .await?
             }
-        }
+            None => {
+                let raw_kek = generate_random_32_bytes()?;
+                let envelope = encrypt_with_dek(&root_kek, &*raw_kek, aad.as_bytes())?;
+                (raw_kek, envelope.ciphertext_b64, 1)
+            }
+        };
 
-        // Generate a random 32-byte tenant KEK and wrap it under the root KEK.
-        // AAD binds the wrapped key to this tenant so it cannot be transplanted.
-        let raw_kek = generate_random_32_bytes()?;
-        let envelope = encrypt_with_dek(&root_kek, &*raw_kek, aad.as_bytes())?;
+        // `forget_keys` takes this lock after a seal, so a KEK cached here is
+        // either refused or cleared afterwards. A concurrent caller may have
+        // cached one first; return that one, so every DEK this process wraps
+        // uses the KEK it keeps (without a database, two callers can mint two).
+        let mut writer = self.inner.tenant_keks.write().await;
+        self.ensure_unsealed().await?;
+        let entry = writer
+            .entry(tenant_id.to_string())
+            .or_insert(TenantKekEntry {
+                raw_kek,
+                wrapped_kek_b64,
+                version,
+            });
+        let mut out = Zeroizing::new([0u8; 32]);
+        out.copy_from_slice(&*entry.raw_kek);
+        Ok(out)
+    }
 
-        // Persist before caching: a KEK only in memory dies with the process,
-        // and so does every DEK wrapped under it.
-        if let Some(pool) = &self.inner.db_pool {
-            let desc = KeyDescriptor {
-                id: KeyId::new(),
-                version: 1,
-                algorithm: KeyAlgorithm::Aes256Gcm,
-                purpose: KeyPurpose::TenantKek,
-                state: KeyState::Active,
-                tenant_id: Some(tenant_id.to_string()),
-                created_at: chrono::Utc::now(),
-                rotated_at: None,
-                expires_at: None,
-            };
-
-            insert_key_descriptor(pool, &desc, &envelope.ciphertext_b64, None)
-                .await
-                .map_err(|e| VaultError::Internal {
-                    reason: format!("Failed to persist tenant KEK to DB: {e}"),
-                })?;
-
-            debug!(tenant_id, "Tenant KEK persisted to database");
-        }
-
-        let mut raw_kek_stored = Zeroizing::new([0u8; 32]);
-        raw_kek_stored.copy_from_slice(&*raw_kek);
-        writer.insert(
-            tenant_id.to_string(),
-            TenantKekEntry {
-                raw_kek: raw_kek_stored,
-                wrapped_kek_b64: envelope.ciphertext_b64,
-                version: 1,
-            },
+    /// The tenant's KEK from the database, or a new one persisted there.
+    /// Returns the raw KEK, its wrapped form and its version.
+    async fn load_or_mint_tenant_kek(
+        &self,
+        pool: &DbPool,
+        tenant_id: &str,
+        root_kek: &[u8; 32],
+    ) -> Result<(Zeroizing<[u8; 32]>, String, u32), VaultError> {
+        let aad = format!("tenant-kek:{tenant_id}");
+        let tenant = TenantId(
+            Uuid::parse_str(tenant_id).map_err(|e| VaultError::Internal {
+                reason: format!("tenant_id is not a valid UUID: {e}"),
+            })?,
         );
-        debug!(tenant_id, "Generated new tenant KEK (version 1)");
+        let mut scope = pool.begin_tenant(&tenant).await?;
 
-        Ok(raw_kek)
+        let row = match get_tenant_kek_with_wrapped_key(scope.conn(), &tenant.0).await? {
+            Some(row) => row,
+            None => {
+                // Generate a random 32-byte tenant KEK and wrap it under the
+                // root KEK. AAD binds the wrapped key to this tenant so it
+                // cannot be transplanted. Persist before caching: a KEK only in
+                // memory dies with the process, and so does every DEK wrapped
+                // under it.
+                let raw_kek = generate_random_32_bytes()?;
+                let envelope = encrypt_with_dek(root_kek, &*raw_kek, aad.as_bytes())?;
+                let desc = KeyDescriptor {
+                    id: KeyId::new(),
+                    version: 1,
+                    algorithm: KeyAlgorithm::Aes256Gcm,
+                    purpose: KeyPurpose::TenantKek,
+                    state: KeyState::Active,
+                    tenant_id: Some(tenant_id.to_string()),
+                    created_at: chrono::Utc::now(),
+                    rotated_at: None,
+                    expires_at: None,
+                };
+                let inserted =
+                    insert_key_descriptor(scope.conn(), &desc, &envelope.ciphertext_b64, None)
+                        .await
+                        .map_err(|e| VaultError::Internal {
+                            reason: format!("Failed to persist tenant KEK to DB: {e}"),
+                        })?;
+                if inserted {
+                    scope.commit().await?;
+                    debug!(tenant_id, "Generated new tenant KEK (version 1)");
+                    return Ok((raw_kek, envelope.ciphertext_b64, 1));
+                }
+                // Another caller or replica persisted one first; use theirs.
+                get_tenant_kek_with_wrapped_key(scope.conn(), &tenant.0)
+                    .await?
+                    .ok_or_else(|| VaultError::Internal {
+                        reason: format!(
+                            "tenant KEK for {tenant_id} conflicted on insert but cannot be read"
+                        ),
+                    })?
+            }
+        };
+
+        // A KEK that exists but will not unwrap means the wrong root key or a
+        // damaged row. Minting a replacement would fork the tenant's key
+        // hierarchy, so refuse instead.
+        let plaintext =
+            decrypt_with_dek(root_kek, &row.wrapped_key, aad.as_bytes()).map_err(|e| {
+                VaultError::Internal {
+                    reason: format!(
+                        "tenant KEK for {tenant_id} exists but cannot be unwrapped: {e}"
+                    ),
+                }
+            })?;
+        if plaintext.len() != 32 {
+            return Err(VaultError::Internal {
+                reason: format!("tenant KEK for {tenant_id} has the wrong length"),
+            });
+        }
+        let mut raw_kek = Zeroizing::new([0u8; 32]);
+        raw_kek.copy_from_slice(&plaintext);
+        debug!(tenant_id, "Tenant KEK loaded from database on demand");
+        Ok((raw_kek, row.wrapped_key, row.version))
     }
 
     /// `VaultError::Sealed` while the vault is sealed.
@@ -773,18 +792,15 @@ impl KekStore {
             key_id: key_id.clone(),
         };
 
-        debug!(tenant_id, key_id, context, "Generated and stored new DEK");
-
-        self.cache_dek(key_id.clone(), entry).await?;
-
-        // Persist the wrapped DEK to PostgreSQL if a DB pool is available.
+        // Persist before caching, so a DEK that failed to persist is never
+        // handed out.
         if let Some(pool) = &self.inner.db_pool {
-            // Validated for its side effect only: the descriptor persists the
-            // string form of the tenant id, not the parsed UUID.
-            Uuid::parse_str(tenant_id).map_err(|e| VaultError::Internal {
-                reason: format!("tenant_id is not a valid UUID: {e}"),
-            })?;
-
+            let tenant =
+                TenantId(
+                    Uuid::parse_str(tenant_id).map_err(|e| VaultError::Internal {
+                        reason: format!("tenant_id is not a valid UUID: {e}"),
+                    })?,
+                );
             let dek_uuid = Uuid::parse_str(&key_id).map_err(|e| VaultError::Internal {
                 reason: format!("Generated key_id is not a valid UUID: {e}"),
             })?;
@@ -800,45 +816,78 @@ impl KekStore {
                 rotated_at: None,
                 expires_at: None,
             };
-
-            insert_key_descriptor(pool, &desc, &envelope.ciphertext_b64, None)
-                .await
-                .map_err(|e| VaultError::Internal {
-                    reason: format!("Failed to persist DEK to DB: {e}"),
-                })?;
+            self.persist_dek_version(
+                pool,
+                &tenant,
+                &desc,
+                &envelope.ciphertext_b64,
+                &raw_dek,
+                None,
+            )
+            .await
+            .map_err(|e| VaultError::Internal {
+                reason: format!("Failed to persist DEK to DB: {e}"),
+            })?;
 
             debug!(tenant_id, key_id, "DEK persisted to database");
-
-            // Publish the DEK to peer regions, wrapped under the SHARED ROOT key
-            // rather than this region's tenant KEK (which no peer holds). The
-            // peer stores the row as-is; its crypto-service unwraps it through
-            // the root-key fallback in the reload path. Best-effort: a failed
-            // emit must not fail the encrypt — the DEK still works locally, and a
-            // later write for the same tenant re-mints and re-emits.
-            match self.transport_wrap_dek(&*raw_dek, &key_id).await {
-                Ok(dek_wrapped_root) => {
-                    let region_id =
-                        std::env::var("REGION_ID").unwrap_or_else(|_| "default".to_string());
-                    if let Err(e) = emit_dek_upsert_event(
-                        pool,
-                        &region_id,
-                        tenant_id,
-                        &key_id,
-                        1,
-                        &dek_wrapped_root,
-                    )
-                    .await
-                    {
-                        warn!(tenant_id, key_id, error = %e, "failed to emit dek_upsert replication event");
-                    }
-                }
-                Err(e) => {
-                    warn!(tenant_id, key_id, error = %e, "failed to transport-wrap DEK for replication");
-                }
-            }
         }
 
+        self.cache_dek(key_id.clone(), entry).await?;
+        debug!(tenant_id, key_id, context, "Generated and stored new DEK");
+
         Ok(key_id)
+    }
+
+    /// Write one DEK version and its `dek_upsert` replication event in one
+    /// transaction. With `rotating_from`, the key's existing versions move to
+    /// `rotating_out` in the same transaction.
+    ///
+    /// The event carries the DEK wrapped under the SHARED ROOT key rather than
+    /// this region's tenant KEK (which no peer holds); the peer stores the row
+    /// as-is and unwraps it through the root-key fallback in the reload path.
+    /// It used to be written separately and only logged on failure, but one DEK
+    /// serves up to [`DEK_MAX_OPERATIONS`] encryptions, so a lost event meant a
+    /// peer could never decrypt any of them. Now the key and its event commit
+    /// together or not at all, and a failure fails the encrypt.
+    async fn persist_dek_version(
+        &self,
+        pool: &DbPool,
+        tenant: &TenantId,
+        desc: &KeyDescriptor,
+        wrapped_b64: &str,
+        raw_dek: &[u8; 32],
+        rotating_from: Option<u32>,
+    ) -> Result<(), VaultError> {
+        let key_id = desc.id.0.to_string();
+        let dek_wrapped_root = self.transport_wrap_dek(raw_dek, &key_id).await?;
+        let region_id = std::env::var("REGION_ID").unwrap_or_else(|_| "default".to_string());
+        let tenant_id = tenant.0.to_string();
+
+        let mut scope = pool.begin_tenant(tenant).await?;
+        if rotating_from.is_some() {
+            update_key_state(scope.conn(), &desc.id, &KeyState::RotatingOut).await?;
+        }
+        // A concurrent rotation of the same key loses here, on the
+        // (id, version) primary key, before touching memory. A fresh mint's
+        // id is new, so it cannot conflict.
+        if !insert_key_descriptor(scope.conn(), desc, wrapped_b64, None).await? {
+            return Err(VaultError::Internal {
+                reason: format!(
+                    "DEK {key_id} version {} already exists (rotated concurrently?); retry",
+                    desc.version
+                ),
+            });
+        }
+        emit_dek_upsert_event(
+            scope.conn(),
+            &region_id,
+            &tenant_id,
+            &key_id,
+            desc.version as i32,
+            &dek_wrapped_root,
+        )
+        .await?;
+        scope.commit().await
     }
 
     /// Wrap a raw DEK under the shared root key for cross-region transport.
@@ -1117,20 +1166,12 @@ impl KekStore {
             let key_uuid = Uuid::parse_str(key_id).map_err(|e| VaultError::Internal {
                 reason: format!("key_id is not a valid UUID: {e}"),
             })?;
-
-            // Validated for its side effect only: the descriptor persists the
-            // string form of the tenant id, not the parsed UUID.
-            Uuid::parse_str(tenant_id).map_err(|e| VaultError::Internal {
-                reason: format!("tenant_id is not a valid UUID: {e}"),
-            })?;
-
-            // Retire the existing versions, then add the new one. If the insert
-            // fails the old rows are merely `rotating_out`, which still loads.
-            update_key_state(pool, &KeyId(key_uuid), &KeyState::RotatingOut)
-                .await
-                .map_err(|e| VaultError::Internal {
-                    reason: format!("Failed to update old DEK state in DB: {e}"),
-                })?;
+            let tenant =
+                TenantId(
+                    Uuid::parse_str(tenant_id).map_err(|e| VaultError::Internal {
+                        reason: format!("tenant_id is not a valid UUID: {e}"),
+                    })?,
+                );
 
             let desc = KeyDescriptor {
                 id: KeyId(key_uuid),
@@ -1144,42 +1185,27 @@ impl KekStore {
                 expires_at: None,
             };
 
-            // A concurrent rotation of the same key loses here, on the
-            // (id, version) primary key, before touching memory.
-            insert_key_descriptor(pool, &desc, &envelope.ciphertext_b64, None)
-                .await
-                .map_err(|e| VaultError::Internal {
-                    reason: format!("Failed to persist rotated DEK to DB: {e}"),
-                })?;
+            // The old versions move to `rotating_out` (which still loads), the
+            // new one is added and its event emitted, all in one transaction:
+            // peers need the new version, or they cannot read anything written
+            // after the rotation.
+            self.persist_dek_version(
+                pool,
+                &tenant,
+                &desc,
+                &envelope.ciphertext_b64,
+                &new_raw_dek,
+                Some(from_version),
+            )
+            .await
+            .map_err(|e| VaultError::Internal {
+                reason: format!("Failed to persist rotated DEK to DB: {e}"),
+            })?;
 
             debug!(
                 tenant_id,
                 key_id, new_version, "Rotated DEK persisted to database"
             );
-
-            // Peers need the new version too, or they cannot read anything
-            // written after the rotation. Best-effort, like the first version.
-            match self.transport_wrap_dek(&*new_raw_dek, key_id).await {
-                Ok(dek_wrapped_root) => {
-                    let region_id =
-                        std::env::var("REGION_ID").unwrap_or_else(|_| "default".to_string());
-                    if let Err(e) = emit_dek_upsert_event(
-                        pool,
-                        &region_id,
-                        tenant_id,
-                        key_id,
-                        new_version as i32,
-                        &dek_wrapped_root,
-                    )
-                    .await
-                    {
-                        warn!(tenant_id, key_id, error = %e, "failed to emit dek_upsert for rotated DEK");
-                    }
-                }
-                Err(e) => {
-                    warn!(tenant_id, key_id, error = %e, "failed to transport-wrap rotated DEK");
-                }
-            }
         }
 
         {
@@ -1847,5 +1873,155 @@ mod tests {
 
         store.inner.seal.unseal_with_root_key(root).await;
         assert_eq!(&*store.get_dek(&key_id, &tenant).await.unwrap(), &*before);
+    }
+
+    async fn count(pool: &DbPool, sql: &str, arg: &str) -> i64 {
+        sqlx::query_scalar(sql)
+            .bind(arg)
+            .fetch_one(pool.inner())
+            .await
+            .expect("count query")
+    }
+
+    /// A DEK and its `dek_upsert` event commit together or not at all. The
+    /// event used to be written separately and only logged on failure, so a
+    /// lost event left the peer unable to decrypt anything written under a DEK
+    /// that serves up to 100k encryptions.
+    #[tokio::test]
+    async fn a_dek_and_its_replication_event_commit_together() {
+        let Some((store, pool, tenant)) = db_store().await else {
+            return;
+        };
+        let key_id = store.generate_and_store_dek(&tenant, "t").await.unwrap();
+        let events_for_key = "SELECT count(*) FROM system.replication_events
+             WHERE event_type = 'dek_upsert' AND payload->>'key_id' = $1";
+        assert_eq!(count(&pool, events_for_key, &key_id).await, 1);
+
+        // Refuse every event for this tenant only, so parallel tests are unaffected.
+        let tag = tenant.replace('-', "");
+        for ddl in [
+            format!(
+                "CREATE FUNCTION public.kek_test_refuse_{tag}() RETURNS trigger
+                 LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'event refused'; END $$"
+            ),
+            format!(
+                "CREATE TRIGGER kek_test_refuse_{tag} BEFORE INSERT ON system.replication_events
+                 FOR EACH ROW WHEN (NEW.payload->>'tenant_id' = '{tenant}')
+                 EXECUTE FUNCTION public.kek_test_refuse_{tag}()"
+            ),
+        ] {
+            sqlx::query(&ddl).execute(pool.inner()).await.expect(&ddl);
+        }
+
+        let deks = "SELECT count(*) FROM system.key_descriptors
+             WHERE tenant_id = $1::uuid AND purpose = 'data_encryption'";
+        let before = count(&pool, deks, &tenant).await;
+        let minted = store.generate_and_store_dek(&tenant, "t").await;
+        let rotated = store.rotate_dek(&tenant, &key_id).await;
+        let after = count(&pool, deks, &tenant).await;
+        let still_active = count(
+            &pool,
+            "SELECT count(*) FROM system.key_descriptors WHERE id = $1::uuid AND state = 'active'",
+            &key_id,
+        )
+        .await;
+
+        for ddl in [
+            format!("DROP TRIGGER kek_test_refuse_{tag} ON system.replication_events"),
+            format!("DROP FUNCTION public.kek_test_refuse_{tag}()"),
+        ] {
+            sqlx::query(&ddl).execute(pool.inner()).await.expect(&ddl);
+        }
+
+        assert!(
+            minted.is_err(),
+            "a DEK whose event is lost must not be used"
+        );
+        assert!(
+            rotated.is_err(),
+            "a rotation whose event is lost must not be used"
+        );
+        assert_eq!(after, before, "no DEK row may outlive its lost event");
+        assert_eq!(
+            still_active, 1,
+            "a failed rotation must not retire the old version"
+        );
+        assert_eq!(store.rotate_dek(&tenant, &key_id).await.unwrap(), 2);
+    }
+
+    /// Another replica may persist the tenant's KEK between our read and our
+    /// insert. The insert then loses on the unique index, and we must adopt the
+    /// winner's KEK rather than fail. While we wait on it, other tenants'
+    /// cached KEKs must stay readable: the cache lock used to be held across
+    /// these database calls.
+    #[tokio::test]
+    async fn a_kek_another_replica_persists_mid_mint_is_adopted() {
+        let Some((store, pool, tenant)) = db_store().await else {
+            return;
+        };
+        let warm = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO system.tenants (id, slug, display_name, tier, root_key_id)
+             VALUES ($1, $2, 'kek test', 'shared', 'test')",
+        )
+        .bind(warm)
+        .bind(format!("kek-test-{warm}"))
+        .execute(pool.inner())
+        .await
+        .expect("insert second tenant");
+        let warm = warm.to_string();
+        store.get_or_create_tenant_kek(&warm).await.unwrap();
+
+        // The other replica's KEK, persisted in a transaction left open.
+        let theirs = [9u8; 32];
+        let aad = format!("tenant-kek:{tenant}");
+        let envelope = encrypt_with_dek(&[7u8; 32], &theirs, aad.as_bytes()).unwrap();
+        let desc = KeyDescriptor {
+            id: KeyId::new(),
+            version: 1,
+            algorithm: KeyAlgorithm::Aes256Gcm,
+            purpose: KeyPurpose::TenantKek,
+            state: KeyState::Active,
+            tenant_id: Some(tenant.clone()),
+            created_at: chrono::Utc::now(),
+            rotated_at: None,
+            expires_at: None,
+        };
+        let mut other = pool.inner().begin().await.unwrap();
+        assert!(
+            insert_key_descriptor(&mut other, &desc, &envelope.ciphertext_b64, None)
+                .await
+                .unwrap()
+        );
+
+        // Ours sees no KEK yet, mints one, and its insert waits on the open row.
+        let mint = tokio::spawn({
+            let (store, tenant) = (store.clone(), tenant.clone());
+            async move { store.get_or_create_tenant_kek(&tenant).await }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let cached = tokio::time::timeout(
+            std::time::Duration::from_millis(200),
+            store.get_or_create_tenant_kek(&warm),
+        )
+        .await;
+        other.commit().await.unwrap();
+
+        assert!(
+            matches!(cached, Ok(Ok(_))),
+            "a cached tenant must not wait on another tenant's mint"
+        );
+        let ours = mint
+            .await
+            .unwrap()
+            .expect("the losing mint must adopt the winner");
+        assert_eq!(
+            *ours, theirs,
+            "the KEK that won the race must be the one used"
+        );
+        assert_eq!(
+            *store.get_or_create_tenant_kek(&tenant).await.unwrap(),
+            theirs
+        );
     }
 }

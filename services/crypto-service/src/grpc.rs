@@ -84,6 +84,19 @@ fn require_non_empty<'a>(value: &'a str, field: &str) -> Result<&'a str, Status>
     }
 }
 
+/// The tenant id in its canonical form when it is a UUID.
+///
+/// The tenant KEK's AAD and the key caches are keyed by this string, while a
+/// restart reloads them under the database's lowercase form. So an uppercase,
+/// braced or URN spelling on a tenant's first touch minted a KEK that never
+/// unwrapped again, and the tenant was unusable after the next restart.
+fn canonical_tenant(raw: &str) -> Result<String, Status> {
+    let raw = require_non_empty(raw, "tenant_id")?;
+    Ok(uuid::Uuid::parse_str(raw)
+        .map(|u| u.to_string())
+        .unwrap_or_else(|_| raw.to_string()))
+}
+
 /// The concrete gRPC handler struct.
 #[derive(Debug, Clone)]
 pub struct CryptoServiceImpl {
@@ -112,7 +125,7 @@ impl CryptoService for CryptoServiceImpl {
         request: Request<EncryptRequest>,
     ) -> Result<Response<EncryptResponse>, Status> {
         let req = request.into_inner();
-        let tenant_id = require_non_empty(&req.tenant_id, "tenant_id")?;
+        let tenant_id = &canonical_tenant(&req.tenant_id)?;
 
         debug!(tenant_id, "Handling Encrypt request");
 
@@ -167,7 +180,7 @@ impl CryptoService for CryptoServiceImpl {
         request: Request<DecryptRequest>,
     ) -> Result<Response<DecryptResponse>, Status> {
         let req = request.into_inner();
-        let tenant_id = require_non_empty(&req.tenant_id, "tenant_id")?;
+        let tenant_id = &canonical_tenant(&req.tenant_id)?;
 
         debug!(tenant_id, "Handling Decrypt request");
 
@@ -233,7 +246,7 @@ impl CryptoService for CryptoServiceImpl {
         request: Request<GenerateDekRequest>,
     ) -> Result<Response<GenerateDekResponse>, Status> {
         let req = request.into_inner();
-        let tenant_id = require_non_empty(&req.tenant_id, "tenant_id")?;
+        let tenant_id = &canonical_tenant(&req.tenant_id)?;
         let context = require_non_empty(&req.context, "context")?;
 
         debug!(tenant_id, context, "Handling GenerateDek request");
@@ -271,7 +284,7 @@ impl CryptoService for CryptoServiceImpl {
         request: Request<RotateKeyRequest>,
     ) -> Result<Response<RotateKeyResponse>, Status> {
         let req = request.into_inner();
-        let tenant_id = require_non_empty(&req.tenant_id, "tenant_id")?;
+        let tenant_id = &canonical_tenant(&req.tenant_id)?;
         let key_id = require_non_empty(&req.key_id, "key_id")?;
 
         info!(tenant_id, key_id, "Handling RotateKey request");
