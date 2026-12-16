@@ -180,7 +180,7 @@ class _SecretsSection(_BaseSection):
         return WriteResponse.model_validate(resp)
 
     async def delete(self, path: str, versions: Optional[list[int]] = None) -> None:
-        """Soft-delete specific *versions* of a secret (or all if omitted)."""
+        """Soft-delete specific *versions* of a secret (the current one if omitted)."""
         await self._client._request(
             "POST",
             f"/v1/secret/delete/{_path(path)}",

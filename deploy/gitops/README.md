@@ -151,7 +151,7 @@ a first install, or add them later with a merge patch:
 
 ```bash
 kubectl -n wslvault patch secret wslvault-mesh-keys --type merge \
-  -p "{\"data\":{\"smtp-password\":\"$(printf %s 'APP_PASSWORD' | base64)\"}}"
+  -p "{\"data\":{\"smtp-password\":\"$(printf %s 'APP_PASSWORD' | base64 | tr -d '\n')\"}}"
 kubectl -n wslvault rollout restart deploy/wslvault-identity-service
 ```
 

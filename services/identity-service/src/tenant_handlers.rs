@@ -131,7 +131,7 @@ impl TenantStoreState {
     pub async fn from_env() -> Result<Self, VaultError> {
         match std::env::var("DATABASE_URL") {
             Ok(url) if !url.is_empty() => {
-                let pool = sqlx::postgres::PgPoolOptions::new()
+                let pool = wslvault_storage::pool::options()
                     .max_connections(5)
                     .connect(&url)
                     .await

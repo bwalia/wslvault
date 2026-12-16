@@ -418,7 +418,7 @@ impl VaultClient {
         self.get(&url).await
     }
 
-    /// Delete a secret (soft delete of specific versions).
+    /// Delete a secret (soft delete of specific versions; empty deletes the current one).
     pub async fn delete_secret(
         &self,
         path: &str,

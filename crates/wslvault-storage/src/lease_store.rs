@@ -249,9 +249,9 @@ mod tests {
             url,
             ..Default::default()
         };
-        let Ok(pool) = crate::pool::DbPool::connect(&config).await else {
-            return;
-        };
+        let pool = crate::pool::DbPool::connect(&config)
+            .await
+            .expect("connect to DATABASE_URL");
         let missing = LeaseId::new();
         let err = revoke_lease(&pool, &missing)
             .await
