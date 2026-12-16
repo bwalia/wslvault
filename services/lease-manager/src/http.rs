@@ -3,6 +3,11 @@
 //! Create is gRPC-only (identity and future engines). Every handler authenticates
 //! via [`wslvault_core::auth::resolve_identity`] and scopes queries to that
 //! tenant, unless a superuser names another via `act_as_tenant`.
+//!
+//! Within the tenant, platform administrators (superusers included) see and act
+//! on every lease. Anyone else sees only the token leases their own logins
+//! created: renewing or revoking a colleague's token lease would extend or end
+//! their session.
 
 use std::sync::Arc;
 
@@ -17,7 +22,9 @@ use axum::{
 use serde::{Deserialize, Serialize};
 
 use crate::identity_client::IdentityClient;
-use crate::store::{revoke_lease_and_token, LeaseId, LeaseRecord, LeaseStoreBackend, RevokeError};
+use crate::store::{
+    revoke_lease_and_token, LeaseId, LeaseRecord, LeaseStoreBackend, RevokeError, StoreError,
+};
 use wslvault_core::auth::{self, Identity};
 
 #[derive(Clone)]
@@ -131,19 +138,48 @@ fn parse_lease_id(id: &str) -> Result<LeaseId, Response> {
     })
 }
 
-/// Visible to this tenant (or 404, including cross-tenant, so we do not leak).
-async fn load_for_tenant(
+/// A store failure as a response. Only a real miss is a 404: a client reads
+/// 404 on revoke as "already gone", so an outage answers 503.
+fn store_error(e: StoreError) -> Response {
+    match e {
+        StoreError::NotFound => json_error(StatusCode::NOT_FOUND, "not_found", "lease not found"),
+        StoreError::Rejected(m) => json_error(StatusCode::BAD_REQUEST, "failed_precondition", m),
+        StoreError::Unavailable(m) => {
+            tracing::error!(error = %m, "lease store unavailable");
+            json_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "unavailable",
+                "the lease store is unavailable; retry later",
+            )
+        }
+        StoreError::Internal(m) => {
+            tracing::error!(error = %m, "lease store error");
+            json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal",
+                "could not read the lease",
+            )
+        }
+    }
+}
+
+/// Whether `identity` may see and act on `lease` (already in its tenant).
+fn may_act_on(identity: &Identity, lease: &LeaseRecord) -> bool {
+    auth::is_platform_admin(identity) || lease.owner().as_deref() == Some(&identity.principal_id)
+}
+
+/// The lease, if this caller may act on it. Otherwise 404, including another
+/// tenant's or another principal's lease, so its existence does not leak.
+async fn load_for_caller(
     store: &Arc<dyn LeaseStoreBackend>,
     lease_id: &LeaseId,
+    identity: &Identity,
     tenant_id: &str,
 ) -> Result<LeaseRecord, Response> {
     match store.get_lease(lease_id).await {
-        Some(r) if r.tenant_id == tenant_id => Ok(r),
-        Some(_) | None => Err(json_error(
-            StatusCode::NOT_FOUND,
-            "not_found",
-            "lease not found",
-        )),
+        Ok(Some(r)) if r.tenant_id == tenant_id && may_act_on(identity, &r) => Ok(r),
+        Ok(_) => Err(store_error(StoreError::NotFound)),
+        Err(e) => Err(store_error(e)),
     }
 }
 
@@ -163,8 +199,15 @@ async fn list_leases(
         .map(str::trim)
         .filter(|s| !s.is_empty() && *s != "all");
 
-    let records = state.store.list_leases(&tenant_id, filter).await;
-    let leases = records.iter().map(LeaseBody::from).collect();
+    let records = match state.store.list_leases(&tenant_id, filter).await {
+        Ok(r) => r,
+        Err(e) => return store_error(e),
+    };
+    let leases = records
+        .iter()
+        .filter(|r| may_act_on(&identity, r))
+        .map(LeaseBody::from)
+        .collect();
     (StatusCode::OK, Json(ListBody { leases })).into_response()
 }
 
@@ -182,7 +225,7 @@ async fn get_lease(
         Ok(v) => v,
         Err(r) => return r,
     };
-    match load_for_tenant(&state.store, &lease_id, &tenant_id).await {
+    match load_for_caller(&state.store, &lease_id, &identity, &tenant_id).await {
         Ok(r) => (StatusCode::OK, Json(LeaseBody::from(&r))).into_response(),
         Err(r) => r,
     }
@@ -203,7 +246,7 @@ async fn renew_lease(
         Ok(v) => v,
         Err(r) => return r,
     };
-    if let Err(r) = load_for_tenant(&state.store, &lease_id, &tenant_id).await {
+    if let Err(r) = load_for_caller(&state.store, &lease_id, &identity, &tenant_id).await {
         return r;
     }
 
@@ -229,7 +272,7 @@ async fn renew_lease(
             }),
         )
             .into_response(),
-        Err(e) => json_error(StatusCode::BAD_REQUEST, "failed_precondition", e),
+        Err(e) => store_error(e),
     }
 }
 
@@ -247,7 +290,7 @@ async fn revoke_lease(
         Ok(v) => v,
         Err(r) => return r,
     };
-    let record = match load_for_tenant(&state.store, &lease_id, &tenant_id).await {
+    let record = match load_for_caller(&state.store, &lease_id, &identity, &tenant_id).await {
         Ok(r) => r,
         Err(r) => return r,
     };
@@ -257,12 +300,7 @@ async fn revoke_lease(
         Err(RevokeError::IdentityUnavailable(e)) => {
             json_error(StatusCode::SERVICE_UNAVAILABLE, "unavailable", e)
         }
-        Err(RevokeError::NotFound) => {
-            json_error(StatusCode::NOT_FOUND, "not_found", "lease not found")
-        }
-        Err(RevokeError::Internal(e)) => {
-            json_error(StatusCode::INTERNAL_SERVER_ERROR, "internal", e)
-        }
+        Err(RevokeError::Store(e)) => store_error(e),
     }
 }
 
@@ -277,4 +315,72 @@ pub fn router(store: Arc<dyn LeaseStoreBackend>, identity: Option<IdentityClient
         .route("/v1/leases/:id/revoke", post(revoke_lease))
         .layer(axum::middleware::from_fn(require_authenticated))
         .with_state(state)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::LeaseState;
+    use wslvault_core::types::lease::LeaseTarget;
+
+    fn identity(principal: &str, policies: &[&str], superuser: bool) -> Identity {
+        Identity {
+            tenant_id: "t".into(),
+            principal_id: principal.into(),
+            policies: policies.iter().map(|p| p.to_string()).collect(),
+            expires_at: None,
+            superuser,
+        }
+    }
+
+    fn lease(target: LeaseTarget) -> LeaseRecord {
+        let now = chrono::Utc::now();
+        LeaseRecord {
+            id: LeaseId::new(),
+            tenant_id: "t".into(),
+            target_type: "token".into(),
+            target_data: serde_json::to_string(&target).unwrap(),
+            state: LeaseState::Active,
+            ttl_seconds: 60,
+            max_ttl_seconds: 60,
+            renewable: true,
+            issued_at: now,
+            expires_at: now,
+            revoked_at: None,
+        }
+    }
+
+    fn token(principal: &str) -> LeaseTarget {
+        LeaseTarget::Token {
+            token_id: "a".repeat(64),
+            principal_id: principal.into(),
+            token_expires_at: 0,
+        }
+    }
+
+    /// A member acts only on the token leases its own logins created; a
+    /// platform administrator or superuser on any lease in the tenant.
+    #[test]
+    fn only_the_owner_or_an_administrator_may_act_on_a_lease() {
+        let alice = identity("alice", &["default"], false);
+        let admin = identity("ops", &[&auth::admin_policy_name()], false);
+        let superuser = identity("root", &[], true);
+
+        let alices = lease(token("alice"));
+        assert!(may_act_on(&alice, &alices));
+        assert!(!may_act_on(&alice, &lease(token("bob"))));
+        assert!(may_act_on(&admin, &alices));
+        assert!(may_act_on(&superuser, &alices));
+
+        // No recorded owner: administrators only.
+        let unowned = lease(token(""));
+        assert!(!may_act_on(&identity("", &[], false), &unowned));
+        assert!(may_act_on(&admin, &unowned));
+        let dynamic = lease(LeaseTarget::DynamicSecret {
+            path: "db/creds".into(),
+            role: "ro".into(),
+        });
+        assert!(!may_act_on(&alice, &dynamic));
+        assert!(may_act_on(&admin, &dynamic));
+    }
 }

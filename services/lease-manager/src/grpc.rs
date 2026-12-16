@@ -13,6 +13,7 @@ use uuid::Uuid;
 use crate::identity_client::IdentityClient;
 use crate::store::{
     revoke_lease_and_token, LeaseId, LeaseRecord, LeaseState, LeaseStoreBackend, RevokeError,
+    StoreError,
 };
 
 use proto::lease_service_server::LeaseService;
@@ -24,6 +25,19 @@ use proto::{
 
 pub mod proto {
     tonic::include_proto!("wslvault.lease.v1");
+}
+
+/// A database outage is UNAVAILABLE, never NOT_FOUND, which a caller would
+/// read as "already gone".
+impl From<StoreError> for Status {
+    fn from(e: StoreError) -> Self {
+        match e {
+            StoreError::NotFound => Status::not_found("lease not found"),
+            StoreError::Rejected(m) => Status::failed_precondition(m),
+            StoreError::Unavailable(m) => Status::unavailable(m),
+            StoreError::Internal(m) => Status::internal(m),
+        }
+    }
 }
 
 /// Concrete gRPC service handler.
@@ -106,10 +120,7 @@ impl LeaseService for LeaseServiceImpl {
         };
         let expires_at = record.expires_at.to_rfc3339();
 
-        self.store
-            .insert_lease(record)
-            .await
-            .map_err(Status::internal)?;
+        self.store.insert_lease(record).await?;
 
         Ok(Response::new(CreateLeaseResponse {
             lease_id: id.to_string(),
@@ -133,7 +144,7 @@ impl LeaseService for LeaseServiceImpl {
         let record = self
             .store
             .get_lease(&lease_id)
-            .await
+            .await?
             .ok_or_else(|| Status::not_found(format!("lease not found: {}", lease_id)))?;
 
         // Compute derived fields before consuming the record by field-moving.
@@ -173,8 +184,7 @@ impl LeaseService for LeaseServiceImpl {
         let updated = self
             .store
             .renew_lease(&lease_id, req.increment_seconds)
-            .await
-            .map_err(Status::failed_precondition)?;
+            .await?;
 
         let response = RenewLeaseResponse {
             lease_id: updated.id.to_string(),
@@ -199,15 +209,14 @@ impl LeaseService for LeaseServiceImpl {
         let record = self
             .store
             .get_lease(&lease_id)
-            .await
+            .await?
             .ok_or_else(|| Status::not_found(format!("lease not found: {lease_id}")))?;
 
         revoke_lease_and_token(self.store.as_ref(), self.identity.as_ref(), &record)
             .await
             .map_err(|e| match e {
                 RevokeError::IdentityUnavailable(e) => Status::unavailable(e),
-                RevokeError::NotFound => Status::not_found(format!("lease not found: {lease_id}")),
-                RevokeError::Internal(e) => Status::internal(e),
+                RevokeError::Store(e) => e.into(),
             })?;
 
         Ok(Response::new(RevokeLeaseResponse {}))
@@ -230,7 +239,7 @@ impl LeaseService for LeaseServiceImpl {
             Some(req.state_filter.as_str())
         };
 
-        let records = self.store.list_leases(&req.tenant_id, state_filter).await;
+        let records = self.store.list_leases(&req.tenant_id, state_filter).await?;
 
         let leases: Vec<LeaseInfo> = records
             .into_iter()

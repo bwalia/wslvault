@@ -99,6 +99,19 @@ impl LeaseRecord {
             .unwrap_or_else(|_| self.target_type.clone())
     }
 
+    /// The principal whose login created this lease. Only token leases record
+    /// one, and not rows written before `principal_id` existed.
+    pub fn owner(&self) -> Option<String> {
+        match serde_json::from_str(&self.target_data).ok()? {
+            wslvault_core::types::lease::LeaseTarget::Token { principal_id, .. }
+                if !principal_id.is_empty() =>
+            {
+                Some(principal_id)
+            }
+            _ => None,
+        }
+    }
+
     /// Token-lease revocation payload: (token_hash, principal_id, expires_at unix).
     pub fn token_revocation(&self) -> Option<(String, String, i64)> {
         if self.target_type != "token" {
@@ -124,14 +137,41 @@ impl LeaseRecord {
     }
 }
 
+/// Why a store call failed.
+///
+/// Typed so that handlers can tell a missing lease from a failing database: a
+/// client reads 404 on revoke as "already gone", so an outage must never look
+/// like one.
+#[derive(Debug)]
+pub enum StoreError {
+    NotFound,
+    /// The lease exists, but the operation does not apply to it (not active,
+    /// not renewable).
+    Rejected(String),
+    /// The database failed; nothing is known about the lease. Retry later.
+    Unavailable(String),
+    /// A lease could not be converted to or from its stored form.
+    Internal(String),
+}
+
+impl std::fmt::Display for StoreError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            StoreError::NotFound => f.write_str("lease not found"),
+            StoreError::Rejected(m) | StoreError::Unavailable(m) | StoreError::Internal(m) => {
+                f.write_str(m)
+            }
+        }
+    }
+}
+
 /// Why a lease could not be revoked.
 #[derive(Debug)]
 pub enum RevokeError {
     /// The lease backs a token, and identity-service could not be told to
     /// revoke it.
     IdentityUnavailable(String),
-    NotFound,
-    Internal(String),
+    Store(StoreError),
 }
 
 /// Revoke a lease, revoking the token it backs (if any) first.
@@ -159,13 +199,10 @@ pub async fn revoke_lease_and_token(
             .await
             .map_err(RevokeError::IdentityUnavailable)?;
     }
-    store.revoke_lease(&record.id).await.map_err(|e| {
-        if e.contains("not found") {
-            RevokeError::NotFound
-        } else {
-            RevokeError::Internal(e)
-        }
-    })
+    store
+        .revoke_lease(&record.id)
+        .await
+        .map_err(RevokeError::Store)
 }
 
 // ---------------------------------------------------------------------------
@@ -177,37 +214,35 @@ pub async fn revoke_lease_and_token(
 #[async_trait]
 pub trait LeaseStoreBackend: Send + Sync {
     /// Insert a new lease, returning its assigned `LeaseId`.
-    async fn insert_lease(&self, record: LeaseRecord) -> Result<LeaseId, String>;
+    async fn insert_lease(&self, record: LeaseRecord) -> Result<LeaseId, StoreError>;
 
-    /// Retrieve a lease by ID.  Returns `None` when the lease does not exist.
-    async fn get_lease(&self, lease_id: &LeaseId) -> Option<LeaseRecord>;
+    /// Retrieve a lease by ID. `Ok(None)` only when it does not exist.
+    async fn get_lease(&self, lease_id: &LeaseId) -> Result<Option<LeaseRecord>, StoreError>;
 
-    /// Renew a lease, extending its expiry by `increment_secs`.
-    ///
-    /// Returns the updated record on success, or an error string describing
-    /// why the renewal was rejected.
+    /// Renew a lease, extending its expiry by `increment_secs`, and return the
+    /// updated record.
     async fn renew_lease(
         &self,
         lease_id: &LeaseId,
         increment_secs: i64,
-    ) -> Result<LeaseRecord, String>;
+    ) -> Result<LeaseRecord, StoreError>;
 
     /// Transition a lease to the Revoked state.
-    async fn revoke_lease(&self, lease_id: &LeaseId) -> Result<(), String>;
+    async fn revoke_lease(&self, lease_id: &LeaseId) -> Result<(), StoreError>;
 
     /// List all leases for a tenant, optionally filtered by state string.
-    async fn list_leases(&self, tenant_id: &str, state_filter: Option<&str>) -> Vec<LeaseRecord>;
-
-    /// Sweep active leases whose wall-clock expiry has passed, transitioning
-    /// them to Expired.  Returns the IDs of all leases that were expired.
-    async fn expire_stale_leases(&self) -> Vec<LeaseId>;
+    async fn list_leases(
+        &self,
+        tenant_id: &str,
+        state_filter: Option<&str>,
+    ) -> Result<Vec<LeaseRecord>, StoreError>;
 
     /// Active leases whose `expires_at` has passed, without mutating them.
     /// Used so token-lease identity callbacks can fail closed and retry.
-    async fn list_stale_active_leases(&self) -> Vec<LeaseRecord>;
+    async fn list_stale_active_leases(&self) -> Result<Vec<LeaseRecord>, StoreError>;
 
     /// Transition an active lease to Expired.
-    async fn mark_expired(&self, lease_id: &LeaseId) -> Result<(), String>;
+    async fn mark_expired(&self, lease_id: &LeaseId) -> Result<(), StoreError>;
 }
 
 // ---------------------------------------------------------------------------
@@ -242,34 +277,38 @@ impl Default for InMemoryLeaseStore {
 
 #[async_trait]
 impl LeaseStoreBackend for InMemoryLeaseStore {
-    async fn insert_lease(&self, record: LeaseRecord) -> Result<LeaseId, String> {
+    async fn insert_lease(&self, record: LeaseRecord) -> Result<LeaseId, StoreError> {
         let id = record.id.clone();
         let mut guard = self.inner.write().await;
         guard.insert(id.clone(), record);
         Ok(id)
     }
 
-    async fn get_lease(&self, lease_id: &LeaseId) -> Option<LeaseRecord> {
+    async fn get_lease(&self, lease_id: &LeaseId) -> Result<Option<LeaseRecord>, StoreError> {
         let guard = self.inner.read().await;
-        guard.get(lease_id).cloned()
+        Ok(guard.get(lease_id).cloned())
     }
 
     async fn renew_lease(
         &self,
         lease_id: &LeaseId,
         increment_secs: i64,
-    ) -> Result<LeaseRecord, String> {
+    ) -> Result<LeaseRecord, StoreError> {
         let mut guard = self.inner.write().await;
-        let record = guard
-            .get_mut(lease_id)
-            .ok_or_else(|| format!("lease not found: {}", lease_id))?;
+        let record = guard.get_mut(lease_id).ok_or(StoreError::NotFound)?;
 
         if record.state != LeaseState::Active {
-            return Err(format!("lease {} is not active", lease_id));
+            return Err(StoreError::Rejected(format!(
+                "lease {} is not active",
+                lease_id
+            )));
         }
 
         if !record.renewable {
-            return Err(format!("lease {} is not renewable", lease_id));
+            return Err(StoreError::Rejected(format!(
+                "lease {} is not renewable",
+                lease_id
+            )));
         }
 
         let max_expires_at = record.issued_at + chrono::Duration::seconds(record.max_ttl_seconds);
@@ -283,20 +322,22 @@ impl LeaseStoreBackend for InMemoryLeaseStore {
         Ok(record.clone())
     }
 
-    async fn revoke_lease(&self, lease_id: &LeaseId) -> Result<(), String> {
+    async fn revoke_lease(&self, lease_id: &LeaseId) -> Result<(), StoreError> {
         let mut guard = self.inner.write().await;
-        let record = guard
-            .get_mut(lease_id)
-            .ok_or_else(|| format!("lease not found: {}", lease_id))?;
+        let record = guard.get_mut(lease_id).ok_or(StoreError::NotFound)?;
 
         record.state = LeaseState::Revoked;
         record.revoked_at = Some(Utc::now());
         Ok(())
     }
 
-    async fn list_leases(&self, tenant_id: &str, state_filter: Option<&str>) -> Vec<LeaseRecord> {
+    async fn list_leases(
+        &self,
+        tenant_id: &str,
+        state_filter: Option<&str>,
+    ) -> Result<Vec<LeaseRecord>, StoreError> {
         let guard = self.inner.read().await;
-        guard
+        Ok(guard
             .values()
             .filter(|r| r.tenant_id == tenant_id)
             .filter(|r| {
@@ -306,39 +347,22 @@ impl LeaseStoreBackend for InMemoryLeaseStore {
                     .unwrap_or(true)
             })
             .cloned()
-            .collect()
+            .collect())
     }
 
-    async fn expire_stale_leases(&self) -> Vec<LeaseId> {
-        let now = Utc::now();
-        let mut guard = self.inner.write().await;
-        let mut expired_ids = Vec::new();
-
-        for record in guard.values_mut() {
-            if record.state == LeaseState::Active && record.expires_at <= now {
-                record.state = LeaseState::Expired;
-                expired_ids.push(record.id.clone());
-            }
-        }
-
-        expired_ids
-    }
-
-    async fn list_stale_active_leases(&self) -> Vec<LeaseRecord> {
+    async fn list_stale_active_leases(&self) -> Result<Vec<LeaseRecord>, StoreError> {
         let now = Utc::now();
         let guard = self.inner.read().await;
-        guard
+        Ok(guard
             .values()
             .filter(|r| r.state == LeaseState::Active && r.expires_at <= now)
             .cloned()
-            .collect()
+            .collect())
     }
 
-    async fn mark_expired(&self, lease_id: &LeaseId) -> Result<(), String> {
+    async fn mark_expired(&self, lease_id: &LeaseId) -> Result<(), StoreError> {
         let mut guard = self.inner.write().await;
-        let record = guard
-            .get_mut(lease_id)
-            .ok_or_else(|| format!("lease not found: {}", lease_id))?;
+        let record = guard.get_mut(lease_id).ok_or(StoreError::NotFound)?;
         if record.state == LeaseState::Active {
             record.state = LeaseState::Expired;
         }
