@@ -374,8 +374,12 @@ impl KekStore {
         if stored > 0 && kek_count == 0 {
             return Err(VaultError::Internal {
                 reason: format!(
-                    "none of the {stored} stored tenant KEKs unwraps under this root key; \
-                     the root key (VAULT_ROOT_KEY or the unsealed key) is wrong"
+                    "none of the {stored} loadable tenant KEKs in system.key_descriptors \
+                     unwraps under this root key. Either the root key (VAULT_ROOT_KEY or \
+                     the unsealed key) is wrong for this database, or every KEK here was \
+                     wrapped under another key (e.g. a database cloned from another \
+                     environment). In the second case, set those rows' state to \
+                     'retired'; their tenants' data stays unreadable either way"
                 ),
             });
         }
