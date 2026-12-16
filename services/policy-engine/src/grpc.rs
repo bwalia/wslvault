@@ -182,6 +182,12 @@ impl PolicyService for PolicyServiceImpl {
         }
 
         let compiled_guard = self.compiled.read().await;
+        // A NotReady pod still answers on connections callers already hold,
+        // so refuse here too; every caller fails closed on UNAVAILABLE.
+        if !compiled_guard.is_fresh() {
+            warn!("policy snapshot is stale; refusing to authorize");
+            return Err(Status::unavailable("policy snapshot is stale"));
+        }
         // req.tenant_id was previously validated as non-empty and then never
         // used, which is what let policy names collide across tenants.
         let decision = evaluator::evaluate(

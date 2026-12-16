@@ -8,6 +8,7 @@
 //! | Method   | Path                       | Description                         |
 //! |----------|----------------------------|-------------------------------------|
 //! | GET      | /health                    | Liveness probe                      |
+//! | GET      | /ready                     | Readiness: 503 while snapshot stale |
 //! | GET      | /v1/policies               | List all policies for a tenant      |
 //! | POST     | /v1/policies               | Create / replace a policy           |
 //! | GET      | /v1/policies/:name         | Get a single policy by name         |
@@ -240,6 +241,24 @@ async fn health_handler() -> impl IntoResponse {
     )
 }
 
+/// Readiness: 503 while the policy snapshot is stale (the store has not been
+/// read successfully for a while) or was never compiled. Liveness stays on
+/// `/health`, so a database outage takes pods out of the Service without
+/// restarting them.
+async fn ready_handler(State(state): State<AppState>) -> impl IntoResponse {
+    if state.compiled.read().await.is_fresh() {
+        (
+            StatusCode::OK,
+            Json(serde_json::json!({ "status": "ready" })),
+        )
+    } else {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({ "status": "stale" })),
+        )
+    }
+}
+
 /// A store failure as a response. A missing policy is `Ok(None)`, so an error
 /// means the store could not answer, which is not the caller's fault.
 fn store_unavailable(err: wslvault_core::error::VaultError) -> axum::response::Response {
@@ -388,6 +407,14 @@ async fn authorize(
     };
 
     let compiled = state.compiled.read().await;
+    if !compiled.is_fresh() {
+        tracing::warn!("policy snapshot is stale; refusing to authorize");
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({ "message": "policy snapshot is stale" })),
+        )
+            .into_response();
+    }
     let action = body.action.clone();
     let resource = body.resource.clone();
 
@@ -461,6 +488,7 @@ pub fn api_router(state: AppState) -> Router {
 
     Router::new()
         .route("/health", get(health_handler))
+        .route("/ready", get(ready_handler))
         .merge(policy_routes)
         .layer(cors)
         .with_state(state)
@@ -741,6 +769,50 @@ mod tests {
         assert_eq!(
             call(&s, "GET", "/v1/policies", None, None).await,
             StatusCode::UNAUTHORIZED
+        );
+    }
+
+    // --- a stale snapshot -------------------------------------------------
+
+    /// A snapshot that was never compiled, or whose store has been unreadable
+    /// for too long, is not served: authorize answers 503 (every caller fails
+    /// closed on it) and readiness takes the pod out of the Service.
+    #[tokio::test]
+    async fn a_stale_snapshot_is_not_served() {
+        let state = state();
+        let member = token(&["default"], false);
+        let ask = serde_json::json!({
+            "principal_id": "someone",
+            "policies": ["default"],
+            "action": "read",
+            "resource": "secret/a"
+        });
+        let authorize = || {
+            call(
+                &state,
+                "POST",
+                "/v1/policies/authorize",
+                Some(&member),
+                Some(ask.clone()),
+            )
+        };
+
+        assert_eq!(authorize().await, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            call(&state, "GET", "/ready", None, None).await,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(
+            call(&state, "GET", "/health", None, None).await,
+            StatusCode::OK
+        );
+
+        state.compiled.write().await.fresh_until =
+            Some(std::time::Instant::now() + std::time::Duration::from_secs(60));
+        assert_eq!(authorize().await, StatusCode::OK);
+        assert_eq!(
+            call(&state, "GET", "/ready", None, None).await,
+            StatusCode::OK
         );
     }
 }

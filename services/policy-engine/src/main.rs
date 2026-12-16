@@ -38,6 +38,7 @@ pub mod proto {
 
 use evaluator::CompiledPolicies;
 use grpc::PolicyServiceImpl;
+use model::PolicyDocument;
 use pg_store::PgPolicyBackend;
 use proto::policy_service_server::PolicyServiceServer;
 use store::{PolicyStore, PolicyStoreBackend};
@@ -117,20 +118,17 @@ async fn run_compilation_task(
     loop {
         ticker.tick().await;
 
-        // A failed read keeps the snapshot already serving. Rebuilding it from
-        // an empty result (what this did) silently dropped every grant.
+        // A failed read keeps the snapshot already serving, until it goes
+        // stale (see `max_snapshot_age`). Rebuilding it from an empty result
+        // (what this once did) silently dropped every grant.
         let all_docs = match store.get_all().await {
             Ok(docs) => docs,
             Err(e) => {
-                warn!(error = %e, "policy store unreadable; keeping the previous snapshot");
+                warn!(error = %e, "policy store unreadable; keeping the previous snapshot until it goes stale");
                 continue;
             }
         };
-        let mut new_snapshot = CompiledPolicies::new();
-
-        for (tenant_id, doc) in all_docs {
-            new_snapshot.upsert(tenant_id, doc.name.clone(), doc.rules);
-        }
+        let new_snapshot = compile(all_docs, max_snapshot_age(interval));
 
         {
             let mut guard = compiled.write().await;
@@ -139,6 +137,23 @@ async fn run_compilation_task(
 
         info!("policy compilation snapshot refreshed");
     }
+}
+
+/// How long a snapshot may be served without a successful re-read of the
+/// store. After that, Authorize answers UNAVAILABLE and `/ready` 503, so
+/// callers fail closed and the Service stops routing here.
+fn max_snapshot_age(interval: Duration) -> Duration {
+    interval * 6
+}
+
+/// A snapshot of every stored policy, servable for `max_age` from now.
+fn compile(docs: Vec<(String, PolicyDocument)>, max_age: Duration) -> CompiledPolicies {
+    let mut snapshot = CompiledPolicies::new();
+    for (tenant_id, doc) in docs {
+        snapshot.upsert(tenant_id, doc.name, doc.rules);
+    }
+    snapshot.fresh_until = Some(std::time::Instant::now() + max_age);
+    snapshot
 }
 
 // ---------------------------------------------------------------------------
@@ -210,26 +225,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         };
 
-    let compiled = Arc::new(RwLock::new(CompiledPolicies::new()));
-
     // Perform an initial synchronous compilation so the first request is not
-    // served against an empty snapshot.
-    {
-        let all_docs = store.get_all().await.unwrap_or_else(|e| {
-            error!(error = %e, "policy store unreadable at startup; serving no policies until the next compile");
-            Vec::new()
-        });
-        let mut snapshot = compiled.write().await;
-        for (tenant_id, doc) in all_docs {
-            snapshot.upsert(tenant_id, doc.name.clone(), doc.rules);
+    // served against an empty snapshot. If the store can't be read, the
+    // snapshot stays unservable (not ready) until a compile succeeds.
+    let interval = Duration::from_secs(config.compile_interval_secs);
+    let initial = match store.get_all().await {
+        Ok(all_docs) => compile(all_docs, max_snapshot_age(interval)),
+        Err(e) => {
+            error!(error = %e, "policy store unreadable at startup; not ready until the next compile");
+            CompiledPolicies::new()
         }
-    }
+    };
+    let compiled = Arc::new(RwLock::new(initial));
 
     // --- Spawn background compilation task ---
     {
         let store_clone = Arc::clone(&store);
         let compiled_clone = Arc::clone(&compiled);
-        let interval = Duration::from_secs(config.compile_interval_secs);
         tokio::spawn(async move {
             run_compilation_task(store_clone, compiled_clone, interval).await;
         });
