@@ -34,10 +34,10 @@
  * cannot apply it twice:
  * - GET and DELETE: on network failures, timeouts and 408, 429, 500, 502, 503,
  *   504.
- * - POST: only when it was never sent (Node reported that the connection could
- *   not be made), or when it was answered 429.
+ * - POST and PUT: only when it was never sent (Node reported that the
+ *   connection could not be made), or when it was answered 429.
  *
- * A POST that timed out or got a 5xx is not retried: the server may have
+ * A POST or PUT that timed out or got a 5xx is not retried: the server may have
  * applied it, and a second secret write adds a second version. Retries use
  * exponential backoff starting at 100 ms and capped at 10 s. A 429's
  * `Retry-After` (in seconds) replaces the backoff; one longer than 10 s is not
@@ -248,7 +248,10 @@ class SecretsSection extends BaseSection {
     return this._get<ListResponse>("/v1/secret/list", { prefix });
   }
 
-  /** Read the rotation schedule of the secret at *path*. */
+  /**
+   * Read the rotation schedule of the secret at *path*. A schedule belongs to
+   * the region it was set in: another region shows none.
+   */
   async getRotationSchedule(path: string): Promise<RotationSchedule> {
     return this._get<RotationSchedule>(`/v1/secret/rotation-schedule/${encodePath(path)}`);
   }
@@ -258,6 +261,8 @@ class SecretsSection extends BaseSection {
    * to 10 years). Once it is due, the vault POSTs a reminder to *webhookUrl*,
    * which must be https on a public host. A shorter interval brings a pending
    * reminder forward; a longer one takes effect from the next confirmed rotation.
+   * The schedule belongs to the region it is set in: only that region reminds,
+   * and it is not replicated.
    */
   async setRotationSchedule(
     path: string,

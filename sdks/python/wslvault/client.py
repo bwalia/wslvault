@@ -190,7 +190,10 @@ class _SecretsSection(_BaseSection):
         )
 
     async def get_rotation_schedule(self, path: str) -> RotationSchedule:
-        """Read the rotation schedule of the secret at *path*."""
+        """Read the rotation schedule of the secret at *path*.
+
+        A schedule belongs to the region it was set in: another region shows none.
+        """
         data = await self._get(f"/v1/secret/rotation-schedule/{_path(path)}")
         return RotationSchedule.model_validate(data)
 
@@ -202,7 +205,9 @@ class _SecretsSection(_BaseSection):
         The interval is 1 hour to 10 years. Once the secret is due, the vault
         POSTs a reminder to *webhook_url*, which must be https on a public
         host. A shorter interval brings a pending reminder forward; a longer
-        one takes effect from the next confirmed rotation.
+        one takes effect from the next confirmed rotation. The schedule belongs
+        to the region it is set in: only that region reminds, and it is not
+        replicated.
         """
         data = await self._client._request(
             "PUT",

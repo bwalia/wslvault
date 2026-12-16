@@ -31,10 +31,10 @@
 //
 //   - GET and DELETE: on network failures, timeouts and 408, 429, 500, 502,
 //     503, 504.
-//   - POST: only when it was never sent (the connection could not be made), or
-//     when it was answered 429.
+//   - POST and PUT: only when it was never sent (the connection could not be
+//     made), or when it was answered 429.
 //
-// A POST that timed out or got a 5xx is not retried: the server may have
+// A POST or PUT that timed out or got a 5xx is not retried: the server may have
 // applied it, and a second secret write adds a second version. Retries use
 // exponential backoff starting at 100 ms, doubling each attempt, capped at
 // 10 s. A 429's Retry-After (in seconds) replaces the backoff; one longer than

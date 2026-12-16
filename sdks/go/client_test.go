@@ -503,6 +503,11 @@ func TestSecretsRotationSchedule(t *testing.T) {
 		t.Errorf("cleared = %+v", cleared)
 	}
 
+	// Not whole seconds: refused, never sent truncated.
+	if _, err := client.Secrets.SetRotationSchedule(ctx, "app/db?pass", time.Hour+time.Millisecond, "https://hooks.example.com/r"); err == nil {
+		t.Error("an interval that is not whole seconds was accepted")
+	}
+
 	const url = "/v1/secret/rotation-schedule/app/db%3Fpass"
 	want := []call{
 		{"PUT", url, map[string]interface{}{"interval_seconds": float64(7776000), "webhook_url": "https://hooks.example.com/r"}},

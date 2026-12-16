@@ -359,6 +359,30 @@ interface RotationSchedule {
 const UNIT_SECONDS = { hours: 3600, days: 86_400 } as const
 type IntervalUnit = keyof typeof UNIT_SECONDS
 
+/** The interval the server accepts: 1 hour to 10 years. */
+const MIN_INTERVAL_SECONDS = 3600
+const MAX_INTERVAL_SECONDS = 10 * 365 * 86_400
+
+/** Why the server would refuse this schedule, or '' if it would not (as far as a browser can tell). */
+function scheduleProblem(seconds: number, webhook: string): string {
+  if (
+    !Number.isInteger(seconds) ||
+    seconds < MIN_INTERVAL_SECONDS ||
+    seconds > MAX_INTERVAL_SECONDS
+  ) {
+    return 'The interval must be a whole number of hours or days, from 1 hour to 10 years.'
+  }
+  let url: URL
+  try {
+    url = new URL(webhook)
+  } catch {
+    return 'The webhook must be a URL.'
+  }
+  if (url.protocol !== 'https:') return 'The webhook must use https.'
+  if (url.username || url.password) return 'The webhook must not carry a user name or password.'
+  return ''
+}
+
 /** The interval in its largest whole unit, e.g. "90 days". */
 function formatInterval(seconds: number): string {
   const [n, unit] =
@@ -379,17 +403,22 @@ function RotationSchedulePanel({ path }: { path: string }) {
   const [editing, setEditing] = useState(false)
   const [amount, setAmount] = useState('90')
   const [unit, setUnit] = useState<IntervalUnit>('days')
+  // The stored interval, kept exactly until the amount or unit is changed:
+  // one set through the API need not be a whole number of hours.
+  const [keptSeconds, setKeptSeconds] = useState<number | null>(null)
   const [webhook, setWebhook] = useState('')
+  const [clearOpen, setClearOpen] = useState(false)
   const save = useAsyncAction()
   const clear = useAsyncAction()
 
   const startEditing = useCallback(() => {
-    const seconds = data?.interval_seconds
+    const seconds = data?.interval_seconds ?? null
     if (seconds) {
       const inDays = seconds % UNIT_SECONDS.days === 0
       setUnit(inDays ? 'days' : 'hours')
       setAmount(String(Math.round(seconds / UNIT_SECONDS[inDays ? 'days' : 'hours'])))
     }
+    setKeptSeconds(seconds)
     setWebhook(data?.webhook_url ?? '')
     save.clearError()
     setEditing(true)
@@ -410,18 +439,21 @@ function RotationSchedulePanel({ path }: { path: string }) {
   const onSave = useCallback(() => {
     void save.run(
       async () => {
-        const n = Number(amount)
-        if (!Number.isInteger(n) || n < 1) {
-          throw new Error('The interval must be a whole number of hours or days.')
-        }
-        await apply('PUT', { interval_seconds: n * UNIT_SECONDS[unit], webhook_url: webhook.trim() })
+        const seconds = keptSeconds ?? Number(amount) * UNIT_SECONDS[unit]
+        const webhookUrl = webhook.trim()
+        const problem = scheduleProblem(seconds, webhookUrl)
+        if (problem) throw new Error(problem)
+        await apply('PUT', { interval_seconds: seconds, webhook_url: webhookUrl })
       },
       { fallback: 'Could not set the rotation schedule', onSuccess: () => setEditing(false) },
     )
-  }, [save, amount, unit, webhook, apply])
+  }, [save, keptSeconds, amount, unit, webhook, apply])
 
   const onClear = useCallback(() => {
-    void clear.run(() => apply('DELETE'), { fallback: 'Could not clear the rotation schedule' })
+    void clear.run(() => apply('DELETE'), {
+      fallback: 'Could not clear the rotation schedule',
+      onSuccess: () => setClearOpen(false),
+    })
   }, [clear, apply])
 
   let body: React.ReactNode
@@ -491,13 +523,19 @@ function RotationSchedulePanel({ path }: { path: string }) {
                   min={1}
                   step={1}
                   value={amount}
-                  onChange={e => setAmount(e.target.value)}
+                  onChange={e => {
+                    setAmount(e.target.value)
+                    setKeptSeconds(null)
+                  }}
                 />
               </div>
               <select
                 aria-label="Interval unit"
                 value={unit}
-                onChange={e => setUnit(e.target.value as IntervalUnit)}
+                onChange={e => {
+                  setUnit(e.target.value as IntervalUnit)
+                  setKeptSeconds(null)
+                }}
                 className="px-3 py-2.5 text-sm rounded-lg border border-line-strong bg-surface text-ink focus:outline-none focus:ring-2 focus:ring-primary-500/40 focus:border-primary-500"
               >
                 <option value="hours">hours</option>
@@ -518,7 +556,7 @@ function RotationSchedulePanel({ path }: { path: string }) {
               placeholder="https://hooks.example.com/rotate"
               value={webhook}
               onChange={e => setWebhook(e.target.value)}
-              hint="HTTPS on a public address. The vault POSTs here when the secret is due."
+              hint="HTTPS on a public address. The vault POSTs here when the secret is due. The schedule belongs to this region: another region neither shows it nor sends its reminders."
             />
             <ErrorBanner message={save.error} onDismiss={save.clearError} />
             <div className="flex items-center gap-2">
@@ -536,13 +574,25 @@ function RotationSchedulePanel({ path }: { path: string }) {
               {data.interval_seconds !== null ? 'Change schedule' : 'Set schedule'}
             </Button>
             {data.interval_seconds !== null && (
-              <Button size="sm" variant="ghost" loading={clear.pending} onClick={onClear}>
+              <Button size="sm" variant="ghost" onClick={() => setClearOpen(true)}>
                 Clear schedule
               </Button>
             )}
           </div>
         )}
-        <ErrorBanner message={clear.error} onDismiss={clear.clearError} />
+        <ConfirmModal
+          open={clearOpen}
+          onClose={() => {
+            setClearOpen(false)
+            clear.clearError()
+          }}
+          onConfirm={onClear}
+          title="Clear rotation schedule"
+          description={`Stop rotation reminders for "${path}"? Its interval and webhook URL are discarded.`}
+          confirmLabel="Clear schedule"
+          loading={clear.pending}
+          error={clear.error}
+        />
       </>
     )
   }

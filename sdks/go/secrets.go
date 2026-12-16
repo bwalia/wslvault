@@ -88,7 +88,8 @@ func (s *SecretsClient) List(ctx context.Context, prefix string) (*ListResponse,
 	return &out, nil
 }
 
-// GetRotationSchedule reads the rotation schedule of the secret at path.
+// GetRotationSchedule reads the rotation schedule of the secret at path. A
+// schedule belongs to the region it was set in: another region shows none.
 func (s *SecretsClient) GetRotationSchedule(ctx context.Context, path string) (*RotationSchedule, error) {
 	return s.rotationSchedule(ctx, "GET", path, nil)
 }
@@ -97,8 +98,12 @@ func (s *SecretsClient) GetRotationSchedule(ctx context.Context, path string) (*
 // interval (1 hour to 10 years, whole seconds): once it is due, the vault
 // POSTs a reminder to webhookURL, which must be https on a public host. A
 // shorter interval brings a pending reminder forward; a longer one takes
-// effect from the next confirmed rotation.
+// effect from the next confirmed rotation. The schedule belongs to the region
+// it is set in: only that region reminds, and it is not replicated.
 func (s *SecretsClient) SetRotationSchedule(ctx context.Context, path string, interval time.Duration, webhookURL string) (*RotationSchedule, error) {
+	if interval%time.Second != 0 {
+		return nil, fmt.Errorf("wslvault: rotation interval %s is not a whole number of seconds", interval)
+	}
 	body := map[string]interface{}{
 		"interval_seconds": int64(interval / time.Second),
 		"webhook_url":      webhookURL,
