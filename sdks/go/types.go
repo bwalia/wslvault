@@ -33,6 +33,20 @@ type SecretDeleteRequest struct {
 	Versions []int `json:"versions"`
 }
 
+// RotationSchedule is a secret's rotation schedule, as every
+// /v1/secret/rotation-schedule call answers it. IntervalSeconds, WebhookURL and
+// NextRotationAt are nil while no schedule is set.
+type RotationSchedule struct {
+	Path string `json:"path"`
+	// SecretType is ROTATION_REQUIRED while a schedule is set.
+	SecretType      string  `json:"secret_type"`
+	IntervalSeconds *int64  `json:"interval_seconds"`
+	WebhookURL      *string `json:"webhook_url"`
+	// NextRotationAt is the RFC-3339 time the reminder is due.
+	NextRotationAt *string `json:"next_rotation_at"`
+	LastRotatedAt  *string `json:"last_rotated_at"`
+}
+
 // ---------------------------------------------------------------------------
 // Policy types
 // ---------------------------------------------------------------------------

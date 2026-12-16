@@ -1,4 +1,5 @@
-//! Secret command handler — read, write, delete, destroy, and list secrets.
+//! Secret command handler — read, write, delete, destroy and list secrets, and
+//! manage their rotation schedules.
 
 use crate::commands::CommandContext;
 use crate::mcp::McpClient;
@@ -57,6 +58,35 @@ pub enum SecretCommands {
         /// Path prefix
         #[arg(default_value = "")]
         prefix: String,
+    },
+    /// Show, set or clear a secret's rotation schedule
+    #[command(subcommand)]
+    RotationSchedule(RotationScheduleCommands),
+}
+
+#[derive(Subcommand)]
+pub enum RotationScheduleCommands {
+    /// Show the schedule
+    Get {
+        /// Secret path
+        path: String,
+    },
+    /// Make the secret due for rotation every interval; once it is due, the
+    /// vault POSTs a reminder to the webhook
+    Set {
+        /// Secret path
+        path: String,
+        /// Rotation interval in seconds, 3600 (1 hour) to 315360000 (10 years)
+        #[arg(long)]
+        interval_seconds: u64,
+        /// HTTPS URL on a public host that receives the reminder
+        #[arg(long)]
+        webhook: String,
+    },
+    /// Remove the schedule
+    Clear {
+        /// Secret path
+        path: String,
     },
 }
 
@@ -136,6 +166,28 @@ pub async fn execute(args: SecretArgs, ctx: &CommandContext) -> anyhow::Result<(
             let resp = client.list_secrets(&prefix).await?;
             output::print_value(&resp, &ctx.format)?;
         }
+        SecretCommands::RotationSchedule(command) => match command {
+            RotationScheduleCommands::Get { path } => {
+                let resp = client.get_rotation_schedule(&path).await?;
+                output::print_value(&resp, &ctx.format)?;
+            }
+            RotationScheduleCommands::Set {
+                path,
+                interval_seconds,
+                webhook,
+            } => {
+                let resp = client
+                    .set_rotation_schedule(&path, interval_seconds, &webhook)
+                    .await?;
+                output::success(&format!("rotation schedule set at '{}'", path));
+                output::print_value(&resp, &ctx.format)?;
+            }
+            RotationScheduleCommands::Clear { path } => {
+                let resp = client.clear_rotation_schedule(&path).await?;
+                output::success(&format!("rotation schedule cleared at '{}'", path));
+                output::print_value(&resp, &ctx.format)?;
+            }
+        },
     }
     Ok(())
 }

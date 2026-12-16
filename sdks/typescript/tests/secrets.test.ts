@@ -52,6 +52,48 @@ describe("SecretsSection", () => {
     expect(JSON.parse(Buffer.from(sent, "base64").toString())).toEqual({ colour: "green" });
   });
 
+  it("sets, reads and clears a rotation schedule", async () => {
+    const path = "/v1/secret/rotation-schedule/app/db%3Fpass";
+    const scheduled = {
+      path: "app/db?pass",
+      secret_type: "ROTATION_REQUIRED",
+      interval_seconds: 7_776_000,
+      webhook_url: "https://hooks.example.com/r",
+      next_rotation_at: "2027-03-16T00:00:00Z",
+      last_rotated_at: null,
+    };
+    const cleared = {
+      ...scheduled,
+      secret_type: "STALE_TTL",
+      interval_seconds: null,
+      webhook_url: null,
+      next_rotation_at: null,
+    };
+    const { calls, restore: r } = mockFetch([
+      { method: "PUT", path, status: 200, body: scheduled },
+      { method: "GET", path, status: 200, body: scheduled },
+      { method: "DELETE", path, status: 200, body: cleared },
+    ]);
+    restore = r;
+
+    const client = new WslVaultClient({ endpoint: ENDPOINT, token: TOKEN, maxRetries: 0 });
+    expect(
+      await client.secrets.setRotationSchedule("app/db?pass", 7_776_000, "https://hooks.example.com/r"),
+    ).toEqual(scheduled);
+    expect(await client.secrets.getRotationSchedule("app/db?pass")).toEqual(scheduled);
+    expect(await client.secrets.clearRotationSchedule("app/db?pass")).toEqual(cleared);
+
+    expect(calls.map((c) => [c.method, c.url, c.body])).toEqual([
+      [
+        "PUT",
+        `${ENDPOINT}${path}`,
+        { interval_seconds: 7_776_000, webhook_url: "https://hooks.example.com/r" },
+      ],
+      ["GET", `${ENDPOINT}${path}`, undefined],
+      ["DELETE", `${ENDPOINT}${path}`, undefined],
+    ]);
+  });
+
   it("deletes secret versions", async () => {
     const { calls, restore: r } = mockFetch([
       {

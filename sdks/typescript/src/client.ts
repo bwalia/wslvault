@@ -66,6 +66,7 @@ import type {
   PolicyCreateRequest,
   PolicyListResponse,
   PolicyResponse,
+  RotationSchedule,
   SecretData,
   TenantCreateRequest,
   TenantResponse,
@@ -245,6 +246,37 @@ class SecretsSection extends BaseSection {
   /** List secret paths under *prefix*. */
   async list(prefix: string): Promise<ListResponse> {
     return this._get<ListResponse>("/v1/secret/list", { prefix });
+  }
+
+  /** Read the rotation schedule of the secret at *path*. */
+  async getRotationSchedule(path: string): Promise<RotationSchedule> {
+    return this._get<RotationSchedule>(`/v1/secret/rotation-schedule/${encodePath(path)}`);
+  }
+
+  /**
+   * Make the secret at *path* due for rotation every *intervalSeconds* (1 hour
+   * to 10 years). Once it is due, the vault POSTs a reminder to *webhookUrl*,
+   * which must be https on a public host. A shorter interval brings a pending
+   * reminder forward; a longer one takes effect from the next confirmed rotation.
+   */
+  async setRotationSchedule(
+    path: string,
+    intervalSeconds: number,
+    webhookUrl: string,
+  ): Promise<RotationSchedule> {
+    return this.client._request<RotationSchedule>(
+      "PUT",
+      `/v1/secret/rotation-schedule/${encodePath(path)}`,
+      { body: { interval_seconds: intervalSeconds, webhook_url: webhookUrl } },
+    );
+  }
+
+  /** Remove the rotation schedule of the secret at *path*; a no-op if it has none. */
+  async clearRotationSchedule(path: string): Promise<RotationSchedule> {
+    return this.client._request<RotationSchedule>(
+      "DELETE",
+      `/v1/secret/rotation-schedule/${encodePath(path)}`,
+    );
   }
 }
 

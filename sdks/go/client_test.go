@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -454,6 +455,62 @@ func TestSecretsDelete_SendsVersions(t *testing.T) {
 	}
 	if len(versions) != 3 {
 		t.Errorf("len(versions) = %d, want 3", len(versions))
+	}
+}
+
+func TestSecretsRotationSchedule(t *testing.T) {
+	type call struct {
+		method, path string
+		body         map[string]interface{}
+	}
+	var calls []call
+	_, client := newHandlerServer(t, func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]interface{}
+		json.NewDecoder(r.Body).Decode(&body) //nolint:errcheck
+		calls = append(calls, call{r.Method, r.URL.EscapedPath(), body})
+		w.WriteHeader(http.StatusOK)
+		if r.Method == "DELETE" {
+			json.NewEncoder(w).Encode(map[string]interface{}{ //nolint:errcheck
+				"path": "app/db?pass", "secret_type": "STALE_TTL", "interval_seconds": nil,
+				"webhook_url": nil, "next_rotation_at": nil, "last_rotated_at": nil,
+			})
+			return
+		}
+		json.NewEncoder(w).Encode(map[string]interface{}{ //nolint:errcheck
+			"path": "app/db?pass", "secret_type": "ROTATION_REQUIRED", "interval_seconds": 7776000,
+			"webhook_url": "https://hooks.example.com/r", "next_rotation_at": "2027-03-16T00:00:00Z",
+			"last_rotated_at": nil,
+		})
+	})
+	ctx := context.Background()
+
+	set, err := client.Secrets.SetRotationSchedule(ctx, "app/db?pass", 90*24*time.Hour, "https://hooks.example.com/r")
+	if err != nil {
+		t.Fatalf("SetRotationSchedule: %v", err)
+	}
+	if set.SecretType != "ROTATION_REQUIRED" || set.IntervalSeconds == nil || *set.IntervalSeconds != 7776000 ||
+		set.NextRotationAt == nil || *set.NextRotationAt != "2027-03-16T00:00:00Z" || set.LastRotatedAt != nil {
+		t.Errorf("set = %+v", set)
+	}
+	if _, err := client.Secrets.GetRotationSchedule(ctx, "app/db?pass"); err != nil {
+		t.Fatalf("GetRotationSchedule: %v", err)
+	}
+	cleared, err := client.Secrets.ClearRotationSchedule(ctx, "app/db?pass")
+	if err != nil {
+		t.Fatalf("ClearRotationSchedule: %v", err)
+	}
+	if cleared.IntervalSeconds != nil || cleared.WebhookURL != nil || cleared.SecretType != "STALE_TTL" {
+		t.Errorf("cleared = %+v", cleared)
+	}
+
+	const url = "/v1/secret/rotation-schedule/app/db%3Fpass"
+	want := []call{
+		{"PUT", url, map[string]interface{}{"interval_seconds": float64(7776000), "webhook_url": "https://hooks.example.com/r"}},
+		{"GET", url, nil},
+		{"DELETE", url, nil},
+	}
+	if !reflect.DeepEqual(calls, want) {
+		t.Errorf("calls = %+v\nwant    %+v", calls, want)
 	}
 }
 
