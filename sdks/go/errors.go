@@ -150,3 +150,31 @@ func (e *VaultInvalidPathError) Error() string {
 }
 
 func (e *VaultInvalidPathError) isVaultError() {}
+
+// ---------------------------------------------------------------------------
+// VaultMFARequiredError
+// ---------------------------------------------------------------------------
+
+// VaultMFARequiredError is returned by [APIKeysClient.Authenticate] and
+// [Client.LoginWithAPIKey] when the API key requires a second factor: the
+// server answered with a challenge instead of a token. Pass Challenge and a
+// code from the key's authenticator app to [Client.LoginWithMFA] within
+// ExpiresInSeconds.
+type VaultMFARequiredError struct {
+	// Challenge identifies the pending login. It is single-use, and kept out
+	// of JSON as GoString keeps it out of %#v.
+	Challenge string `json:"-"`
+	// ExpiresInSeconds is how long the challenge stays valid.
+	ExpiresInSeconds int
+}
+
+func (e *VaultMFARequiredError) Error() string {
+	return fmt.Sprintf("vault: this API key requires MFA; complete the login with an authenticator code within %d s", e.ExpiresInSeconds)
+}
+
+func (e *VaultMFARequiredError) isVaultError() {}
+
+// GoString keeps the challenge out of %#v, as Error keeps it out of %v.
+func (e *VaultMFARequiredError) GoString() string {
+	return fmt.Sprintf("&wslvault.VaultMFARequiredError{Challenge:\"<redacted>\", ExpiresInSeconds:%d}", e.ExpiresInSeconds)
+}

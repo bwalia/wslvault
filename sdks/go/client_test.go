@@ -5,9 +5,13 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1000,5 +1004,271 @@ func TestPathsAreEncodedAndDotSegmentsRefused(t *testing.T) {
 	}
 	if strings.Join(seen, "\n") != strings.Join(want, "\n") {
 		t.Fatalf("paths sent:\n%s\nwant:\n%s", strings.Join(seen, "\n"), strings.Join(want, "\n"))
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Retries only when repeating cannot apply a request twice
+// ---------------------------------------------------------------------------
+
+// countingServer answers every request with handler and counts the requests.
+func countingServer(t *testing.T, maxRetries int, timeout time.Duration, handler http.HandlerFunc) (*wslvault.Client, *atomic.Int32) {
+	t.Helper()
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		handler(w, r)
+	}))
+	t.Cleanup(srv.Close)
+	client, err := wslvault.NewClient(wslvault.Config{
+		Endpoint:   srv.URL,
+		MaxRetries: maxRetries,
+		HTTPClient: &http.Client{Timeout: timeout},
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	return client, &calls
+}
+
+func writeOK(w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]interface{}{"secret_id": "s1", "version": 2}) //nolint:errcheck
+}
+
+// The server may have applied a write it never answered: a second attempt
+// would add a second version.
+func TestClient_PostNotRetriedAfterTimeout(t *testing.T) {
+	client, calls := countingServer(t, 3, 100*time.Millisecond, func(w http.ResponseWriter, _ *http.Request) {
+		time.Sleep(300 * time.Millisecond)
+		writeOK(w)
+	})
+	_, err := client.Secrets.Put(context.Background(), "prod/db", map[string]interface{}{"k": "v"})
+	var connErr *wslvault.VaultConnectionError
+	if !errors.As(err, &connErr) {
+		t.Fatalf("expected *VaultConnectionError, got %T: %v", err, err)
+	}
+	if n := calls.Load(); n != 1 {
+		t.Errorf("a POST that timed out was sent %d times, want 1", n)
+	}
+}
+
+func TestClient_PostNotRetriedOn503(t *testing.T) {
+	client, calls := countingServer(t, 3, 5*time.Second, func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	})
+	_, err := client.Secrets.Put(context.Background(), "prod/db", map[string]interface{}{"k": "v"})
+	var apiErr *wslvault.VaultApiError
+	if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("expected a 503 *VaultApiError, got %T: %v", err, err)
+	}
+	if n := calls.Load(); n != 1 {
+		t.Errorf("a POST answered 503 was sent %d times, want 1", n)
+	}
+}
+
+func TestClient_DeleteRetriedOn503(t *testing.T) {
+	client, calls := countingServer(t, 3, 5*time.Second, func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	})
+	client.Policies.Delete(context.Background(), "p") //nolint:errcheck
+	if n := calls.Load(); n != 4 {
+		t.Errorf("a DELETE answered 503 was sent %d times, want 4", n)
+	}
+}
+
+// A 429 refused the request, so even a POST is repeated, after Retry-After.
+func TestClient_PostRetriedOn429AfterRetryAfter(t *testing.T) {
+	var first atomic.Bool
+	first.Store(true)
+	client, calls := countingServer(t, 3, 5*time.Second, func(w http.ResponseWriter, _ *http.Request) {
+		if first.Swap(false) {
+			w.Header().Set("Retry-After", "1")
+			w.WriteHeader(http.StatusTooManyRequests)
+			return
+		}
+		writeOK(w)
+	})
+	start := time.Now()
+	if _, err := client.Secrets.Put(context.Background(), "prod/db", map[string]interface{}{"k": "v"}); err != nil {
+		t.Fatalf("expected success after a 429, got %v", err)
+	}
+	if n := calls.Load(); n != 2 {
+		t.Errorf("sent %d times, want 2", n)
+	}
+	if elapsed := time.Since(start); elapsed < time.Second {
+		t.Errorf("retried after %v, before Retry-After's 1 s", elapsed)
+	}
+}
+
+// A Retry-After past the backoff cap, or too large to hold, is not waited out.
+func TestClient_429WithLongRetryAfterReturned(t *testing.T) {
+	for _, retryAfter := range []string{"60", strings.Repeat("9", 400)} {
+		client, calls := countingServer(t, 3, 5*time.Second, func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Retry-After", retryAfter)
+			w.WriteHeader(http.StatusTooManyRequests)
+		})
+		_, err := client.Secrets.Get(context.Background(), "prod/db")
+		var apiErr *wslvault.VaultApiError
+		if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusTooManyRequests {
+			t.Fatalf("Retry-After %.9s: expected a 429 *VaultApiError, got %T: %v", retryAfter, err, err)
+		}
+		if n := calls.Load(); n != 1 {
+			t.Errorf("Retry-After %.9s: sent %d times, want 1", retryAfter, n)
+		}
+	}
+}
+
+// failFirstDial fails its first round trip as a dial error, as when the
+// server's port is closed, and sends the rest.
+type failFirstDial struct{ tries atomic.Int32 }
+
+func (f *failFirstDial) RoundTrip(r *http.Request) (*http.Response, error) {
+	if f.tries.Add(1) == 1 {
+		return nil, &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("connection refused")}
+	}
+	return http.DefaultTransport.RoundTrip(r)
+}
+
+// A POST that never left the client is safe to send again.
+func TestClient_PostRetriedWhenNeverSent(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		writeOK(w)
+	}))
+	t.Cleanup(srv.Close)
+	client, _ := wslvault.NewClient(wslvault.Config{
+		Endpoint:   srv.URL,
+		MaxRetries: 3,
+		HTTPClient: &http.Client{Transport: &failFirstDial{}, Timeout: 5 * time.Second},
+	})
+	if _, err := client.Secrets.Put(context.Background(), "prod/db", map[string]interface{}{"k": "v"}); err != nil {
+		t.Fatalf("expected success after a refused connection, got %v", err)
+	}
+	if n := calls.Load(); n != 1 {
+		t.Errorf("server saw %d writes, want 1", n)
+	}
+}
+
+// hijack takes over the connection of a request whose body the server read
+// in full.
+func hijack(t *testing.T, w http.ResponseWriter, r *http.Request) *net.TCPConn {
+	io.ReadAll(r.Body) //nolint:errcheck
+	conn, _, err := w.(http.Hijacker).Hijack()
+	if err != nil {
+		t.Errorf("Hijack: %v", err)
+		return nil
+	}
+	return conn.(*net.TCPConn)
+}
+
+// A POST the server read may have been applied, however the connection failed
+// afterwards: it is not sent again.
+func TestClient_PostNotResentAfterConnectionReset(t *testing.T) {
+	client, calls := countingServer(t, 3, 5*time.Second, func(w http.ResponseWriter, r *http.Request) {
+		conn := hijack(t, w, r)
+		conn.SetLinger(0) //nolint:errcheck // Close sends a reset
+		conn.Close()
+	})
+	_, err := client.Secrets.Put(context.Background(), "prod/db", map[string]interface{}{"k": "v"})
+	var connErr *wslvault.VaultConnectionError
+	if !errors.As(err, &connErr) {
+		t.Fatalf("expected *VaultConnectionError, got %T: %v", err, err)
+	}
+	if n := calls.Load(); n != 1 {
+		t.Errorf("a POST the server read was sent %d times, want 1", n)
+	}
+}
+
+func TestClient_PostNotResentAfterTruncatedResponse(t *testing.T) {
+	client, calls := countingServer(t, 3, 5*time.Second, func(w http.ResponseWriter, r *http.Request) {
+		conn := hijack(t, w, r)
+		conn.Write([]byte("HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n")) //nolint:errcheck
+		conn.Close()
+	})
+	_, err := client.Secrets.Put(context.Background(), "prod/db", map[string]interface{}{"k": "v"})
+	var connErr *wslvault.VaultConnectionError
+	if !errors.As(err, &connErr) {
+		t.Fatalf("expected *VaultConnectionError, got %T: %v", err, err)
+	}
+	if n := calls.Load(); n != 1 {
+		t.Errorf("a POST answered with a truncated body was sent %d times, want 1", n)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// MFA login
+// ---------------------------------------------------------------------------
+
+func TestLoginWithAPIKey_MFAChallengeThenLoginWithMFA(t *testing.T) {
+	var verifyBody map[string]string
+	var lastAuth string
+	_, client := newHandlerServer(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/auth/api-key":
+			json.NewEncoder(w).Encode(map[string]interface{}{ //nolint:errcheck
+				"mfa_required": true, "challenge": "ch-1", "expires_in_seconds": 120,
+			})
+		case "/v1/auth/mfa/totp":
+			json.NewDecoder(r.Body).Decode(&verifyBody)       //nolint:errcheck
+			json.NewEncoder(w).Encode(map[string]interface{}{ //nolint:errcheck
+				"token": "jwt-after-mfa", "expires_at": "2026-01-01T00:00:00Z",
+				"tenant_id": "t1", "policies": []string{"default"},
+			})
+		default:
+			lastAuth = r.Header.Get("Authorization")
+			json.NewEncoder(w).Encode(map[string]interface{}{"data": b64JSON(map[string]interface{}{}), "version": 1}) //nolint:errcheck
+		}
+	})
+
+	_, err := client.LoginWithAPIKey(context.Background(), "wslv_raw")
+	var mfa *wslvault.VaultMFARequiredError
+	if !errors.As(err, &mfa) {
+		t.Fatalf("expected *VaultMFARequiredError, got %T: %v", err, err)
+	}
+	if mfa.Challenge != "ch-1" || mfa.ExpiresInSeconds != 120 {
+		t.Errorf("got %+v", mfa)
+	}
+	for _, verb := range []string{"%v", "%+v", "%#v"} {
+		if s := fmt.Sprintf(verb, err); strings.Contains(s, "ch-1") {
+			t.Errorf("%s of the error carries the challenge: %s", verb, s)
+		}
+	}
+	if b, _ := json.Marshal(mfa); strings.Contains(string(b), "ch-1") {
+		t.Errorf("JSON of the error carries the challenge: %s", b)
+	}
+
+	resp, err := client.LoginWithMFA(context.Background(), mfa.Challenge, "123456")
+	if err != nil {
+		t.Fatalf("LoginWithMFA: %v", err)
+	}
+	if resp.Token != "jwt-after-mfa" {
+		t.Errorf("Token = %q", resp.Token)
+	}
+	if verifyBody["challenge"] != "ch-1" || verifyBody["code"] != "123456" {
+		t.Errorf("verify body = %v", verifyBody)
+	}
+	if _, err := client.Secrets.Get(context.Background(), "x"); err != nil {
+		t.Fatalf("Secrets.Get: %v", err)
+	}
+	if lastAuth != "Bearer jwt-after-mfa" {
+		t.Errorf("Authorization after MFA = %q", lastAuth)
+	}
+}
+
+// The server spends the challenge on arrival: a retry could only get "unknown
+// challenge" and hide the lockout.
+func TestLoginWithMFA_SentOnce(t *testing.T) {
+	client, calls := countingServer(t, 3, 5*time.Second, func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusTooManyRequests)
+	})
+	_, err := client.LoginWithMFA(context.Background(), "ch-1", "000000")
+	var apiErr *wslvault.VaultApiError
+	if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("expected a 429 *VaultApiError, got %T: %v", err, err)
+	}
+	if n := calls.Load(); n != 1 {
+		t.Errorf("sent %d times, want 1", n)
 	}
 }
