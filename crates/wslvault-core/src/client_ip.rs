@@ -68,16 +68,21 @@ impl TrustedProxies {
         if !self.trusts(client) {
             return client;
         }
-        let hops: Vec<&str> = headers
+        // Split bytes, not text: one non-UTF-8 entry must not hide the entries
+        // the trusted hops appended to its right.
+        let hops: Vec<&[u8]> = headers
             .get_all("x-forwarded-for")
             .iter()
-            // A value that is not text stops the walk, as an unparsable entry does.
-            .flat_map(|v| v.to_str().unwrap_or("").split(','))
+            .flat_map(|v| v.as_bytes().split(|&b| b == b','))
             .collect();
         for hop in hops.into_iter().rev() {
-            // Unparsable: we cannot tell who wrote what lies beyond it, so the
-            // last trusted hop is the furthest address we know.
-            let Ok(ip) = hop.trim().parse::<IpAddr>() else {
+            // Not an address (undecodable bytes included): we cannot tell who
+            // wrote what lies beyond it, so the last trusted hop is the
+            // furthest address we know.
+            let Some(ip) = std::str::from_utf8(hop)
+                .ok()
+                .and_then(|s| s.trim().parse::<IpAddr>().ok())
+            else {
                 break;
             };
             client = ip.to_canonical();
@@ -167,12 +172,39 @@ mod tests {
         assert_eq!(edge().client_ip(ip("10.42.16.1"), &h), ip("192.0.2.10"));
     }
 
+    /// A byte that is not UTF-8 makes its own entry unreadable, not the line.
+    #[test]
+    fn an_undecodable_entry_stops_the_walk_where_it_is() {
+        let mut h = HeaderMap::new();
+        h.append(
+            "x-forwarded-for",
+            HeaderValue::from_bytes(b"\xff, 198.51.100.9").unwrap(),
+        );
+        assert_eq!(edge().client_ip(ip("10.42.16.1"), &h), ip("198.51.100.9"));
+        let mut h = HeaderMap::new();
+        h.append(
+            "x-forwarded-for",
+            HeaderValue::from_bytes(b"198.51.100.9, \xff, 192.0.2.10").unwrap(),
+        );
+        assert_eq!(edge().client_ip(ip("10.42.16.1"), &h), ip("192.0.2.10"));
+    }
+
     /// A dual-stack listener reports IPv4 peers as `::ffff:a.b.c.d`.
     #[test]
     fn mapped_ipv4_peers_match_ipv4_cidrs() {
         let h = xff(&["198.51.100.9"]);
         let peer = ip("::ffff:10.42.16.1");
         assert_eq!(edge().client_ip(peer, &h), ip("198.51.100.9"));
+    }
+
+    /// Forwarded entries are compared as the peer is: a trusted hop written
+    /// as a mapped address is still skipped, and the client is recorded as IPv4.
+    #[test]
+    fn mapped_ipv4_hops_match_ipv4_cidrs() {
+        let h = xff(&["198.51.100.9, ::ffff:10.42.16.1"]);
+        assert_eq!(edge().client_ip(ip("10.42.16.0"), &h), ip("198.51.100.9"));
+        let h = xff(&["::ffff:198.51.100.9"]);
+        assert_eq!(edge().client_ip(ip("10.42.16.0"), &h), ip("198.51.100.9"));
     }
 
     #[test]

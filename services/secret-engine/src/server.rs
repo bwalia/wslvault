@@ -133,14 +133,21 @@ async fn run_http(
         anyhow::anyhow!("HTTP bind failed: {}", e)
     })?;
 
-    // The peer address feeds the audit records' client address.
+    serve(listener, app).await.map_err(|e| {
+        error!(error = %e, "HTTP server error");
+        anyhow::anyhow!("HTTP server failed: {}", e)
+    })
+}
+
+/// Serve `app` with each connection's peer address, which the audit records'
+/// client address is worked out from (`wslvault_core::client_ip`).
+pub(crate) async fn serve(
+    listener: tokio::net::TcpListener,
+    app: axum::Router,
+) -> std::io::Result<()> {
     axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
     .await
-    .map_err(|e| {
-        error!(error = %e, "HTTP server error");
-        anyhow::anyhow!("HTTP server failed: {}", e)
-    })
 }

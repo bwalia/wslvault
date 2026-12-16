@@ -2408,6 +2408,7 @@ mod client_ip_tests {
     use axum::body::Body;
     use axum::extract::ConnectInfo;
     use axum::http::Request;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::sync::mpsc;
     use tower::ServiceExt;
 
@@ -2431,16 +2432,22 @@ mod client_ip_tests {
         }
     }
 
+    /// Where a request comes from.
+    enum Peer {
+        /// Handed to the router with this connect info.
+        At(&'static str),
+        /// Handed to the router without connect info.
+        Unknown,
+        /// Sent over TCP from 127.0.0.1 to the router as `server::serve`
+        /// serves it.
+        Served,
+    }
+
     /// The client_ip of the audit record for one read of `uri`, sent from
-    /// `peer` (`None`: served without connect info) with `headers`, while
-    /// `VAULT_TRUSTED_PROXIES` is `trusted`. The policy-engine is unreachable,
-    /// so the read is refused and audited before any other dependency is used.
-    async fn recorded_ip(
-        uri: &str,
-        trusted: &str,
-        peer: Option<&str>,
-        headers: &[(&str, &str)],
-    ) -> String {
+    /// `peer` with `headers`, while `VAULT_TRUSTED_PROXIES` is `trusted`. The
+    /// policy-engine is unreachable, so the read is refused and audited before
+    /// any other dependency is used.
+    async fn recorded_ip(uri: &str, trusted: &str, peer: Peer, headers: &[(&str, &str)]) -> String {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -2468,19 +2475,38 @@ mod client_ip_tests {
         );
         std::env::remove_var(wslvault_core::client_ip::TRUSTED_PROXIES_ENV);
 
-        let mut b = Request::builder()
-            .uri(uri)
-            .header("x-tenant-id", "acme")
-            .header("x-policies", "reader");
-        for (k, v) in headers {
-            b = b.header(*k, *v);
-        }
-        let mut req = b.body(Body::empty()).unwrap();
-        if let Some(peer) = peer {
-            let peer: std::net::SocketAddr = peer.parse().unwrap();
-            req.extensions_mut().insert(ConnectInfo(peer));
-        }
-        let status = router.oneshot(req).await.unwrap().status();
+        let headers: Vec<_> = [("x-tenant-id", "acme"), ("x-policies", "reader")]
+            .iter()
+            .chain(headers)
+            .collect();
+        let status = if let Peer::Served = peer {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(crate::server::serve(listener, router));
+            let mut raw = format!("GET {uri} HTTP/1.1\r\nhost: t\r\nconnection: close\r\n");
+            for (k, v) in headers {
+                raw += &format!("{k}: {v}\r\n");
+            }
+            let mut conn = tokio::net::TcpStream::connect(addr).await.unwrap();
+            conn.write_all(format!("{raw}\r\n").as_bytes())
+                .await
+                .unwrap();
+            let mut resp = String::new();
+            conn.read_to_string(&mut resp).await.unwrap();
+            // "HTTP/1.1 503 Service Unavailable ..."
+            resp[9..12].parse::<StatusCode>().unwrap()
+        } else {
+            let mut b = Request::builder().uri(uri);
+            for (k, v) in headers {
+                b = b.header(*k, *v);
+            }
+            let mut req = b.body(Body::empty()).unwrap();
+            if let Peer::At(peer) = peer {
+                let peer: std::net::SocketAddr = peer.parse().unwrap();
+                req.extensions_mut().insert(ConnectInfo(peer));
+            }
+            router.oneshot(req).await.unwrap().status()
+        };
         std::env::remove_var("VAULT_TRUST_GATEWAY_HEADERS");
         assert!(!status.is_success(), "the read must be refused");
 
@@ -2498,14 +2524,20 @@ mod client_ip_tests {
     #[tokio::test]
     async fn with_no_trusted_proxy_the_peer_is_recorded() {
         for uri in URIS {
-            let ip = recorded_ip(uri, "", Some("203.0.113.7:4000"), &SPOOF).await;
+            let ip = recorded_ip(uri, "", Peer::At("203.0.113.7:4000"), &SPOOF).await;
             assert_eq!(ip, "203.0.113.7", "{uri}");
         }
     }
 
     #[tokio::test]
     async fn an_untrusted_peer_cannot_forward_an_address() {
-        let ip = recorded_ip(URIS[0], "10.42.16.0/31", Some("203.0.113.7:4000"), &SPOOF).await;
+        let ip = recorded_ip(
+            URIS[0],
+            "10.42.16.0/31",
+            Peer::At("203.0.113.7:4000"),
+            &SPOOF,
+        )
+        .await;
         assert_eq!(ip, "203.0.113.7");
     }
 
@@ -2517,7 +2549,7 @@ mod client_ip_tests {
             let ip = recorded_ip(
                 uri,
                 "10.42.16.0/31",
-                Some("10.42.16.1:4000"),
+                Peer::At("10.42.16.1:4000"),
                 &[
                     ("x-client-ip", "6.6.6.6"),
                     ("x-forwarded-for", "6.6.6.6, 198.51.100.9"),
@@ -2532,8 +2564,30 @@ mod client_ip_tests {
     /// the caller's.
     #[tokio::test]
     async fn without_a_peer_the_callers_header_is_dropped() {
-        let ip = recorded_ip(URIS[0], "", None, &SPOOF).await;
+        let ip = recorded_ip(URIS[0], "", Peer::Unknown, &SPOOF).await;
         assert_eq!(ip, "");
+    }
+
+    /// Served as `server::run_http` serves it, the TCP peer reaches the audit
+    /// record: the caller's X-Client-Ip does not, nor does its X-Forwarded-For
+    /// until the peer is a trusted proxy.
+    #[tokio::test]
+    async fn served_over_tcp_the_socket_peer_is_recorded() {
+        for uri in URIS {
+            let ip = recorded_ip(uri, "", Peer::Served, &SPOOF).await;
+            assert_eq!(ip, "127.0.0.1", "{uri}");
+        }
+        let ip = recorded_ip(
+            URIS[0],
+            "127.0.0.1",
+            Peer::Served,
+            &[
+                ("x-client-ip", "6.6.6.6"),
+                ("x-forwarded-for", "6.6.6.6, 198.51.100.9"),
+            ],
+        )
+        .await;
+        assert_eq!(ip, "198.51.100.9");
     }
 }
 

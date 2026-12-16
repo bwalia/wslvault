@@ -138,6 +138,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         audit_client,
     };
 
+    let addr = "0.0.0.0:8086".parse::<std::net::SocketAddr>()?;
+    info!("HTTP server listening on {}", addr);
+
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    serve(listener, router(state)).await?;
+
+    Ok(())
+}
+
+/// The HTTP API.
+fn router(state: AppState) -> Router {
     // Every handler resolves the caller from their signed token
     // (`http::authenticate`), so the shared-secret gateway gate that used to
     // wrap these routes is gone: it demanded an `X-Gateway-Auth` header that
@@ -171,24 +182,122 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             wslvault_core::client_ip::set_client_ip,
         ));
 
-    let router = Router::new()
+    Router::new()
         // Health probe
         .route("/health", get(health::health_handler))
         .merge(transit_routes)
         // Swagger UI is served at /swagger-ui; the OpenAPI JSON is at
         // /api-docs/openapi.json for programmatic consumption.
-        .merge(SwaggerUi::new("/swagger-ui").url("/api-docs/openapi.json", ApiDoc::openapi()));
+        .merge(SwaggerUi::new("/swagger-ui").url("/api-docs/openapi.json", ApiDoc::openapi()))
+}
 
-    let addr = "0.0.0.0:8086".parse::<std::net::SocketAddr>()?;
-    info!("HTTP server listening on {}", addr);
-
-    let listener = tokio::net::TcpListener::bind(addr).await?;
-    // The peer address feeds the audit records' client address.
+/// Serve `router` with each connection's peer address, which the audit
+/// records' client address is worked out from (`wslvault_core::client_ip`).
+async fn serve(listener: tokio::net::TcpListener, router: Router) -> std::io::Result<()> {
     axum::serve(
         listener,
         router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
     )
-    .await?;
+    .await
+}
 
-    Ok(())
+#[cfg(test)]
+mod tests {
+    //! The client address audit-service receives, served as `main` serves it.
+
+    use super::*;
+    use crate::audit_client::audit_proto::audit_service_server::{
+        AuditService, AuditServiceServer,
+    };
+    use crate::audit_client::audit_proto::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::sync::mpsc;
+    use wslvault_core::auth::TRUST_GATEWAY_HEADERS_ENV;
+    use wslvault_core::client_ip::TRUSTED_PROXIES_ENV;
+
+    /// An audit-service that hands over each record's client_ip.
+    struct Capture(mpsc::UnboundedSender<String>);
+
+    #[tonic::async_trait]
+    impl AuditService for Capture {
+        async fn emit_event(
+            &self,
+            req: tonic::Request<EmitEventRequest>,
+        ) -> Result<tonic::Response<EmitEventResponse>, tonic::Status> {
+            let _ = self.0.send(req.into_inner().client_ip);
+            Ok(tonic::Response::new(EmitEventResponse::default()))
+        }
+        async fn query_events(
+            &self,
+            _: tonic::Request<QueryEventsRequest>,
+        ) -> Result<tonic::Response<QueryEventsResponse>, tonic::Status> {
+            Err(tonic::Status::unimplemented("test"))
+        }
+    }
+
+    /// The client_ip of the audit record for one key listing sent over TCP
+    /// from 127.0.0.1 with `headers`, while `VAULT_TRUSTED_PROXIES` is
+    /// `trusted`. The policy-engine is unreachable, so the listing is refused
+    /// and audited.
+    async fn recorded_ip(trusted: &str, headers: &[(&str, &str)]) -> String {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let audit = listener.local_addr().unwrap();
+        let incoming =
+            tonic::transport::server::TcpIncoming::from_listener(listener, true, None).unwrap();
+        tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_service(AuditServiceServer::new(Capture(tx)))
+                .serve_with_incoming(incoming),
+        );
+
+        std::env::set_var(TRUSTED_PROXIES_ENV, trusted);
+        let app = router(AppState {
+            key_store: Arc::new(InMemoryTransitKeyStore::new()),
+            policy_client: PolicyClient::new("http://127.0.0.1:1".into()),
+            audit_client: AuditClient::new(format!("http://{audit}")),
+        });
+        std::env::remove_var(TRUSTED_PROXIES_ENV);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(serve(listener, app));
+
+        let mut raw = "GET /v1/transit/keys HTTP/1.1\r\nhost: t\r\nconnection: close\r\n\
+                       x-tenant-id: acme\r\nx-policies: reader\r\n"
+            .to_string();
+        for (k, v) in headers {
+            raw += &format!("{k}: {v}\r\n");
+        }
+        let mut conn = tokio::net::TcpStream::connect(addr).await.unwrap();
+        conn.write_all(format!("{raw}\r\n").as_bytes())
+            .await
+            .unwrap();
+        let mut resp = String::new();
+        conn.read_to_string(&mut resp).await.unwrap();
+        // "HTTP/1.1 503 Service Unavailable ..."
+        let status = resp[9..12].parse::<u16>().unwrap();
+        assert!(status >= 400, "the listing must be refused: {resp}");
+
+        tokio::time::timeout(std::time::Duration::from_secs(10), rx.recv())
+            .await
+            .expect("no audit record arrived")
+            .unwrap()
+    }
+
+    /// The caller's X-Client-Ip never reaches the record, nor does its
+    /// X-Forwarded-For until the peer is a trusted proxy. The only test in
+    /// this crate that sets these process-wide variables, so it needs no lock.
+    #[tokio::test]
+    async fn served_over_tcp_the_socket_peer_is_recorded() {
+        std::env::set_var(TRUST_GATEWAY_HEADERS_ENV, "true");
+        let spoof = [
+            ("x-client-ip", "6.6.6.6"),
+            ("x-forwarded-for", "6.6.6.6, 198.51.100.9"),
+        ];
+        let untrusted = recorded_ip("", &spoof).await;
+        let trusted = recorded_ip("127.0.0.1", &spoof).await;
+        std::env::remove_var(TRUST_GATEWAY_HEADERS_ENV);
+        assert_eq!(untrusted, "127.0.0.1");
+        assert_eq!(trusted, "198.51.100.9");
+    }
 }

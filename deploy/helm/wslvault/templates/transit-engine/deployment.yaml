@@ -103,11 +103,10 @@ spec:
               value: {{ printf "http://%s:%s"
                           (include "wslvault.componentFullname" (dict "component" "audit-service" "context" $))
                           (.Values.auditService.grpcPort | toString) }}
-            # Proxies whose X-Forwarded-For names the client in audit records:
-            # traefik-edge and wslproxy, host-networked on the edge node, reach
-            # pods from global.edgeHostCidrs. Every other peer is recorded as
-            # itself, whatever it forwards.
-            {{- with .Values.global.edgeHostCidrs }}
+            # Proxies whose X-Forwarded-For names the client in audit records.
+            # Unset trusts none: every peer is recorded as itself, whatever it
+            # forwards. See global.trustedProxyCidrs before setting it.
+            {{- with .Values.global.trustedProxyCidrs }}
             - name: VAULT_TRUSTED_PROXIES
               value: {{ join "," . | quote }}
             {{- end }}
