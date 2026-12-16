@@ -2398,9 +2398,9 @@ mod auth_tests {
         );
     }
 
-    /// Vault's KV v2 writes with POST or PUT, and the HashiCorp Go client —
-    /// so `vault kv put` and ESO's PushSecret — sends PUT. A POST-only route
-    /// answered it with 405.
+    /// Vault's KV v2 writes with POST or PUT, and the HashiCorp Go client's
+    /// `Logical().Write("kv/data/…")` sends PUT. A POST-only route answered
+    /// it with 405.
     #[tokio::test]
     async fn kv2_write_accepts_put_and_post() {
         let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());

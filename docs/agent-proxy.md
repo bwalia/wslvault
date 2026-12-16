@@ -121,7 +121,7 @@ homelab layout:
 
 | File | What |
 |---|---|
-| `identity-roles.json` | Kubernetes auth roles for identity-service (`VAULT_K8S_CONFIG`'s `roles`): one role for the proxy's SA, one per agent SA. Replace the placeholder `tenant_id` with your tenant's UUID |
+| `identity-roles.json` | Kubernetes auth roles for identity-service (`VAULT_K8S_CONFIG`'s `roles`): one role for the proxy's SA, one per agent SA. Step 3 puts your tenant's UUID in place of the placeholder `tenant_id` |
 | `policies.json` | `agent-broker` reads `brokered/**`; `agent-claude` is explicitly **denied** it |
 | `routes.json` | route table (Helm: `agentProxy.routes`) |
 | `sandbox.yaml` | agent namespace, egress-only-via-broker NetworkPolicy, login init-container, agent pod |
@@ -137,15 +137,17 @@ jq -c '.[]' examples/agent-proxy/policies.json | while read -r p; do
     -H "Authorization: Bearer $ADMIN" -H 'Content-Type: application/json' -d "$p"
 done
 
-# 3. Give identity-service the Kubernetes roles, with tenant_id set to your
-#    tenant's UUID. The chart passes them to identity-service in
-#    VAULT_K8S_CONFIG. API_SERVER_CIDRS is a JSON list of the kubernetes
-#    Service IP and API server endpoints: see identityService.kubernetesAuth
-#    in values.yaml.
+# 3. Give identity-service the Kubernetes roles. The chart passes them to
+#    identity-service in VAULT_K8S_CONFIG. TENANT_ID is your tenant's UUID
+#    (not its slug); API_SERVER_CIDRS is a JSON list of the kubernetes Service
+#    IP and API server endpoints: see identityService.kubernetesAuth in
+#    values.yaml.
+ROLES=$(jq -c --arg t "$TENANT_ID" 'map_values(.tenant_id = $t)' \
+  examples/agent-proxy/identity-roles.json)
 helm upgrade wslvault deploy/helm/wslvault --reuse-values \
   --set identityService.kubernetesAuth.enabled=true \
   --set-json "identityService.kubernetesAuth.apiServer.cidrs=$API_SERVER_CIDRS" \
-  --set-json "identityService.kubernetesAuth.roles=$(cat examples/agent-proxy/identity-roles.json)"
+  --set-json "identityService.kubernetesAuth.roles=$ROLES"
 
 # 4. Enable the proxy.
 helm upgrade wslvault deploy/helm/wslvault --reuse-values \

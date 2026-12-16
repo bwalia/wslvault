@@ -45,10 +45,10 @@ the `kv` mount so it is stored as a JSON object.
 | Method | Path | Purpose |
 |---|---|---|
 | `GET` | `/v1/kv/data/<path>` | Read current version (`?version=N` for a specific one) |
-| `POST` | `/v1/kv/data/<path>` | Write a new version (`options.cas` for check-and-set) |
+| `POST`, `PUT` | `/v1/kv/data/<path>` | Write a new version (`options.cas` for check-and-set) |
 | `GET` | `/v1/auth/token/lookup-self` | Token self-lookup; Vault clients probe this |
-| `POST` | `/v1/auth/token/revoke-self` | Revoke the calling token (`204`); ESO calls it after each reconcile when it logged in via an auth method |
-| `POST` | `/v1/auth/kubernetes/login` | Kubernetes service-account login (identity-service); returns Vault's `auth.client_token` shape |
+| `POST`, `PUT` | `/v1/auth/token/revoke-self` | Revoke the calling token (`204`); ESO calls it after each reconcile when it logged in via an auth method |
+| `POST`, `PUT` | `/v1/auth/kubernetes/login` | Kubernetes service-account login (identity-service); returns Vault's `auth.client_token` shape |
 | `GET` | `/v1/sys/health` | Vault-shaped health |
 
 Errors use Vault's `{"errors": ["…"]}` body, not wslvault's native
@@ -150,7 +150,7 @@ TokenReview API and maps the role to a tenant and policies.
          closeknitty-prod:
            bound_service_account_namespaces: [prod]
            bound_service_account_names: [closeknitty-vault]
-           tenant_id: <production tenant id>
+           tenant_id: <the tenant's UUID, not its slug>
            policies: [closeknitty-prod-read]
            audience: wslvault
    ```
@@ -245,9 +245,11 @@ Both are now returned, derived from the JWT's `exp`.
 Deliberately not implemented yet — add them if a client needs them:
 
 - `DELETE /v1/kv/data/<path>` (soft delete) and `/v1/kv/destroy`, `/v1/kv/undelete`.
-- `GET /v1/kv/metadata/<path>` and `LIST` (`?list=true`).
-- `/v1/sys/internal/ui/mounts/<mount>` — some Vault clients probe it to detect
-  the KV version. ESO does not need it when `version: "v2"` is set explicitly.
-- Vault's own auth backends (`approle`, `kubernetes`, `jwt` logins under
-  `/v1/auth/*/login`). Only pre-issued wslvault JWTs are accepted today, so ESO
-  must use `tokenSecretRef` rather than `appRole`/`kubernetes` auth.
+- `/v1/kv/metadata/<path>` (any method) and `LIST` (`?list=true`). ESO's
+  PushSecret writes metadata before data, so PushSecret does not work yet.
+- `/v1/sys/internal/ui/mounts/<mount>`. The `vault kv` CLI probes it to detect
+  the KV version and, on 404, falls back to KV v1 paths (`/v1/kv/<path>`, no
+  `data/`), which are not served either, so `vault kv get`/`put` do not work.
+  ESO does not need it when `version: "v2"` is set explicitly.
+- Vault's `approle` and `jwt` auth backends. Of Vault's auth methods only
+  `kubernetes` is served (above); otherwise use `tokenSecretRef`.

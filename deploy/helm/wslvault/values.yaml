@@ -500,11 +500,14 @@ identityService:
     #   bound_service_account_namespaces / bound_service_account_names:
     #     exact names (or ["*"]) allowed to log in under this role
     #   tenant_id: the tenant the issued token belongs to: its id (a UUID),
-    #              not its slug; a role without one is not loaded
+    #              not its slug
     #   policies:  policy names in that tenant granted to the token
     #   audience:  optional; the SA token must be minted for this audience
     #              (set the same value in the SecretStore's
     #              serviceAccountRef.audiences)
+    # A role with any other key, a non-UUID tenant_id, or a name other than
+    # letters, digits, '-', ':' and '.' is not loaded (identity-service logs
+    # an error naming it); the other roles still work.
     # e.g.
     #   closeknitty-prod:
     #     bound_service_account_namespaces: [prod]
