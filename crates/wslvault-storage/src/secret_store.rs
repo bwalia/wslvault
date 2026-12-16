@@ -634,14 +634,18 @@ pub async fn rollback_secret(
 /// webhook never postpones a reminder, nor silences an overdue one. A longer
 /// interval takes effect from the next confirmed rotation.
 ///
-/// Clearing makes a ROTATION_REQUIRED secret STALE_TTL, the default type and
-/// the only other type a schedule can be set on, and leaves any other secret
-/// alone. An EPHEMERAL secret expires rather than rotates: it takes no
-/// schedule, and so never loses its type to one.
+/// Clearing removes the interval, webhook and due date whatever the type
+/// (they may have been set by hand), and makes a ROTATION_REQUIRED secret
+/// STALE_TTL, the default type and the only other type a schedule can be set
+/// on. An EPHEMERAL secret expires rather than rotates: it takes no schedule,
+/// and so never loses its type to one. A secret with no live version (every
+/// version deleted or destroyed) takes no new schedule either.
 ///
-/// Neither moves `updated_at`, which 046 moves only with `current_version`
-/// and replication orders writes by. Neither is announced to peers: the
-/// schedule is this region's, and its lease-manager is the one that reminds.
+/// Both reset the sweep's failure backoff (054), so a changed webhook is
+/// tried at the next sweep. Neither moves `updated_at`, which 046 moves only
+/// with `current_version` and replication orders writes by. Neither is
+/// announced to peers: the schedule is this region's, and its lease-manager
+/// is the one that reminds.
 pub async fn set_rotation_schedule(
     conn: &mut PgConnection,
     tenant_id: &TenantId,
@@ -653,8 +657,8 @@ pub async fn set_rotation_schedule(
     };
     // The secret's lock, as every write takes it: a confirm in flight moves
     // next_rotation_at first, or after this.
-    let secret_type: String = sqlx::query_scalar(
-        "SELECT secret_type FROM shared.secrets
+    let (secret_id, secret_type): (Uuid, String) = sqlx::query_as(
+        "SELECT id, secret_type FROM shared.secrets
          WHERE tenant_id = $1 AND path = $2 FOR NO KEY UPDATE",
     )
     .bind(tenant_id.as_uuid())
@@ -676,24 +680,34 @@ pub async fn set_rotation_schedule(
                 ),
             })
         }
-        None if secret_type != "ROTATION_REQUIRED" => return Ok(()),
         // LEAST skips a NULL: no schedule yet, or one with no due date.
         Some(_) => {
+            if latest_live_version(conn, &wslvault_core::SecretId(secret_id)).await? == 0 {
+                return Err(VaultError::SecretNotFound {
+                    path: path.to_string(),
+                    version: None,
+                });
+            }
             "UPDATE shared.secrets
              SET secret_type = 'ROTATION_REQUIRED',
                  rotation_interval_seconds = $3,
                  webhook_url = $4,
                  next_rotation_at = LEAST(
                      CASE WHEN secret_type = 'ROTATION_REQUIRED' THEN next_rotation_at END,
-                     now() + $3 * INTERVAL '1 second')
+                     now() + $3 * INTERVAL '1 second'),
+                 rotation_failures = 0,
+                 rotation_failed_at = NULL
              WHERE tenant_id = $1 AND path = $2"
         }
         None => {
             "UPDATE shared.secrets
-             SET secret_type = 'STALE_TTL',
+             SET secret_type = CASE secret_type
+                     WHEN 'ROTATION_REQUIRED' THEN 'STALE_TTL' ELSE secret_type END,
                  rotation_interval_seconds = NULL,
                  webhook_url = NULL,
-                 next_rotation_at = NULL
+                 next_rotation_at = NULL,
+                 rotation_failures = 0,
+                 rotation_failed_at = NULL
              WHERE tenant_id = $1 AND path = $2"
         }
     };

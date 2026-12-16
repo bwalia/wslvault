@@ -17,6 +17,8 @@ Traffic topology (allowed ingress paths):
                        gateway / mcp-server / vault-ui (HTTP)
                        (secret-engine is let in but has no egress to it: it
                        builds a lease client and never calls it)
+                       egress to public 443 for rotation webhooks
+                       (leaseManager.webhookEgress)
   audit-service     <- all services (fire-and-forget audit events)
   transit-engine    <- gateway, mcp-server (transit tools)
   mcp-server        <- gateway (MCP HTTP sessions); egress to secret-engine,
@@ -965,6 +967,50 @@ spec:
         - port: {{ .port | default 587 }}
           protocol: TCP
 {{- end }}
+{{- end }}
+
+
+{{/*
+────────────────────────────────────────────────────────────────────────────
+lease-manager: egress to tenants' rotation webhooks.
+
+The rotation sweep POSTs a reminder to the https URL a tenant set on a
+secret's rotation schedule, which is outside the cluster: without this rule
+every reminder fails at connect. Same shape as the SMTP rule above, on 443
+only, and the private, link-local, CGNAT and loopback ranges are excluded.
+lease-manager also refuses any name that resolves to such an address before
+it connects; this rule is the second line.
+────────────────────────────────────────────────────────────────────────────
+*/}}
+{{- if and .Values.leaseManager.enabled .Values.leaseManager.webhookEgress.enabled }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "wslvault.fullname" . }}-lease-manager-webhook-egress
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "wslvault.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "wslvault.componentSelectorLabels" (dict "component" "lease-manager" "context" $) | nindent 6 }}
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 10.0.0.0/8
+              - 172.16.0.0/12
+              - 192.168.0.0/16
+              - 169.254.0.0/16
+              - 100.64.0.0/10
+              - 127.0.0.0/8
+      ports:
+        - port: 443
+          protocol: TCP
 {{- end }}
 
 
