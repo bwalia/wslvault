@@ -204,6 +204,8 @@ jobs:
   sdk-go:
     name: Go SDK
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     defaults:
       run:
         working-directory: sdks/go
@@ -213,7 +215,8 @@ jobs:
       - uses: actions/setup-go@v6
         with:
           go-version-file: sdks/go/go.mod
-          cache-dependency-path: sdks/go/go.sum
+          # The SDK uses only the standard library: nothing to cache.
+          cache: false
 
       - name: Vet
         run: go vet ./...
@@ -226,6 +229,8 @@ jobs:
     # actions/setup-python has no 3.9 for Ubuntu 26.04 (ubuntu-latest), only for
     # 22.04 and 24.04. Back to ubuntu-latest once the floor is 3.10 or above.
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
     defaults:
       run:
         working-directory: sdks/python
@@ -252,6 +257,8 @@ jobs:
   sdk-typescript:
     name: TypeScript SDK
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     defaults:
       run:
         working-directory: sdks/typescript
