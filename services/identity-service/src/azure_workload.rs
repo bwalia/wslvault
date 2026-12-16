@@ -378,50 +378,42 @@ pub struct JwkKey {
 // Unit tests
 // ---------------------------------------------------------------------------
 
+/// Also used by the gRPC tests, for a login that succeeds.
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::sync::Mutex;
 
-    /// An RSA key made for these tests only; it signs nothing else.
-    const TEST_KEY_PEM: &str = "-----BEGIN PRIVATE KEY-----\n\
-MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQCdSLR4VQfrz3Gw\n\
-LFmWHFdAtxISh6+5azUlkbMJN5ra1qL31TYXQ63rLLWECwqojxlGmpysDMb2rOb5\n\
-U9svelnLqNXYrp1ZVkSXKZKzJGe+jRi6Ke0TsvIalGnXJenjWjTpghxT6rRQkRx4\n\
-j23TkPzhhXTOJ4//qCrhAimn1oGo3ku1J1FhVUOFGRzD8djlCY6DjIV+5vS3Nr2p\n\
-VbP5wy/SN94g8Nks9w/IyhDegZZB08jNZkS1sm39qGoWL2ylGjRL1tDSySIXg/v0\n\
-UK5xB09cShXZuqHfa/vFZA3ucGYgaNqPTyxL9xnNWVh2PeBmpb+eViRdFKtN0Nmx\n\
-zmdNaTQnAgMBAAECggEAAlgLsyIL74G0lLGJ1ujZNrJZEe71DshVjxfFbppmM7iw\n\
-eQ0JCf5iNc0Bb379S6xw7f0ZNJ8uyoz3wY4fCBgaBST2UDevSfOKgM4yd3pQFCY6\n\
-JhwV17ik+axt31zwnV4XcnC+nKmKF7ackVdh2vNK3CQxrMN+K+CFCGa7Ltsi14di\n\
-kf1Iwy2OAC4ZG5Ml7jxDNkKKZ23JV+/U0VgJ3QXCSR/dtwTWu6wYI2OTJ9n1ldS/\n\
-mNrDpfTVPuFAP/O8XdcOkpBhWELR8LMQKODh+mTNgB670Rbl/cjJy1MgaET4FNmk\n\
-Cy6pGix1Xd+6/eD9mPmJ4maTCPJJPb5bqTnoQEeAgQKBgQDNJz4YgLzHOBZe6QJ7\n\
-NeqVGtwiu5lCGTIIjX6ihunHDB2hOAE95cl47KCxL1aHj0+ihA6aoADHvMaGSUp/\n\
-2NtmlsvaHKSg0E6ZZgsVmXAVP7/RE+H/kQXxGMOksYMj+NeY/EUfuRirsA6TcVuT\n\
-RV/43+li6M30oUcxMJLgVE3oRwKBgQDERDUJ7L6ey3/eyvdb7GfQCEuPJ+f4ECr0\n\
-Dtv+eRB10qTwfVLAXVQVKR/Lehpt/N6kYYmCZ1kWsGnk4grCy7KM+f3hv7XW2pqv\n\
-ohgdI2ZTjpYq9QOv7pv5K5lRG11aJFHwc8AOzSx8h/Klfik1uS1DALUSqToVM+UH\n\
-2WqrntQlIQKBgCxjZUgf8riYJh77A5JtJAiG+0J4nLx0fyLimpfH4SU0NeUAHSSr\n\
-Z2BGsq4js/E4zN44/H/wRrrw2XOMwBXRcgdMcWcL84LoD1mZfqR5woqWdIZkau3F\n\
-DygPV6V20w0hdmSfkMVAY1oiicTVLh87T3yl1fWUsZtQmfrGq8Dl/MVZAoGADnDO\n\
-TjqjE9/5OpVIefT89muF07Sl9rSJ1Ic7XI/fzCuBg0hVTF4Rj7UE593GEA2o/ANJ\n\
-MNUV0vuL7xFKpWaDbqf+LBwE7xgKhZ2xlINERiWZmvOIH+u4gi7ZCwSua7F8beq2\n\
-WOBzw33lNpP/yDolwGZO7F6TLXgyA8/Vb2cySMECgYEAro2IfEhkG/9gtB73Kq3y\n\
-xhbf9ShRRn+hGW0LpvEa0T+e0zthxa+lUHyTYovHqPrRYiYpbCP6wPk7XOnzQBS3\n\
-C3Yt9VZb5sSRmAHXqOzNr08Z+dmaV+1fOPKafU0Du33/26TfVqJ5KixJtfTQJVFu\n\
-pJrEbfmPI4vE5/2WiA7ehL0=\n\
------END PRIVATE KEY-----";
-    /// Its modulus, base64url, as Azure AD's key set publishes one.
-    const TEST_KEY_N: &str = "nUi0eFUH689xsCxZlhxXQLcSEoevuWs1JZGzCTea2tai99U2F0Ot6yy1hAsKqI8ZRpqcrAzG9qzm-VPbL3pZy6jV2K6dWVZElymSsyRnvo0YuintE7LyGpRp1yXp41o06YIcU-q0UJEceI9t05D84YV0zieP_6gq4QIpp9aBqN5LtSdRYVVDhRkcw_HY5QmOg4yFfub0tza9qVWz-cMv0jfeIPDZLPcPyMoQ3oGWQdPIzWZEtbJt_ahqFi9spRo0S9bQ0skiF4P79FCucQdPXEoV2bqh32v7xWQN7nBmIGjaj08sS_cZzVlYdj3gZqW_nlYkXRSrTdDZsc5nTWk0Jw";
-    const MAPPED_TID: &str = "5d9a3c1e-2b4f-4e6a-9c8d-7f1e0a2b3c4d";
+    /// An RSA key generated once per test run (none is kept in the
+    /// repository): the key to sign with, and its JWK modulus and exponent.
+    fn test_key() -> &'static (jsonwebtoken::EncodingKey, String, String) {
+        static KEY: std::sync::OnceLock<(jsonwebtoken::EncodingKey, String, String)> =
+            std::sync::OnceLock::new();
+        KEY.get_or_init(|| {
+            use rsa::{pkcs1::EncodeRsaPrivateKey, traits::PublicKeyParts};
+            let key = rsa::RsaPrivateKey::new(&mut rand::thread_rng(), 2048).unwrap();
+            let b64url = |n: &rsa::BigUint| {
+                base64::Engine::encode(
+                    &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+                    n.to_bytes_be(),
+                )
+            };
+            let der = key.to_pkcs1_der().unwrap();
+            (
+                jsonwebtoken::EncodingKey::from_rsa_der(der.as_bytes()),
+                b64url(key.n()),
+                b64url(key.e()),
+            )
+        })
+    }
+    pub(crate) const MAPPED_TID: &str = "5d9a3c1e-2b4f-4e6a-9c8d-7f1e0a2b3c4d";
     const OTHER_TID: &str = "0b6f2e1d-9a8c-4b7e-8d6f-5e4d3c2b1a09";
-    const WSLVAULT_TENANT: &str = "01a1d5fc-3bf9-7d73-a62d-b56cf842bf48";
+    pub(crate) const WSLVAULT_TENANT: &str = "01a1d5fc-3bf9-7d73-a62d-b56cf842bf48";
 
     /// A stand-in Azure AD whose key set holds the test key, and a manager
     /// pointed at it that maps `MAPPED_TID`. Returns the path of every
     /// request the stand-in answers.
-    async fn manager_and_stand_in() -> (AzureWorkloadManager, Arc<Mutex<Vec<String>>>) {
+    pub(crate) async fn manager_and_stand_in() -> (AzureWorkloadManager, Arc<Mutex<Vec<String>>>) {
         let paths = Arc::new(Mutex::new(Vec::new()));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -432,7 +424,7 @@ pJrEbfmPI4vE5/2WiA7ehL0=\n\
                 serde_json::json!({ "jwks_uri": jwks_uri })
             } else {
                 serde_json::json!({ "keys": [
-                    { "kid": "k1", "kty": "RSA", "n": TEST_KEY_N, "e": "AQAB" }
+                    { "kid": "k1", "kty": "RSA", "n": test_key().1, "e": test_key().2 }
                 ] })
             };
             async move { axum::Json(body) }
@@ -450,7 +442,7 @@ pJrEbfmPI4vE5/2WiA7ehL0=\n\
 
     /// A token for `MAPPED_TID` signed with the test key, as Azure AD issues
     /// one, with `changes` applied to its claims (`null` removes a claim).
-    fn token(manager: &AzureWorkloadManager, changes: serde_json::Value) -> String {
+    pub(crate) fn token(manager: &AzureWorkloadManager, changes: serde_json::Value) -> String {
         let mut claims = serde_json::json!({
             "sub": "subject-1",
             "oid": "object-1",
@@ -474,7 +466,7 @@ pJrEbfmPI4vE5/2WiA7ehL0=\n\
                 ..jsonwebtoken::Header::new(Algorithm::RS256)
             },
             &claims,
-            &jsonwebtoken::EncodingKey::from_rsa_pem(TEST_KEY_PEM.as_bytes()).unwrap(),
+            &test_key().0,
         )
         .unwrap()
     }

@@ -49,6 +49,11 @@ rustls = { version = "0.23", default-features = false, features = ["ring"] }
 utoipa = { workspace = true }
 utoipa-swagger-ui = { workspace = true }
 
+[dev-dependencies]
+# Generates the RSA key the Azure login tests sign with, once per run, so no
+# key material is kept in the repository.
+rsa = { workspace = true }
+
 [build-dependencies]
 tonic-build = { workspace = true }
 protoc-bin-vendored = "3"

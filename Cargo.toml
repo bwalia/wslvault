@@ -104,3 +104,10 @@ once_cell = "1.19"
 utoipa = { version = "5", features = ["axum_extras", "chrono", "uuid"] }
 utoipa-swagger-ui = { version = "8", features = ["axum"] }
 criterion = { version = "0.5", features = ["html_reports"] }
+
+# The bignum arithmetic behind `rsa` is very slow unoptimised: generating the
+# 2048-bit key the identity-service Azure tests sign with took 6-16 s in a
+# debug build. Optimising this one crate changes no behaviour; it only makes
+# dev and test builds that do RSA arithmetic fast.
+[profile.dev.package.num-bigint-dig]
+opt-level = 3
