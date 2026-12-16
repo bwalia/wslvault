@@ -71,7 +71,12 @@ pub struct AzureWorkloadManager {
     http_client: reqwest::Client,
     /// Cached JWKS keyed by Azure AD tenant ID.
     jwks_cache: Arc<RwLock<HashMap<String, CachedJwks>>>,
+    /// Azure AD's address, `AZURE_AUTHORITY` except in tests.
+    authority: String,
 }
+
+/// Where Azure AD serves each tenant's discovery document and issues its tokens.
+const AZURE_AUTHORITY: &str = "https://login.microsoftonline.com";
 
 struct CachedJwks {
     keys: Vec<JwkKey>,
@@ -145,6 +150,7 @@ impl AzureWorkloadManager {
             config,
             http_client,
             jwks_cache: Arc::new(RwLock::new(HashMap::new())),
+            authority: AZURE_AUTHORITY.to_string(),
         })
     }
 
@@ -154,6 +160,20 @@ impl AzureWorkloadManager {
         jwt: &str,
         claimed_azure_tenant_id: &str,
     ) -> Result<AzureValidationResult, AzureWorkloadError> {
+        // The mapping is the only source of the tenant; falling back to the
+        // claimed one let any Azure AD tenant pick its wslvault tenant. It is
+        // checked first: the claimed tenant picks what is fetched from Azure
+        // AD and cached, so an unmapped one let anyone make this service
+        // fetch, and grow the cache, at will.
+        let tenant_id = self
+            .config
+            .azure_tenant_map
+            .get(claimed_azure_tenant_id)
+            .cloned()
+            .ok_or_else(|| AzureWorkloadError::UnmappedTenant {
+                azure_tid: claimed_azure_tenant_id.to_string(),
+            })?;
+
         // Decode the header to get the kid.
         let header = decode_header(jwt)
             .map_err(|e| AzureWorkloadError::JwtValidation(format!("decode header: {e}")))?;
@@ -180,10 +200,7 @@ impl AzureWorkloadManager {
         validation.set_audience(&[&self.config.expected_audience]);
         // Azure AD v2.0 issuer format:
         // https://login.microsoftonline.com/{tenant}/v2.0
-        let expected_issuer = format!(
-            "https://login.microsoftonline.com/{}/v2.0",
-            claimed_azure_tenant_id
-        );
+        let expected_issuer = format!("{}/{}/v2.0", self.authority, claimed_azure_tenant_id);
         validation.set_issuer(&[&expected_issuer]);
         validation.validate_exp = true;
 
@@ -230,18 +247,6 @@ impl AzureWorkloadManager {
             }
         }
 
-        // Resolve wslvault tenant_id.
-        let tenant_id = self
-            .config
-            .azure_tenant_map
-            .get(&azure_tenant_id)
-            .cloned()
-            // The mapping is the only source of the tenant; falling back to the
-            // claimed one let any Azure AD tenant pick its wslvault tenant.
-            .ok_or_else(|| AzureWorkloadError::UnmappedTenant {
-                azure_tid: azure_tenant_id.clone(),
-            })?;
-
         let display_name = claims
             .preferred_username
             .or(claims.name)
@@ -280,8 +285,8 @@ impl AzureWorkloadManager {
 
         // Fetch OIDC discovery to get jwks_uri.
         let discovery_url = format!(
-            "https://login.microsoftonline.com/{}/.well-known/openid-configuration",
-            azure_tenant_id
+            "{}/{}/.well-known/openid-configuration",
+            self.authority, azure_tenant_id
         );
 
         let discovery: OidcDiscovery = self
@@ -375,6 +380,76 @@ pub struct JwkKey {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// A stand-in Azure AD that serves a discovery document pointing at an
+    /// empty key set, and counts every request it answers.
+    async fn stand_in_azure_ad() -> (String, Arc<AtomicUsize>) {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let (counter, jwks_uri) = (hits.clone(), format!("{base}/keys"));
+        let app = axum::Router::new().fallback(move |uri: axum::http::Uri| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            let body = if uri.path().ends_with("/openid-configuration") {
+                serde_json::json!({ "jwks_uri": jwks_uri })
+            } else {
+                serde_json::json!({ "keys": [] })
+            };
+            async move { axum::Json(body) }
+        });
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (base, hits)
+    }
+
+    #[tokio::test]
+    async fn an_unmapped_azure_tenant_is_refused_before_anything_is_fetched() {
+        let (authority, hits) = stand_in_azure_ad().await;
+        let mut manager = AzureWorkloadManager::new(AzureWorkloadConfig {
+            azure_tenant_map: HashMap::from([(
+                "mapped-tid".to_string(),
+                "01a1d5fc-3bf9-7d73-a62d-b56cf842bf48".to_string(),
+            )]),
+            ..AzureWorkloadConfig::default()
+        })
+        .unwrap();
+        manager.authority = authority;
+        // Only the header is read before the keys are fetched.
+        let header = jsonwebtoken::Header {
+            kid: Some("k1".into()),
+            ..jsonwebtoken::Header::default()
+        };
+        let jwt = jsonwebtoken::encode(
+            &header,
+            &serde_json::json!({ "sub": "s" }),
+            &jsonwebtoken::EncodingKey::from_secret(b"unused"),
+        )
+        .unwrap();
+
+        for claimed in ["unmapped-tid", "../../elsewhere"] {
+            let err = manager.validate(&jwt, claimed).await.unwrap_err();
+            assert!(
+                matches!(err, AzureWorkloadError::UnmappedTenant { .. }),
+                "{err}"
+            );
+        }
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            0,
+            "nothing fetched for an unmapped tenant"
+        );
+        assert!(manager.jwks_cache.read().await.is_empty(), "nothing cached");
+
+        // The stand-in is wired in: a mapped tenant does reach it.
+        let err = manager.validate(&jwt, "mapped-tid").await.unwrap_err();
+        assert!(
+            matches!(err, AzureWorkloadError::NoMatchingKey { .. }),
+            "{err}"
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 2, "discovery, then keys");
+        assert_eq!(manager.jwks_cache.read().await.len(), 1);
+    }
 
     #[test]
     fn extract_subscription_from_xms_mirid() {

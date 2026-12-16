@@ -40,6 +40,10 @@ const DEFAULT_TTL_SECONDS: i64 = 3600;
 /// Default TTL used when re-issuing a token after token-based authentication.
 const TOKEN_REISSUE_TTL_SECONDS: i64 = 3600;
 
+/// The whole answer to a refused AWS IAM or Azure login, whatever the cause.
+const AWS_IAM_REFUSED: &str = "AWS IAM authentication failed";
+const AZURE_WORKLOAD_REFUSED: &str = "Azure Workload Identity authentication failed";
+
 /// Maps a `VaultError` to the closest gRPC `Status`.
 fn vault_err_to_status(err: VaultError) -> Status {
     match &err {
@@ -329,8 +333,12 @@ impl IdentityService for IdentityServiceImpl {
                         &aws_auth.bound_iam_role_arn,
                     )
                     .await
+                    // Which check failed is in the log, not the answer: the
+                    // detail told a caller which accounts are mapped, and
+                    // passed STS's own error body back.
                     .map_err(|e| {
-                        Status::unauthenticated(format!("AWS IAM validation failed: {e}"))
+                        warn!(error = %e, "AWS IAM login refused");
+                        Status::unauthenticated(AWS_IAM_REFUSED)
                     })?;
 
                 // Cross-check tenant.
@@ -384,10 +392,15 @@ impl IdentityService for IdentityServiceImpl {
                 let result = manager
                     .validate(&azure_auth.jwt, &azure_auth.azure_tenant_id)
                     .await
+                    // As for AWS: the detail told a caller which Azure AD
+                    // tenants are mapped.
                     .map_err(|e| {
-                        Status::unauthenticated(format!(
-                            "Azure Workload Identity validation failed: {e}"
-                        ))
+                        warn!(
+                            azure_tenant = %azure_auth.azure_tenant_id,
+                            error = %e,
+                            "Azure Workload Identity login refused"
+                        );
+                        Status::unauthenticated(AZURE_WORKLOAD_REFUSED)
                     })?;
 
                 // Cross-check tenant.
@@ -912,6 +925,92 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.code(), tonic::Code::Unimplemented);
+    }
+
+    /// A refused AWS or Azure login says only that it was refused. Which check
+    /// failed told a caller, among other things, which AWS accounts and Azure
+    /// AD tenants are mapped.
+    #[tokio::test]
+    async fn aws_and_azure_refusals_do_not_say_why() {
+        use crate::{aws_iam::AwsIamConfig, azure_workload::AzureWorkloadConfig};
+        use std::collections::HashMap;
+
+        let tenant = "01a1d5fc-3bf9-7d73-a62d-b56cf842bf48";
+        // Nothing listens on port 1: no test reaches AWS.
+        let aws = AwsIamManager::new(AwsIamConfig {
+            sts_endpoint: "https://127.0.0.1:1".into(),
+            account_tenant_map: HashMap::from([("123456789012".into(), tenant.into())]),
+            ..AwsIamConfig::default()
+        })
+        .unwrap();
+        let azure = AzureWorkloadManager::new(AzureWorkloadConfig {
+            azure_tenant_map: HashMap::from([("mapped".into(), tenant.into())]),
+            ..AzureWorkloadConfig::default()
+        })
+        .unwrap();
+        let svc = IdentityServiceImpl::new(
+            TokenManager::new(SECRET),
+            PrincipalStore::new(),
+            None,
+            None,
+            Some(Arc::new(aws)),
+            Some(Arc::new(azure)),
+            None,
+        );
+
+        let aws = |url: &str, body: &str| {
+            Method::AwsIam(crate::proto::AwsIamAuth {
+                iam_request_url: url.into(),
+                iam_request_body: base64::Engine::encode(
+                    &base64::engine::general_purpose::STANDARD,
+                    body,
+                ),
+                iam_request_headers: r#"{"Content-Type":"application/x-www-form-urlencoded"}"#
+                    .into(),
+                bound_iam_role_arn: String::new(),
+            })
+        };
+        // Malformed, so nothing is fetched from Azure AD for the mapped tenant.
+        let azure = |azure_tenant: &str| {
+            Method::AzureWorkload(crate::proto::AzureWorkloadAuth {
+                jwt: "not-a-jwt".into(),
+                azure_tenant_id: azure_tenant.into(),
+                subscription_id: String::new(),
+            })
+        };
+        let get_caller_identity = "Action=GetCallerIdentity&Version=2011-06-15";
+
+        for (method, refused) in [
+            (
+                aws("https://sts.attacker.example/", get_caller_identity),
+                AWS_IAM_REFUSED,
+            ),
+            (
+                aws(
+                    "https://127.0.0.1:1/",
+                    "Action=AssumeRole&Version=2011-06-15",
+                ),
+                AWS_IAM_REFUSED,
+            ),
+            (
+                aws("https://127.0.0.1:1/", get_caller_identity),
+                AWS_IAM_REFUSED,
+            ),
+            (azure("unmapped"), AZURE_WORKLOAD_REFUSED),
+            (azure("mapped"), AZURE_WORKLOAD_REFUSED),
+        ] {
+            let err = svc
+                .authenticate(Request::new(AuthenticateRequest {
+                    tenant_id: tenant.into(),
+                    method: Some(method),
+                }))
+                .await
+                .unwrap_err();
+            assert_eq!(
+                (err.code(), err.message()),
+                (tonic::Code::Unauthenticated, refused)
+            );
+        }
     }
 
     #[tokio::test]
