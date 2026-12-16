@@ -158,10 +158,12 @@ function decodeSecretData(b64: string): Record<string, unknown> {
 // Section base class
 // ---------------------------------------------------------------------------
 
+// The GET and DELETE helpers are named apart from the sections' public `get`
+// and `delete`, which take different arguments and so cannot override them.
 class BaseSection {
   constructor(protected readonly client: WslVaultClient) {}
 
-  protected async get<T>(path: string, params?: Record<string, string>): Promise<T> {
+  protected async _get<T>(path: string, params?: Record<string, string>): Promise<T> {
     return this.client._request<T>("GET", path, { params });
   }
 
@@ -169,7 +171,7 @@ class BaseSection {
     return this.client._request<T>("POST", path, { body });
   }
 
-  protected async delete(path: string): Promise<void> {
+  protected async _delete(path: string): Promise<void> {
     await this.client._request<void>("DELETE", path, { expectBody: false });
   }
 }
@@ -219,7 +221,7 @@ function safePath(path: string): boolean {
 class SecretsSection extends BaseSection {
   /** Read a secret at *path*. */
   async get(path: string): Promise<SecretData> {
-    const raw = await super.get<Omit<SecretData, "data"> & { data: string }>(
+    const raw = await this._get<Omit<SecretData, "data"> & { data: string }>(
       `/v1/secret/data/${encodePath(path)}`,
     );
     return { ...raw, data: decodeSecretData(raw.data) };
@@ -242,7 +244,7 @@ class SecretsSection extends BaseSection {
 
   /** List secret paths under *prefix*. */
   async list(prefix: string): Promise<ListResponse> {
-    return super.get<ListResponse>("/v1/secret/list", { prefix });
+    return this._get<ListResponse>("/v1/secret/list", { prefix });
   }
 }
 
@@ -300,17 +302,17 @@ class TenantsSection extends BaseSection {
 
   /** Get a single tenant by its UUID. */
   async get(tenantId: string): Promise<TenantResponse> {
-    return super.get<TenantResponse>(`/v1/tenants/${encodeSeg(tenantId)}`);
+    return this._get<TenantResponse>(`/v1/tenants/${encodeSeg(tenantId)}`);
   }
 
   /** List all active tenants. */
   async list(): Promise<TenantResponse[]> {
-    return super.get<TenantResponse[]>("/v1/tenants");
+    return this._get<TenantResponse[]>("/v1/tenants");
   }
 
   /** Soft-delete a tenant by its UUID. */
   async delete(tenantId: string): Promise<void> {
-    await super.delete(`/v1/tenants/${encodeSeg(tenantId)}`);
+    await this._delete(`/v1/tenants/${encodeSeg(tenantId)}`);
   }
 }
 
@@ -328,12 +330,12 @@ class ApiKeysSection extends BaseSection {
 
   /** List active API keys for the configured tenant. */
   async list(): Promise<ApiKeyMetadata[]> {
-    return this.get<ApiKeyMetadata[]>("/v1/api-keys");
+    return this._get<ApiKeyMetadata[]>("/v1/api-keys");
   }
 
   /** Revoke an API key by its UUID. */
   async revoke(keyId: string): Promise<void> {
-    await this.delete(`/v1/api-keys/${encodeSeg(keyId)}`);
+    await this._delete(`/v1/api-keys/${encodeSeg(keyId)}`);
   }
 
   /**
@@ -374,18 +376,18 @@ class PoliciesSection extends BaseSection {
 
   /** Get a policy by name. */
   async get(name: string): Promise<PolicyResponse> {
-    return super.get<PolicyResponse>(`/v1/policies/${encodeSeg(name)}`);
+    return this._get<PolicyResponse>(`/v1/policies/${encodeSeg(name)}`);
   }
 
   /** Delete a policy by name. */
   async delete(name: string): Promise<void> {
-    await super.delete(`/v1/policies/${encodeSeg(name)}`);
+    await this._delete(`/v1/policies/${encodeSeg(name)}`);
   }
 
   /** List all policies for the configured tenant. */
   async list(): Promise<PolicyListResponse> {
     // The server returns a bare JSON array, not a {"policies": [...]} envelope.
-    return { policies: await super.get<PolicyResponse[]>("/v1/policies") };
+    return { policies: await this._get<PolicyResponse[]>("/v1/policies") };
   }
 }
 
@@ -403,7 +405,7 @@ class AuditSection extends BaseSection {
       if (filters.limit !== undefined) params["limit"] = String(filters.limit);
       if (filters.offset !== undefined) params["offset"] = String(filters.offset);
     }
-    return this.get<AuditQueryResponse>(
+    return this._get<AuditQueryResponse>(
       "/v1/audit/events",
       Object.keys(params).length > 0 ? params : undefined,
     );
@@ -414,13 +416,13 @@ class AuditSection extends BaseSection {
 class LeasesSection extends BaseSection {
   /** List leases for the authenticated tenant. */
   async list(): Promise<LeaseRecord[]> {
-    const body = await super.get<{ leases: LeaseRecord[] }>("/v1/leases");
+    const body = await this._get<{ leases: LeaseRecord[] }>("/v1/leases");
     return body.leases ?? [];
   }
 
   /** Retrieve a lease by its UUID. */
   async get(leaseId: string): Promise<LeaseRecord> {
-    return super.get<LeaseRecord>(`/v1/leases/${encodeSeg(leaseId)}`);
+    return this._get<LeaseRecord>(`/v1/leases/${encodeSeg(leaseId)}`);
   }
 
   /** Revoke a lease immediately. */
@@ -444,7 +446,7 @@ class LeasesSection extends BaseSection {
 // ---------------------------------------------------------------------------
 
 interface RequestOptions {
-  params?: Record<string, string>;
+  params?: Record<string, string> | undefined;
   body?: unknown;
   expectBody?: boolean;
   /** Send the request a single time, whatever `maxRetries` says. */
@@ -617,7 +619,7 @@ export class WslVaultClient {
           response = await fetch(url, {
             method,
             headers,
-            body: body !== undefined ? JSON.stringify(body) : undefined,
+            body: body !== undefined ? JSON.stringify(body) : null,
             signal: controller.signal,
           });
         } finally {
