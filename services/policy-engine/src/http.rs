@@ -54,6 +54,8 @@ use crate::store::PolicyStoreBackend;
 pub struct AppState {
     pub store: Arc<dyn PolicyStoreBackend>,
     pub compiled: Arc<tokio::sync::RwLock<CompiledPolicies>>,
+    /// False once the compile task has ended; liveness then fails.
+    pub compiler_alive: Arc<std::sync::atomic::AtomicBool>,
 }
 
 // ---------------------------------------------------------------------------
@@ -70,6 +72,11 @@ pub struct PolicyRuleDto {
 pub struct PolicyDocumentDto {
     pub name: String,
     pub rules: Vec<PolicyRuleDto>,
+    /// Set on reads when the stored document can't be decoded and `rules` is
+    /// the deny-all enforced in its place, not what is stored. Never read
+    /// from a request.
+    #[serde(skip_deserializing, skip_serializing_if = "std::ops::Not::not")]
+    pub unreadable: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -103,6 +110,7 @@ pub struct ErrorResponse {
 
 fn doc_to_dto(doc: PolicyDocument) -> PolicyDocumentDto {
     PolicyDocumentDto {
+        unreadable: doc.unreadable,
         name: doc.name,
         rules: doc
             .rules
@@ -157,6 +165,7 @@ fn dto_to_doc(dto: PolicyDocumentDto) -> Result<PolicyDocument, String> {
     Ok(PolicyDocument {
         name: dto.name,
         rules,
+        unreadable: false,
     })
 }
 
@@ -234,11 +243,25 @@ async fn admin_caller_tenant(headers: &HeaderMap) -> Result<String, axum::respon
 // Handlers
 // ---------------------------------------------------------------------------
 
-async fn health_handler() -> impl IntoResponse {
-    (
-        StatusCode::OK,
-        Json(serde_json::json!({ "status": "ok", "service": "policy-engine" })),
-    )
+/// Liveness: 503 once the compile task has ended, so the pod is restarted
+/// rather than serve a snapshot nothing refreshes. A stale snapshot alone (the
+/// database unreachable) is not a liveness failure: that is `/ready`'s, and a
+/// shared database outage must not restart every pod.
+async fn health_handler(State(state): State<AppState>) -> impl IntoResponse {
+    if state
+        .compiler_alive
+        .load(std::sync::atomic::Ordering::SeqCst)
+    {
+        (
+            StatusCode::OK,
+            Json(serde_json::json!({ "status": "ok", "service": "policy-engine" })),
+        )
+    } else {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({ "status": "compiler stopped", "service": "policy-engine" })),
+        )
+    }
 }
 
 /// Readiness: 503 while the policy snapshot is stale (the store has not been
@@ -542,6 +565,7 @@ mod tests {
         AppState {
             store: Arc::new(PolicyStore::new()),
             compiled: Arc::new(tokio::sync::RwLock::new(CompiledPolicies::new())),
+            compiler_alive: Arc::new(std::sync::atomic::AtomicBool::new(true)),
         }
     }
 
@@ -769,6 +793,48 @@ mod tests {
         assert_eq!(
             call(&s, "GET", "/v1/policies", None, None).await,
             StatusCode::UNAUTHORIZED
+        );
+    }
+
+    // --- an unreadable policy ---------------------------------------------
+
+    /// A read of an undecodable policy carries `unreadable: true`, so an
+    /// admin can tell the enforced deny-all from a stored document; others
+    /// carry no such key, and a request can't set it.
+    #[test]
+    fn an_unreadable_policy_is_marked_on_reads_only() {
+        let doc = |unreadable| PolicyDocument {
+            name: "restrict".into(),
+            rules: vec![],
+            unreadable,
+        };
+        let shown = serde_json::to_value(doc_to_dto(doc(true))).unwrap();
+        assert_eq!(shown["unreadable"], true);
+        let shown = serde_json::to_value(doc_to_dto(doc(false))).unwrap();
+        assert!(shown.get("unreadable").is_none());
+
+        let sent: PolicyDocumentDto = serde_json::from_value(serde_json::json!({
+            "name": "restrict", "rules": [], "unreadable": true
+        }))
+        .unwrap();
+        assert!(!sent.unreadable);
+        assert!(!dto_to_doc(sent).unwrap().unreadable);
+    }
+
+    /// Liveness fails once the compile task has ended, and only then.
+    #[tokio::test]
+    async fn liveness_fails_once_the_compile_task_ends() {
+        let state = state();
+        assert_eq!(
+            call(&state, "GET", "/health", None, None).await,
+            StatusCode::OK
+        );
+        state
+            .compiler_alive
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            call(&state, "GET", "/health", None, None).await,
+            StatusCode::SERVICE_UNAVAILABLE
         );
     }
 

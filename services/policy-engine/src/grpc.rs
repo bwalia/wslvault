@@ -89,6 +89,7 @@ fn proto_to_domain_document(proto: ProtoPolicyDocument) -> Result<PolicyDocument
     Ok(PolicyDocument {
         name: proto.name,
         rules,
+        unreadable: false,
     })
 }
 
@@ -146,6 +147,7 @@ fn domain_to_proto_document(doc: PolicyDocument) -> ProtoPolicyDocument {
     ProtoPolicyDocument {
         name: doc.name,
         rules,
+        unreadable: doc.unreadable,
     }
 }
 
@@ -365,5 +367,50 @@ impl PolicyService for PolicyServiceImpl {
         Ok(Response::new(GetPolicyResponse {
             policy: Some(domain_to_proto_document(doc)),
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::PolicyStore;
+    use tonic::Code;
+
+    fn ask() -> Request<AuthorizeRequest> {
+        Request::new(AuthorizeRequest {
+            tenant_id: "t".into(),
+            principal_id: "p".into(),
+            policies: vec!["default".into()],
+            action: "read".into(),
+            resource: "secret/a".into(),
+        })
+    }
+
+    /// A snapshot that was never compiled (or went stale) is refused over gRPC
+    /// too: a NotReady pod still answers on connections callers already hold.
+    #[tokio::test]
+    async fn authorize_refuses_an_unservable_snapshot() {
+        let compiled = Arc::new(RwLock::new(CompiledPolicies::new()));
+        let svc = PolicyServiceImpl::new(Arc::new(PolicyStore::new()), Arc::clone(&compiled));
+        let err = svc.authorize(ask()).await.unwrap_err();
+        assert_eq!(err.code(), Code::Unavailable);
+
+        compiled.write().await.fresh_until =
+            Some(std::time::Instant::now() + std::time::Duration::from_secs(60));
+        let decision = svc.authorize(ask()).await.unwrap().into_inner();
+        assert!(!decision.allowed);
+    }
+
+    /// A read of an undecodable policy says so; a write never takes the flag.
+    #[test]
+    fn an_unreadable_policy_is_marked_on_reads_only() {
+        let doc = PolicyDocument {
+            name: "restrict".into(),
+            rules: vec![],
+            unreadable: true,
+        };
+        assert!(domain_to_proto_document(doc.clone()).unreadable);
+        let written = proto_to_domain_document(domain_to_proto_document(doc)).unwrap();
+        assert!(!written.unreadable);
     }
 }

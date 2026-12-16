@@ -100,6 +100,7 @@ fn decode_or_deny_all(document: &serde_json::Value, name: &str, tenant_id: &str)
                 paths: vec!["**".into()],
                 capabilities: [Capability::Deny].into(),
             }],
+            unreadable: true,
         }
     })
 }
@@ -250,6 +251,7 @@ mod tests {
         let doc = PolicyDocument {
             name: "reader".into(),
             rules: Vec::new(),
+            unreadable: false,
         };
         store.put_policy(&tid, doc).await.unwrap();
         assert!(store.get_policy(&tid, "reader").await.unwrap().is_some());
@@ -298,7 +300,8 @@ mod tests {
         let store = PgPolicyBackend::new(pool);
         let tid = tenant.to_string();
         let is_deny_all = |doc: &PolicyDocument| {
-            doc.name == "restrict"
+            doc.unreadable
+                && doc.name == "restrict"
                 && doc.rules.len() == 1
                 && doc.rules[0].paths == ["**"]
                 && doc.rules[0].capabilities == [Capability::Deny].into()
