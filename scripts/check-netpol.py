@@ -38,9 +38,6 @@ namespace = namespaces.pop() if namespaces else None
 KNOWN_CLOSED = {
     (f"{release}-secret-engine", "LEASE_MANAGER_ENDPOINT"):
         "secret-engine builds a lease client but never calls it; lease gRPC takes no tenant id",
-    (f"{release}-mcp-server", "VAULT_AUDIT_SERVICE_ADDR"):
-        "mcp-server POSTs events to audit-service's HTTP API, which serves only GET; "
-        "they never land either way (ingest is gRPC EmitEvent)",
 }
 
 workloads = {}  # name -> pod labels, env, named container ports
