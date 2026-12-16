@@ -330,3 +330,26 @@ impl CryptoService for CryptoServiceImpl {
         }))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every spelling of a tenant's UUID becomes one string; anything else
+    /// passes through unchanged.
+    #[test]
+    fn tenant_ids_are_canonicalised() {
+        let canonical = "0193e5a2-7c1d-7b3e-8f00-0123456789ab";
+        for spelling in [
+            canonical,
+            "0193E5A2-7C1D-7B3E-8F00-0123456789AB",
+            "{0193e5a2-7c1d-7b3e-8f00-0123456789ab}",
+            "urn:uuid:0193e5a2-7c1d-7b3e-8f00-0123456789ab",
+            "0193e5a27c1d7b3e8f000123456789ab",
+        ] {
+            assert_eq!(canonical_tenant(spelling).unwrap(), canonical, "{spelling}");
+        }
+        assert_eq!(canonical_tenant("tenant-A").unwrap(), "tenant-A");
+        assert!(canonical_tenant(" ").is_err());
+    }
+}

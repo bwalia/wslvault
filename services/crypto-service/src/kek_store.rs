@@ -624,11 +624,17 @@ impl KekStore {
                     return Ok((raw_kek, envelope.ciphertext_b64, 1));
                 }
                 // Another caller or replica persisted one first; use theirs.
+                // The unique index covers every state but the re-read loads
+                // only active and rotating_out, so finding none here means the
+                // tenant's version 1 is retired or destroyed, not a race.
                 get_tenant_kek_with_wrapped_key(scope.conn(), &tenant.0)
                     .await?
                     .ok_or_else(|| VaultError::Internal {
                         reason: format!(
-                            "tenant KEK for {tenant_id} conflicted on insert but cannot be read"
+                            "tenant {tenant_id} holds a tenant KEK that is not loadable \
+                             (retired or destroyed), so no new one can be minted; check the \
+                             tenant's purpose = 'tenant_kek' rows in system.key_descriptors \
+                             and how they left the active state"
                         ),
                     })?
             }
@@ -822,11 +828,15 @@ impl KekStore {
                 &desc,
                 &envelope.ciphertext_b64,
                 &raw_dek,
-                None,
+                false,
             )
             .await
-            .map_err(|e| VaultError::Internal {
-                reason: format!("Failed to persist DEK to DB: {e}"),
+            .map_err(|e| match e {
+                // Sealed mid-call: UNAVAILABLE, so the caller retries after unseal.
+                VaultError::Sealed => e,
+                e => VaultError::Internal {
+                    reason: format!("Failed to persist DEK to DB: {e}"),
+                },
             })?;
 
             debug!(tenant_id, key_id, "DEK persisted to database");
@@ -839,7 +849,7 @@ impl KekStore {
     }
 
     /// Write one DEK version and its `dek_upsert` replication event in one
-    /// transaction. With `rotating_from`, the key's existing versions move to
+    /// transaction. With `rotating`, the key's existing versions move to
     /// `rotating_out` in the same transaction.
     ///
     /// The event carries the DEK wrapped under the SHARED ROOT key rather than
@@ -856,7 +866,7 @@ impl KekStore {
         desc: &KeyDescriptor,
         wrapped_b64: &str,
         raw_dek: &[u8; 32],
-        rotating_from: Option<u32>,
+        rotating: bool,
     ) -> Result<(), VaultError> {
         let key_id = desc.id.0.to_string();
         let dek_wrapped_root = self.transport_wrap_dek(raw_dek, &key_id).await?;
@@ -864,7 +874,7 @@ impl KekStore {
         let tenant_id = tenant.0.to_string();
 
         let mut scope = pool.begin_tenant(tenant).await?;
-        if rotating_from.is_some() {
+        if rotating {
             update_key_state(scope.conn(), &desc.id, &KeyState::RotatingOut).await?;
         }
         // A concurrent rotation of the same key loses here, on the
@@ -1195,11 +1205,14 @@ impl KekStore {
                 &desc,
                 &envelope.ciphertext_b64,
                 &new_raw_dek,
-                Some(from_version),
+                true,
             )
             .await
-            .map_err(|e| VaultError::Internal {
-                reason: format!("Failed to persist rotated DEK to DB: {e}"),
+            .map_err(|e| match e {
+                VaultError::Sealed => e,
+                e => VaultError::Internal {
+                    reason: format!("Failed to persist rotated DEK to DB: {e}"),
+                },
             })?;
 
             debug!(
@@ -1365,9 +1378,9 @@ mod tests {
         let store = test_store().await;
         let tenant = "tenant-race";
 
-        // Fire many concurrent first-touch requests for the same tenant. The
-        // double-checked write-lock path must converge on a single KEK rather
-        // than generating a different key per racing caller.
+        // Fire many concurrent first-touch requests for the same tenant. They
+        // mint outside the cache lock, so the `entry().or_insert` under it must
+        // converge on a single KEK rather than a different key per caller.
         let mut handles = Vec::new();
         for _ in 0..16 {
             let s = store.clone();
@@ -1949,6 +1962,35 @@ mod tests {
         assert_eq!(store.rotate_dek(&tenant, &key_id).await.unwrap(), 2);
     }
 
+    /// Another replica's tenant KEK, inserted in a transaction left open, so a
+    /// mint of ours blocks on the unique index until it is committed.
+    async fn rival_kek_left_open(
+        pool: &DbPool,
+        tenant: &str,
+        raw: &[u8; 32],
+    ) -> sqlx::Transaction<'static, sqlx::Postgres> {
+        let aad = format!("tenant-kek:{tenant}");
+        let envelope = encrypt_with_dek(&[7u8; 32], raw, aad.as_bytes()).unwrap();
+        let desc = KeyDescriptor {
+            id: KeyId::new(),
+            version: 1,
+            algorithm: KeyAlgorithm::Aes256Gcm,
+            purpose: KeyPurpose::TenantKek,
+            state: KeyState::Active,
+            tenant_id: Some(tenant.to_string()),
+            created_at: chrono::Utc::now(),
+            rotated_at: None,
+            expires_at: None,
+        };
+        let mut other = pool.inner().begin().await.unwrap();
+        assert!(
+            insert_key_descriptor(&mut other, &desc, &envelope.ciphertext_b64, None)
+                .await
+                .unwrap()
+        );
+        other
+    }
+
     /// Another replica may persist the tenant's KEK between our read and our
     /// insert. The insert then loses on the unique index, and we must adopt the
     /// winner's KEK rather than fail. While we wait on it, other tenants'
@@ -1972,27 +2014,8 @@ mod tests {
         let warm = warm.to_string();
         store.get_or_create_tenant_kek(&warm).await.unwrap();
 
-        // The other replica's KEK, persisted in a transaction left open.
         let theirs = [9u8; 32];
-        let aad = format!("tenant-kek:{tenant}");
-        let envelope = encrypt_with_dek(&[7u8; 32], &theirs, aad.as_bytes()).unwrap();
-        let desc = KeyDescriptor {
-            id: KeyId::new(),
-            version: 1,
-            algorithm: KeyAlgorithm::Aes256Gcm,
-            purpose: KeyPurpose::TenantKek,
-            state: KeyState::Active,
-            tenant_id: Some(tenant.clone()),
-            created_at: chrono::Utc::now(),
-            rotated_at: None,
-            expires_at: None,
-        };
-        let mut other = pool.inner().begin().await.unwrap();
-        assert!(
-            insert_key_descriptor(&mut other, &desc, &envelope.ciphertext_b64, None)
-                .await
-                .unwrap()
-        );
+        let other = rival_kek_left_open(&pool, &tenant, &theirs).await;
 
         // Ours sees no KEK yet, mints one, and its insert waits on the open row.
         let mint = tokio::spawn({
@@ -2023,5 +2046,28 @@ mod tests {
             *store.get_or_create_tenant_kek(&tenant).await.unwrap(),
             theirs
         );
+    }
+
+    /// A seal that lands while a mint waits on the database must win: the KEK
+    /// the mint then adopts must be refused, not cached, or it would outlive
+    /// the root key in memory.
+    #[tokio::test]
+    async fn a_seal_during_a_mint_keeps_the_kek_out_of_the_cache() {
+        let Some((store, pool, tenant)) = db_store().await else {
+            return;
+        };
+        let other = rival_kek_left_open(&pool, &tenant, &[9u8; 32]).await;
+
+        let mint = tokio::spawn({
+            let (store, tenant) = (store.clone(), tenant.clone());
+            async move { store.get_or_create_tenant_kek(&tenant).await }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        store.inner.seal.seal().await;
+        store.forget_keys().await;
+        other.commit().await.unwrap();
+
+        assert!(matches!(mint.await.unwrap(), Err(VaultError::Sealed)));
+        assert!(store.inner.tenant_keks.read().await.is_empty());
     }
 }
