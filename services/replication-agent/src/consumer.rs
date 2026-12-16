@@ -68,8 +68,9 @@ pub async fn run_consumer_loop(
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 struct Cursor {
     /// The pre-044 offset: how many events have been received the old way.
-    /// Frozen once the peer serves positions, so rolling either side back
-    /// replays from there rather than skipping.
+    /// Frozen once the peer serves positions, so a peer rolled back to before
+    /// 044 replays from there rather than skipping. This agent rolled back
+    /// does not replay: see [`stored_offset`].
     offset: i64,
     /// The last event handled, once the peer serves positions
     /// (044_replication_cursor.sql): its (`txid`, `seq`) and its id, which the
@@ -444,6 +445,29 @@ async fn retry_parked(
     Ok(waiting)
 }
 
+/// The offset as `region_sequences.sequence` holds it. Once the peer serves
+/// positions it is stored as `-(offset + 1)`. An agent from before 044, rolled
+/// back to, sends it to the peer as its offset and is served nothing, so it
+/// applies nothing: it would otherwise replay every event since the frozen
+/// offset through its applier, which applies an API key's fields whatever
+/// their age and so undoes newer edits. Replication from the peer pauses
+/// until the agent is rolled forward, which resumes from the position.
+fn stored_offset(cursor: &Cursor) -> i64 {
+    match cursor.position {
+        Some(_) => -(cursor.offset + 1),
+        None => cursor.offset,
+    }
+}
+
+/// The offset from `region_sequences.sequence`; see [`stored_offset`].
+fn read_offset(stored: i64) -> i64 {
+    if stored < 0 {
+        -(stored + 1)
+    } else {
+        stored
+    }
+}
+
 /// The cursor for a peer, and why replication from it is halted, if it is.
 async fn get_cursor(pool: &DbPool, region_id: &str) -> anyhow::Result<(Cursor, Option<String>)> {
     // (sequence, cursor_txid, cursor_seq, cursor_event_id, halted_reason)
@@ -463,9 +487,9 @@ async fn get_cursor(pool: &DbPool, region_id: &str) -> anyhow::Result<(Cursor, O
     .await?;
 
     Ok(match row {
-        Some((offset, txid, seq, id, halted)) => (
+        Some((stored, txid, seq, id, halted)) => (
             Cursor {
-                offset,
+                offset: read_offset(stored),
                 position: txid.zip(seq).zip(id).map(|((t, s), i)| (t, s, i)),
             },
             halted,
@@ -493,7 +517,7 @@ async fn save_cursor(
         "#,
     )
     .bind(region_id)
-    .bind(cursor.offset)
+    .bind(stored_offset(&cursor))
     .bind(cursor.position.map(|p| p.0))
     .bind(cursor.position.map(|p| p.1))
     .bind(cursor.position.map(|p| p.2))
@@ -575,6 +599,27 @@ mod tests {
                 position: Some((50, 1, id)),
             }
         );
+    }
+
+    /// Once the peer serves positions, an agent from before 044 reads an offset
+    /// that the peer serves nothing from; this agent reads its own back.
+    #[test]
+    fn a_rolled_back_agent_cannot_replay() {
+        let id = uuid::Uuid::now_v7();
+        for offset in [0, 1, 41] {
+            let old_way = Cursor {
+                offset,
+                position: None,
+            };
+            assert_eq!(stored_offset(&old_way), offset);
+            let positioned = Cursor {
+                offset,
+                position: Some((50, 1, id)),
+            };
+            assert!(stored_offset(&positioned) < 0);
+            assert_eq!(read_offset(stored_offset(&positioned)), offset);
+            assert_eq!(read_offset(stored_offset(&old_way)), offset);
+        }
     }
 
     /// The JSON a peer that predates 044 sends still parses.
@@ -708,6 +753,16 @@ mod tests {
             }
         );
         assert_eq!(halted, None);
+        let stored: i64 =
+            sqlx::query_scalar("SELECT sequence FROM system.region_sequences WHERE region_id = $1")
+                .bind(&peer.region_id)
+                .fetch_one(db)
+                .await
+                .unwrap();
+        assert_eq!(
+            stored, -1,
+            "an agent from before 044 reads no usable offset"
+        );
 
         // Once its tenant exists the parked event applies on retry, and then
         // the delete behind it. Then the peer refuses the position, and

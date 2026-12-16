@@ -41,7 +41,10 @@
 --   after them.
 --
 --   region_sequences keeps the old offset (`sequence`), frozen once a peer
---   serves positions, so rolling either side back replays rather than skips.
+--   serves positions, so a peer rolled back replays rather than skips. It is
+--   then stored as -(offset + 1): an agent rolled back to before 044 is served
+--   nothing from it, and pauses, rather than replay every event since through
+--   its applier, which undoes newer API key edits.
 --   A peer checks it still holds the last event a reader had from it
 --   (cursor_event_id). If not (its database was restored, or it failed over
 --   and lost its last commits), its transaction ids may be reused below the
