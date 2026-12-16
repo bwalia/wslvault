@@ -684,6 +684,12 @@ impl OidcManagerDeviceExt for OidcManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::lease_client::lease_proto::{
+        lease_service_server::{LeaseService, LeaseServiceServer},
+        CreateLeaseRequest, CreateLeaseResponse, GetLeaseRequest, GetLeaseResponse,
+        ListLeasesRequest, ListLeasesResponse, RenewLeaseRequest, RenewLeaseResponse,
+        RevokeLeaseRequest, RevokeLeaseResponse,
+    };
 
     // ── Device-code state machine (pure-logic tests) ──────────────────────────
 
@@ -845,10 +851,52 @@ mod tests {
         assert!(config.client_secret.is_none());
     }
 
+    /// A lease-manager whose lease id is the lease's target, so a test can
+    /// read whose lease it created.
+    struct EchoLeases;
+
+    #[tonic::async_trait]
+    impl LeaseService for EchoLeases {
+        async fn create_lease(
+            &self,
+            req: tonic::Request<CreateLeaseRequest>,
+        ) -> Result<tonic::Response<CreateLeaseResponse>, tonic::Status> {
+            Ok(tonic::Response::new(CreateLeaseResponse {
+                lease_id: req.into_inner().target_data,
+                ..Default::default()
+            }))
+        }
+        async fn get_lease(
+            &self,
+            _: tonic::Request<GetLeaseRequest>,
+        ) -> Result<tonic::Response<GetLeaseResponse>, tonic::Status> {
+            Err(tonic::Status::unimplemented("test"))
+        }
+        async fn renew_lease(
+            &self,
+            _: tonic::Request<RenewLeaseRequest>,
+        ) -> Result<tonic::Response<RenewLeaseResponse>, tonic::Status> {
+            Err(tonic::Status::unimplemented("test"))
+        }
+        async fn revoke_lease(
+            &self,
+            _: tonic::Request<RevokeLeaseRequest>,
+        ) -> Result<tonic::Response<RevokeLeaseResponse>, tonic::Status> {
+            Err(tonic::Status::unimplemented("test"))
+        }
+        async fn list_leases(
+            &self,
+            _: tonic::Request<ListLeasesRequest>,
+        ) -> Result<tonic::Response<ListLeasesResponse>, tonic::Status> {
+            Err(tonic::Status::unimplemented("test"))
+        }
+    }
+
     /// A device-flow login is named `oidc:<provider>:<sub>`, as the gRPC
-    /// OIDC login is: an IdP subject that reads as another method's
-    /// principal on its own (`azure:<oid>`) is not issued bare. Runs the
-    /// whole flow against an in-process IdP.
+    /// OIDC login is, and so is the owner of its token lease: an IdP subject
+    /// that reads as another method's principal on its own (`azure:<oid>`)
+    /// is not issued bare. Runs the whole flow against an in-process IdP and
+    /// lease-manager.
     #[tokio::test]
     async fn the_principal_names_the_provider() {
         use axum::routing::get;
@@ -930,6 +978,19 @@ mod tests {
         );
         let tokens = TokenManager::new(b"device-flow-test-secret-at-least-32-bytes");
 
+        // The lease client is process-wide; no other test sets it or asserts
+        // a lease id, and the channel dies with this test's runtime.
+        let leases = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let lease_url = format!("http://{}", leases.local_addr().unwrap());
+        let incoming =
+            tonic::transport::server::TcpIncoming::from_listener(leases, true, None).unwrap();
+        tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_service(LeaseServiceServer::new(EchoLeases))
+                .serve_with_incoming(incoming),
+        );
+        crate::lease_client::init(lease_url);
+
         let started = flow.start().await.unwrap();
         let polled = flow
             .poll(&started.device_code, &tokens, None)
@@ -939,6 +1000,11 @@ mod tests {
         let claims = tokens.validate_token(&polled.token).unwrap();
         assert_eq!(claims.sub, "oidc:corp:azure:3f2b8c1e");
         assert_eq!(claims.tenant_id, "t1");
+        let lease = polled.lease_id.expect("a token lease");
+        assert!(
+            lease.contains(r#""principal_id":"oidc:corp:azure:3f2b8c1e""#),
+            "{lease}"
+        );
     }
 
     /// External-network test that exercises the full device flow against a real
