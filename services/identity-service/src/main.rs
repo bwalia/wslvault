@@ -325,6 +325,15 @@ async fn main() -> Result<(), anyhow::Error> {
                     config.account_tenant_map = map;
                 }
             }
+            config.server_id_header_value = std::env::var("VAULT_AWS_IAM_SERVER_ID_HEADER_VALUE")
+                .ok()
+                .filter(|v| !v.is_empty());
+            if config.server_id_header_value.is_none() {
+                warn!(
+                    "VAULT_AWS_IAM_SERVER_ID_HEADER_VALUE is not set: a login request signed \
+                     for another server is accepted here"
+                );
+            }
             info!("AWS IAM authentication enabled");
             Some(Arc::new(aws_iam::AwsIamManager::new(config).map_err(
                 |e| {

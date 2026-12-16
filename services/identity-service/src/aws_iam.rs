@@ -12,6 +12,13 @@
 //!    to restrict which identities may authenticate.
 //!
 //! This is the same approach used by HashiCorp Vault's `aws` auth method.
+//!
+//! Only a `GetCallerIdentity` request is forwarded. A signed request is good
+//! for about 15 minutes, to whoever holds it; with a server ID configured
+//! (`VAULT_AWS_IAM_SERVER_ID_HEADER_VALUE`, Vault's
+//! `iam_server_id_header_value`) a request is accepted only if it signs
+//! `X-Vault-AWS-IAM-Server-ID` with that value, so a request a client signed
+//! for another server cannot be replayed here.
 
 use std::collections::HashMap;
 
@@ -40,7 +47,14 @@ pub struct AwsIamConfig {
 
     /// HTTP client timeout for the STS replay call.
     pub sts_timeout_seconds: u64,
+
+    /// When set, a request must sign [`SERVER_ID_HEADER`] with this value.
+    /// Unset accepts a request signed for any server.
+    pub server_id_header_value: Option<String>,
 }
+
+/// The header binding a signed request to one server, as Vault names it.
+pub const SERVER_ID_HEADER: &str = "X-Vault-AWS-IAM-Server-ID";
 
 impl Default for AwsIamConfig {
     fn default() -> Self {
@@ -50,6 +64,7 @@ impl Default for AwsIamConfig {
             default_policies: Vec::new(),
             bound_iam_role_arns: Vec::new(),
             sts_timeout_seconds: 10,
+            server_id_header_value: None,
         }
     }
 }
@@ -109,6 +124,12 @@ pub enum AwsIamError {
 
     #[error("failed to build HTTP client for AWS IAM: {0}")]
     HttpClientBuild(String),
+
+    #[error("the signed request is not an STS GetCallerIdentity call")]
+    NotGetCallerIdentity,
+
+    #[error("the signed request does not sign this server's {SERVER_ID_HEADER}")]
+    ServerIdNotSigned,
 }
 
 impl AwsIamManager {
@@ -161,7 +182,18 @@ impl AwsIamManager {
         let headers: HashMap<String, String> = serde_json::from_str(iam_request_headers_json)
             .map_err(|e| AwsIamError::ParseError(format!("parse headers JSON: {e}")))?;
 
-        // Replay the signed request to STS.
+        // Whatever else the caller signed, STS would run here with its
+        // signature: only the call that reveals who signed it goes out.
+        if !is_get_caller_identity(&body_bytes, &headers) {
+            return Err(AwsIamError::NotGetCallerIdentity);
+        }
+        if let Some(server_id) = &self.config.server_id_header_value {
+            if !signs_server_id(&headers, server_id) {
+                return Err(AwsIamError::ServerIdNotSigned);
+            }
+        }
+
+        // Replay the signed request to STS. Always a POST, as signed.
         let mut request_builder = self.http_client.post(iam_request_url).body(body_bytes);
 
         for (key, value) in &headers {
@@ -307,12 +339,8 @@ fn arn_matches(pattern: &str, arn: &str) -> bool {
     pattern == arn
 }
 
-// ---------------------------------------------------------------------------
-// Unit tests
-// ---------------------------------------------------------------------------
-
 /// Whether `url` names the same scheme, host and port as the configured STS
-/// endpoint.
+/// endpoint, at its root: STS also reads an action from the query string.
 fn is_configured_sts_url(url: &str, endpoint: &str) -> bool {
     let (Ok(u), Ok(e)) = (reqwest::Url::parse(url), reqwest::Url::parse(endpoint)) else {
         return false;
@@ -322,11 +350,242 @@ fn is_configured_sts_url(url: &str, endpoint: &str) -> bool {
         && u.password().is_none()
         && u.host_str() == e.host_str()
         && u.port_or_known_default() == e.port_or_known_default()
+        && u.path() == "/"
+        && u.query().is_none()
+        && u.fragment().is_none()
 }
+
+/// Every value of the header `name`, in whatever case the caller wrote it.
+fn header_values<'a>(headers: &'a HashMap<String, String>, name: &str) -> Vec<&'a str> {
+    headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.as_str())
+        .collect()
+}
+
+/// Whether the request is STS `GetCallerIdentity` and nothing else: a form
+/// whose only parameters are that action and STS's one API version.
+fn is_get_caller_identity(body: &[u8], headers: &HashMap<String, String>) -> bool {
+    let is_form = match header_values(headers, "content-type")[..] {
+        [content_type] => content_type.split(';').next().is_some_and(|media| {
+            media
+                .trim()
+                .eq_ignore_ascii_case("application/x-www-form-urlencoded")
+        }),
+        _ => false,
+    };
+    let mut params: Vec<&[u8]> = body.split(|b| *b == b'&').collect();
+    params.sort_unstable();
+    is_form
+        && params
+            == [
+                b"Action=GetCallerIdentity".as_slice(),
+                b"Version=2011-06-15",
+            ]
+}
+
+/// Whether the request carries [`SERVER_ID_HEADER`] once, with `expected`,
+/// and its SigV4 `Authorization` header lists it in `SignedHeaders`, so STS
+/// refuses the request if the value was added or changed after signing.
+fn signs_server_id(headers: &HashMap<String, String>, expected: &str) -> bool {
+    let (values, authorization) = (
+        header_values(headers, SERVER_ID_HEADER),
+        header_values(headers, "authorization"),
+    );
+    let ([value], [authorization]) = (&values[..], &authorization[..]) else {
+        return false;
+    };
+    // `AWS4-HMAC-SHA256 Credential=…, SignedHeaders=content-type;host;…, Signature=…`
+    let mut signed = authorization
+        .split([',', ' '])
+        .filter_map(|part| part.strip_prefix("SignedHeaders="));
+    *value == expected
+        && match (signed.next(), signed.next()) {
+            (Some(names), None) => names
+                .split(';')
+                .any(|name| name.eq_ignore_ascii_case(SERVER_ID_HEADER)),
+            _ => false,
+        }
+}
+
+// ---------------------------------------------------------------------------
+// Unit tests
+// ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Nothing listens here, so a request that passes every check fails to
+    /// reach STS: `StsRequestFailed` means "accepted", and no test calls AWS.
+    const NO_STS: &str = "https://127.0.0.1:1";
+    const GET_CALLER_IDENTITY: &str = "Action=GetCallerIdentity&Version=2011-06-15";
+    const FORM: &str = "application/x-www-form-urlencoded; charset=utf-8";
+    const SIGNED_WITH_SERVER_ID: &str = "AWS4-HMAC-SHA256 \
+        Credential=AKIDEXAMPLE/20261216/us-east-1/sts/aws4_request, \
+        SignedHeaders=content-type;host;x-amz-date;x-vault-aws-iam-server-id, \
+        Signature=0123abcd";
+    const SIGNED_WITHOUT_SERVER_ID: &str = "AWS4-HMAC-SHA256 \
+        Credential=AKIDEXAMPLE/20261216/us-east-1/sts/aws4_request, \
+        SignedHeaders=content-type;host;x-amz-date, Signature=0123abcd";
+
+    fn manager(server_id: Option<&str>) -> AwsIamManager {
+        AwsIamManager::new(AwsIamConfig {
+            sts_endpoint: NO_STS.into(),
+            server_id_header_value: server_id.map(String::from),
+            sts_timeout_seconds: 2,
+            ..AwsIamConfig::default()
+        })
+        .unwrap()
+    }
+
+    async fn refusal(
+        manager: &AwsIamManager,
+        url: &str,
+        body: &str,
+        headers: &[(&str, &str)],
+    ) -> AwsIamError {
+        let body = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, body);
+        let headers: HashMap<_, _> = headers.iter().copied().collect();
+        manager
+            .validate(url, &body, &serde_json::to_string(&headers).unwrap(), "")
+            .await
+            .expect_err("no request reaches a real STS here")
+    }
+
+    fn accepted(err: &AwsIamError) -> bool {
+        matches!(err, AwsIamError::StsRequestFailed(_))
+    }
+
+    #[tokio::test]
+    async fn only_get_caller_identity_is_forwarded() {
+        let m = manager(None);
+        let url = &format!("{NO_STS}/");
+        let form = [("Content-Type", FORM)];
+
+        let err = refusal(&m, url, GET_CALLER_IDENTITY, &form).await;
+        assert!(accepted(&err), "{err}");
+        let err = refusal(
+            &m,
+            url,
+            "Version=2011-06-15&Action=GetCallerIdentity",
+            &form,
+        )
+        .await;
+        assert!(accepted(&err), "parameter order is the signer's: {err}");
+        let err = refusal(
+            &m,
+            url,
+            GET_CALLER_IDENTITY,
+            &[("content-type", "application/x-www-form-urlencoded")],
+        )
+        .await;
+        assert!(accepted(&err), "{err}");
+
+        for body in [
+            "Action=AssumeRole&Version=2011-06-15&RoleArn=arn:aws:iam::1:role/r&RoleSessionName=s",
+            "Action=GetCallerIdentity&Version=2011-06-15&Action=AssumeRole",
+            "Action=GetCallerIdentity&Version=2011-06-15&",
+            "Action=GetCallerIdentity",
+            "",
+        ] {
+            let err = refusal(&m, url, body, &form).await;
+            assert!(
+                matches!(err, AwsIamError::NotGetCallerIdentity),
+                "{body}: {err}"
+            );
+        }
+        for headers in [
+            &[][..],
+            &[("Content-Type", "application/x-amz-json-1.1")][..],
+            &[("Content-Type", FORM), ("content-type", FORM)][..],
+        ] {
+            let err = refusal(&m, url, GET_CALLER_IDENTITY, headers).await;
+            assert!(
+                matches!(err, AwsIamError::NotGetCallerIdentity),
+                "{headers:?}: {err}"
+            );
+        }
+
+        // STS also reads an action from the query string.
+        let err = refusal(
+            &m,
+            &format!("{NO_STS}/?Action=AssumeRole"),
+            GET_CALLER_IDENTITY,
+            &form,
+        )
+        .await;
+        assert!(matches!(err, AwsIamError::InvalidUrl(_)), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_configured_server_id_must_be_signed_with_its_value() {
+        let url = &format!("{NO_STS}/");
+        let request = |id: Option<(&'static str, &'static str)>, auth: &'static str| {
+            let mut h = vec![("Content-Type", FORM), ("Authorization", auth)];
+            h.extend(id);
+            h
+        };
+        let server_id = (SERVER_ID_HEADER, "vault.example.com");
+        let ours = Some(server_id);
+
+        // Unset: a request signed for any server is accepted, as before.
+        let err = refusal(
+            &manager(None),
+            url,
+            GET_CALLER_IDENTITY,
+            &request(None, SIGNED_WITHOUT_SERVER_ID),
+        )
+        .await;
+        assert!(accepted(&err), "{err}");
+
+        let m = manager(Some("vault.example.com"));
+        let err = refusal(
+            &m,
+            url,
+            GET_CALLER_IDENTITY,
+            &request(ours, SIGNED_WITH_SERVER_ID),
+        )
+        .await;
+        assert!(accepted(&err), "{err}");
+        let lower = Some(("x-vault-aws-iam-server-id", "vault.example.com"));
+        let err = refusal(
+            &m,
+            url,
+            GET_CALLER_IDENTITY,
+            &request(lower, SIGNED_WITH_SERVER_ID),
+        )
+        .await;
+        assert!(accepted(&err), "header names are case-insensitive: {err}");
+
+        let mut duplicated = request(ours, SIGNED_WITH_SERVER_ID);
+        duplicated.push(("x-vault-aws-iam-server-id", "vault.example.com"));
+        let mut two_lists = request(ours, SIGNED_WITH_SERVER_ID);
+        two_lists[1].1 =
+            "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20261216/us-east-1/sts/aws4_request, \
+            SignedHeaders=content-type;host, SignedHeaders=x-vault-aws-iam-server-id, Signature=0";
+        for (why, headers) in [
+            ("missing", request(None, SIGNED_WITH_SERVER_ID)),
+            (
+                "another server's",
+                request(
+                    Some((SERVER_ID_HEADER, "other.example.com")),
+                    SIGNED_WITH_SERVER_ID,
+                ),
+            ),
+            ("not signed", request(ours, SIGNED_WITHOUT_SERVER_ID)),
+            ("given twice", duplicated),
+            ("two SignedHeaders", two_lists),
+            ("no Authorization", vec![("Content-Type", FORM), server_id]),
+        ] {
+            let err = refusal(&m, url, GET_CALLER_IDENTITY, &headers).await;
+            assert!(
+                matches!(err, AwsIamError::ServerIdNotSigned),
+                "{why}: {err}"
+            );
+        }
+    }
 
     #[test]
     fn only_the_configured_sts_host_is_accepted() {
@@ -346,6 +605,13 @@ mod tests {
             "https://sts.amazonaws.com:8443/",
             sts
         ));
+        assert!(is_configured_sts_url("https://sts.amazonaws.com", sts));
+        assert!(!is_configured_sts_url("https://sts.amazonaws.com/x", sts));
+        assert!(!is_configured_sts_url(
+            "https://sts.amazonaws.com/?Action=AssumeRole",
+            sts
+        ));
+        assert!(!is_configured_sts_url("https://sts.amazonaws.com/#f", sts));
     }
 
     #[test]
