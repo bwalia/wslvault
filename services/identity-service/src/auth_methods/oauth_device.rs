@@ -428,10 +428,15 @@ impl DeviceFlowManager {
             states.remove(device_code);
         }
 
+        // Named like the gRPC OIDC login (`grpc.rs`), so one person is one
+        // principal, and an IdP's subject never reads as another login
+        // method's principal (`k8s:…`, `azure:…`) or as an API key's id.
+        let principal_id = format!("oidc:{}:{}", state.provider_name, oidc_result.subject);
+
         let (token, expires_at) = crate::signing_keys::issue(
             token_manager,
             signing_keys,
-            &oidc_result.subject,
+            &principal_id,
             &oidc_result.tenant_id,
             oidc_result.policies.clone(),
             DEVICE_JWT_TTL_SECONDS,
@@ -442,14 +447,14 @@ impl DeviceFlowManager {
 
         info!(
             provider = %state.provider_name,
-            subject = %oidc_result.subject,
+            principal_id = %principal_id,
             tenant_id = %oidc_result.tenant_id,
             "device flow authentication completed; JWT issued"
         );
 
         let lease_id = crate::lease_client::try_create_token_lease(
             &oidc_result.tenant_id,
-            &oidc_result.subject,
+            &principal_id,
             &token,
             DEVICE_JWT_TTL_SECONDS,
         )
@@ -838,6 +843,102 @@ mod tests {
 
         let config: DeviceOidcConfig = serde_json::from_value(json).unwrap();
         assert!(config.client_secret.is_none());
+    }
+
+    /// A device-flow login is named `oidc:<provider>:<sub>`, as the gRPC
+    /// OIDC login is: an IdP subject that reads as another method's
+    /// principal on its own (`azure:<oid>`) is not issued bare. Runs the
+    /// whole flow against an in-process IdP.
+    #[tokio::test]
+    async fn the_principal_names_the_provider() {
+        use axum::routing::get;
+        use base64::Engine as _;
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+        use serde_json::json;
+
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).unwrap();
+        let public = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let x = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(public.public_key());
+        let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::EdDSA);
+        header.kid = Some("k1".into());
+        let now = chrono::Utc::now().timestamp();
+        let id_token = jsonwebtoken::encode(
+            &header,
+            &json!({
+                "iss": "https://idp.test", "aud": "wslvault", "sub": "azure:3f2b8c1e",
+                "iat": now, "exp": now + 300, "tenant_id": "t1",
+            }),
+            &jsonwebtoken::EncodingKey::from_ed_der(pkcs8.as_ref()),
+        )
+        .unwrap();
+        let jwks = json!({"keys": [{
+            "kty": "OKP", "crv": "Ed25519", "x": x, "kid": "k1", "alg": "EdDSA",
+        }]});
+
+        let idp = Router::new()
+            .route(
+                "/device",
+                post(|| async {
+                    Json(json!({
+                        "device_code": "dc", "user_code": "U",
+                        "verification_uri": "https://idp.test/device", "expires_in": 600,
+                    }))
+                }),
+            )
+            .route(
+                "/token",
+                post(move || {
+                    let id_token = id_token.clone();
+                    async move { Json(json!({ "id_token": id_token })) }
+                }),
+            )
+            .route(
+                "/jwks",
+                get(move || {
+                    let jwks = jwks.clone();
+                    async move { Json(jwks) }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, idp).await });
+
+        let provider = crate::oidc::OidcProviderConfig {
+            issuer: "https://idp.test".into(),
+            client_id: "wslvault".into(),
+            client_secret: None,
+            jwks_uri: Some(format!("{base}/jwks")),
+            claims_mapping: crate::oidc::ClaimsMapping {
+                tenant_id_claim: None,
+                policies_claim: None,
+                default_policies: Some(vec!["default".into()]),
+            },
+        };
+        let flow = DeviceFlowManager::new(
+            DeviceOidcConfig {
+                provider_name: "corp".into(),
+                client_id: "wslvault".into(),
+                client_secret: None,
+                scopes: None,
+                device_authorization_endpoint: Some(format!("{base}/device")),
+                token_endpoint: Some(format!("{base}/token")),
+            },
+            Arc::new(OidcManager::new(HashMap::from([(
+                "corp".to_string(),
+                provider,
+            )]))),
+        );
+        let tokens = TokenManager::new(b"device-flow-test-secret-at-least-32-bytes");
+
+        let started = flow.start().await.unwrap();
+        let polled = flow
+            .poll(&started.device_code, &tokens, None)
+            .await
+            .unwrap();
+
+        let claims = tokens.validate_token(&polled.token).unwrap();
+        assert_eq!(claims.sub, "oidc:corp:azure:3f2b8c1e");
+        assert_eq!(claims.tenant_id, "t1");
     }
 
     /// External-network test that exercises the full device flow against a real
