@@ -7,6 +7,7 @@
 //!      matches path patterns, and applies the deny-wins rule.
 
 use std::collections::HashMap;
+use std::time::Instant;
 
 use tracing::{debug, trace};
 
@@ -27,14 +28,26 @@ use crate::model::{Capability, PolicyDecision, PolicyRule};
 pub struct CompiledPolicies {
     /// Map from (tenant_id, policy name) to its compiled rule list.
     pub policies: HashMap<(String, String), Vec<PolicyRule>>,
+    /// Until when this snapshot may be served. `None` until a read of the
+    /// store has succeeded. A replica that cannot reach the store must stop
+    /// answering: a policy deleted through another replica would otherwise
+    /// keep granting here for as long as the outage lasts.
+    pub fresh_until: Option<Instant>,
 }
 
 impl CompiledPolicies {
     /// Create a new, empty compiled policy set.
     pub fn new() -> Self {
-        Self {
-            policies: HashMap::new(),
-        }
+        Self::default()
+    }
+
+    /// Whether this snapshot may still be served.
+    pub fn is_fresh(&self) -> bool {
+        self.is_fresh_at(Instant::now())
+    }
+
+    fn is_fresh_at(&self, now: Instant) -> bool {
+        self.fresh_until.is_some_and(|until| now < until)
     }
 
     /// Insert or replace a single policy within a tenant.
@@ -284,6 +297,7 @@ mod tests {
 
     use super::*;
     use crate::model::{Capability, PolicyRule};
+    use std::time::Duration;
 
     /// Tenant every helper-built policy belongs to, unless stated otherwise.
     const T: &str = "tenant-a";
@@ -480,5 +494,21 @@ mod tests {
             ),
             PolicyDecision::Deny { .. }
         ));
+    }
+
+    /// A snapshot nobody compiled from the store is never servable, and one
+    /// that was stops being servable once its age passes the bound.
+    #[test]
+    fn a_snapshot_is_servable_only_until_it_goes_stale() {
+        let now = Instant::now();
+        assert!(!CompiledPolicies::new().is_fresh_at(now));
+
+        let snapshot = CompiledPolicies {
+            fresh_until: Some(now + Duration::from_secs(30)),
+            ..CompiledPolicies::new()
+        };
+        assert!(snapshot.is_fresh_at(now));
+        assert!(snapshot.is_fresh_at(now + Duration::from_secs(29)));
+        assert!(!snapshot.is_fresh_at(now + Duration::from_secs(30)));
     }
 }
