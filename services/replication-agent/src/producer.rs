@@ -9,7 +9,7 @@ use axum::extract::{Query, State};
 use axum::http::StatusCode;
 use axum::response::Json;
 use serde::Deserialize;
-use tracing::error;
+use tracing::{error, warn};
 use wslvault_storage::pool::DbPool;
 
 use crate::consumer::ReplicationEvent;
@@ -67,7 +67,7 @@ pub async fn get_events_handler(
         let msg = "this peer's agent predates 044 but its cursor is a position: roll it \
                    forward to resume replication from here"
             .to_string();
-        error!(peer = region, "{msg}");
+        warn!(peer = region, "{msg}");
         return Err((StatusCode::BAD_REQUEST, msg));
     }
     let db = pool.inner();
