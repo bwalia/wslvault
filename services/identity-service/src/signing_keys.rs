@@ -221,6 +221,19 @@ impl SigningKeys {
         Ok(claims)
     }
 
+    /// Trust `public_key` as `kid`'s, owned by `tenant_id` (`None`: the
+    /// system key), without a database row. For tests elsewhere in the crate.
+    #[cfg(test)]
+    pub(crate) async fn trust(&self, kid: &str, public_key: &[u8], tenant_id: Option<Uuid>) {
+        self.public_cache.write().await.insert(
+            kid.to_string(),
+            (
+                (public_key.to_vec(), owner_label(tenant_id)),
+                Instant::now(),
+            ),
+        );
+    }
+
     /// Public key for a `kid`, cached for [`JWKS_CACHE_TTL`], the same time
     /// other services trust their JWKS for. The key is immutable, but its
     /// state is not: a key retired in the database must stop verifying here
