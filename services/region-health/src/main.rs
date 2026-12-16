@@ -98,6 +98,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::env::var("REGION_HEALTH_LISTEN_ADDR").unwrap_or_else(|_| "0.0.0.0:8092".to_string());
     let addr: std::net::SocketAddr = listen_addr.parse()?;
 
+    info!(addr = %addr, "region-health HTTP server starting");
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    axum::serve(listener, router(state)).await?;
+
+    Ok(())
+}
+
+fn router(state: AppState) -> Router {
     // Everything under /v1/sys is operator surface: the region topology, the
     // node inventory, and a promote that forces a failover. None of it was
     // gated on anything at all — any caller that could open a socket to this
@@ -112,17 +120,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_state(state.clone())
         .layer(axum::middleware::from_fn(require_platform_admin));
 
-    let app = Router::new()
+    Router::new()
         .route("/health", get(health::health_handler))
         .route("/ready", get(readiness_handler))
         .with_state(state)
-        .merge(operator_routes);
-
-    info!(addr = %addr, "region-health HTTP server starting");
-    let listener = tokio::net::TcpListener::bind(addr).await?;
-    axum::serve(listener, app).await?;
-
-    Ok(())
+        .merge(operator_routes)
 }
 
 /// Connect the database (with retry/backoff), publish the pool, then run leader
@@ -267,7 +269,18 @@ async fn promote_region(
     Extension(identity): Extension<Identity>,
     Path(region_id): Path<String>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), StatusCode> {
-    let pool = state.pool()?;
+    let pool = match state.pool() {
+        Ok(pool) => pool,
+        Err(status) => {
+            // Refused, but still an attempt on record, with who made it.
+            let refused = Err(anyhow::anyhow!("the database is not connected yet"));
+            state
+                .audit
+                .promote(&identity, &region_id, &state.local_region, &refused)
+                .await;
+            return Err(status);
+        }
+    };
     let result = failover::trigger_failover(pool, &region_id, &state.local_region).await;
     state
         .audit
@@ -322,6 +335,14 @@ mod tests {
     use super::*;
     use crate::audit::{test_server, PROMOTES_UNAUDITED};
     use axum::response::IntoResponse;
+    use tower::ServiceExt;
+
+    /// Every test that sends a record holds this, so a test reading the
+    /// process-wide `PROMOTES_UNAUDITED` sees only its own promotes.
+    async fn serial() -> tokio::sync::MutexGuard<'static, ()> {
+        static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        LOCK.lock().await
+    }
 
     fn operator() -> Identity {
         Identity {
@@ -333,9 +354,11 @@ mod tests {
         }
     }
 
-    fn state(pool: DbPool, audit_url: &str) -> AppState {
+    fn state_with(pool: Option<DbPool>, audit_url: &str) -> AppState {
         let cell = OnceCell::new();
-        cell.set(pool).unwrap();
+        if let Some(pool) = pool {
+            cell.set(pool).unwrap();
+        }
         AppState {
             pool: Arc::new(cell),
             local_region: "region-a".into(),
@@ -343,15 +366,26 @@ mod tests {
         }
     }
 
-    async fn promote(state: AppState, region: &str) -> (StatusCode, serde_json::Value) {
-        let resp = promote_region(State(state), Extension(operator()), Path(region.into()))
-            .await
-            .into_response();
+    fn state(pool: DbPool, audit_url: &str) -> AppState {
+        state_with(Some(pool), audit_url)
+    }
+
+    /// Status and JSON body (null when the body is not JSON).
+    async fn parts(resp: Response) -> (StatusCode, serde_json::Value) {
         let status = resp.status();
         let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
             .await
             .unwrap();
-        (status, serde_json::from_slice(&body).unwrap())
+        (status, serde_json::from_slice(&body).unwrap_or_default())
+    }
+
+    async fn promote(state: AppState, region: &str) -> (StatusCode, serde_json::Value) {
+        parts(
+            promote_region(State(state), Extension(operator()), Path(region.into()))
+                .await
+                .into_response(),
+        )
+        .await
     }
 
     /// A pool whose every query fails: nothing listens there.
@@ -364,11 +398,28 @@ mod tests {
         )
     }
 
+    /// An audit-service that accepts connections and never answers: the
+    /// HTTP/2 handshake stalls, which the channel's connect timeout does not
+    /// cover.
+    async fn stalled_audit() -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((socket, _)) = listener.accept().await {
+                held.push(socket);
+            }
+        });
+        url
+    }
+
     /// A failed promote answers 5xx, not 200, and its record says who tried
     /// which region and that it failed.
     #[tokio::test]
     async fn a_failed_promote_is_an_error_and_is_audited_as_one() {
+        let _serial = serial().await;
         let (url, events) = test_server::serve().await;
+        let before = PROMOTES_UNAUDITED.get();
         let (status, body) = promote(state(dead_pool(), &url), "region-b").await;
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
         assert_eq!(body["status"], "error");
@@ -387,6 +438,84 @@ mod tests {
         let details: serde_json::Value = serde_json::from_str(&e.details_json).unwrap();
         assert_eq!(details["target_region"], "region-b");
         assert_eq!(details["initiated_from"], "region-a");
+        assert_eq!(
+            PROMOTES_UNAUDITED.get(),
+            before,
+            "a stored record is no loss"
+        );
+    }
+
+    /// Through the real router: the operator gate turns a member away before
+    /// anything is recorded, and hands an administrator's identity to the
+    /// handler, which records it.
+    #[tokio::test]
+    async fn the_gate_hands_the_caller_to_the_promote_handler() {
+        let _serial = serial().await;
+        // The only tests here that resolve an identity, and every one sets
+        // the same value: the caller comes from the gateway's headers.
+        std::env::set_var(wslvault_core::auth::TRUST_GATEWAY_HEADERS_ENV, "true");
+        let (url, events) = test_server::serve().await;
+        let app = router(state(dead_pool(), &url));
+        let post = |policy: &str| {
+            let req = axum::http::Request::post("/v1/sys/regions/region-b/promote")
+                .header("x-tenant-id", "ops-tenant")
+                .header("x-principal-id", "operator-1")
+                .header("x-policies", policy)
+                .body(axum::body::Body::empty())
+                .unwrap();
+            app.clone().oneshot(req)
+        };
+
+        let (status, _) = parts(post("default").await.unwrap()).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(
+            events.lock().unwrap().is_empty(),
+            "a refusal is not a promote"
+        );
+
+        let admin = wslvault_core::auth::admin_policy_name();
+        let (status, body) = parts(post(&admin).await.unwrap()).await;
+        // The failover itself fails on the dead pool: the handler ran.
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+        assert_eq!(body["status"], "error");
+        let got = events.lock().unwrap().clone();
+        assert_eq!(got.len(), 1);
+        assert_eq!(
+            (got[0].tenant_id.as_str(), got[0].principal_id.as_str()),
+            ("ops-tenant", "operator-1")
+        );
+    }
+
+    /// Before the database connects a promote is refused, and the attempt is
+    /// still recorded with who made it.
+    #[tokio::test]
+    async fn a_promote_before_the_database_connects_is_recorded() {
+        let _serial = serial().await;
+        let (url, events) = test_server::serve().await;
+        let (status, _) = promote(state_with(None, &url), "region-b").await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        let got = events.lock().unwrap().clone();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].principal_id, "operator-1");
+        assert_eq!(got[0].outcome, "failure");
+        assert!(got[0].outcome_detail.contains("database"), "{got:?}");
+    }
+
+    /// An audit-service that never answers holds a promote's response for
+    /// the cap, not for ever, and the lost record is counted once.
+    #[tokio::test]
+    async fn a_stalled_audit_service_is_waited_on_for_the_cap_only() {
+        let _serial = serial().await;
+        let url = stalled_audit().await;
+        let before = PROMOTES_UNAUDITED.get();
+        let (status, _) = tokio::time::timeout(
+            Duration::from_secs(15),
+            promote(state_with(None, &url), "region-b"),
+        )
+        .await
+        .expect("the wait for the audit record is capped");
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(PROMOTES_UNAUDITED.get(), before + 1);
     }
 
     // ── Against Postgres; skipped when DATABASE_URL is unset ────────────────
@@ -413,6 +542,23 @@ mod tests {
         id
     }
 
+    /// Remove a test region and the promote events written for it.
+    async fn forget(pool: &DbPool, id: &str) {
+        sqlx::query(
+            "DELETE FROM system.replication_events
+             WHERE event_type = 'region_promote' AND payload->>'target_region' = $1",
+        )
+        .bind(id)
+        .execute(pool.inner())
+        .await
+        .unwrap();
+        sqlx::query("DELETE FROM system.regions WHERE id = $1")
+            .bind(id)
+            .execute(pool.inner())
+            .await
+            .unwrap();
+    }
+
     async fn status_of(pool: &DbPool, id: &str) -> String {
         sqlx::query_scalar("SELECT status FROM system.regions WHERE id = $1")
             .bind(id)
@@ -426,8 +572,10 @@ mod tests {
         let Some(pool) = test_pool().await else {
             return;
         };
+        let _serial = serial().await;
         let region = offline_region(&pool).await;
         let (url, events) = test_server::serve().await;
+        let before = PROMOTES_UNAUDITED.get();
         let (status, body) = promote(state(pool.clone(), &url), &region).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(status_of(&pool, &region).await, "active");
@@ -437,6 +585,8 @@ mod tests {
         assert_eq!(got[0].outcome, "success");
         assert_eq!(got[0].principal_id, "operator-1");
         assert_eq!(got[0].resource, format!("sys/regions/{region}"));
+        assert_eq!(PROMOTES_UNAUDITED.get(), before);
+        forget(&pool, &region).await;
     }
 
     /// Failover is the emergency path: an audit-service that is down must not
@@ -446,14 +596,17 @@ mod tests {
         let Some(pool) = test_pool().await else {
             return;
         };
+        let _serial = serial().await;
         let region = offline_region(&pool).await;
         let before = PROMOTES_UNAUDITED.get();
         let (status, body) = promote(state(pool.clone(), "http://127.0.0.1:1"), &region).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(status_of(&pool, &region).await, "active");
-        assert!(
-            PROMOTES_UNAUDITED.get() > before,
+        assert_eq!(
+            PROMOTES_UNAUDITED.get(),
+            before + 1,
             "the lost record is counted"
         );
+        forget(&pool, &region).await;
     }
 }

@@ -741,7 +741,7 @@ spec:
 ────────────────────────────────────────────────────────────────────────────
 pki-engine, region-health, replication-agent, sync-scheduler:
 accept HTTP from wslvault services and allow egress to PostgreSQL;
-pki-engine also calls policy-engine, region-health audit-service.
+pki-engine also calls policy-engine, and region-health calls audit-service.
 ────────────────────────────────────────────────────────────────────────────
 */}}
 {{- range $svc := tuple

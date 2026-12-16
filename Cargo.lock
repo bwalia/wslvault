@@ -3148,6 +3148,7 @@ dependencies = [
  "chrono",
  "config",
  "jsonwebtoken",
+ "prometheus",
  "prost",
  "reqwest",
  "serde",

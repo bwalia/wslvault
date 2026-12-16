@@ -806,6 +806,7 @@ mod tests {
         serde_json::json!({
             "path": "app/db", "prefix": "app", "key_name": "k", "plaintext": "cA==",
             "ciphertext": "c", "version": 1, "data": {"k": "v"}, "lease_id": "l1",
+            "versions": [2], "state": "active",
         })
     }
 
@@ -1054,6 +1055,8 @@ mod tests {
     /// what it acted on and its outcome, and with no secret value in it.
     #[tokio::test]
     async fn every_tool_call_is_audited_without_its_secret_values() {
+        let _serial = crate::audit::test_server::serial().await;
+        let unaudited = crate::audit::TOOL_CALLS_UNAUDITED.get();
         let (audit_url, events) = crate::audit::test_server::serve().await;
         let (url, _) = recording_backend(200, r#"{"count":1}"#).await;
         let mut state = state_for(&url, REQUEST_TIMEOUT);
@@ -1088,8 +1091,21 @@ mod tests {
                 "a secret value was recorded: {all}"
             );
             let details: Value = serde_json::from_str(&e.details_json).unwrap();
-            assert_eq!(details["path"], "app/db", "{}", e.resource);
+            assert_eq!(
+                details,
+                serde_json::json!({
+                    "path": "app/db", "prefix": "app", "version": 1, "versions": [2],
+                    "key_name": "k", "lease_id": "l1", "state": "active",
+                }),
+                "{}",
+                e.resource
+            );
         }
+        assert_eq!(
+            crate::audit::TOOL_CALLS_UNAUDITED.get(),
+            unaudited,
+            "a stored record is no loss"
+        );
         let outcome = |tool: &str| {
             let r = format!("mcp/{tool}");
             got.iter()
@@ -1117,5 +1133,28 @@ mod tests {
         assert!(crate::audit::test_server::settle(&events, 1)
             .await
             .is_empty());
+    }
+
+    /// An audit-service that never answers costs a call's record after the
+    /// cap, counted, rather than a task left waiting on it.
+    #[tokio::test]
+    async fn a_record_audit_service_never_takes_is_counted_after_the_cap() {
+        let _serial = crate::audit::test_server::serial().await;
+        let before = crate::audit::TOOL_CALLS_UNAUDITED.get();
+        let mut state = state_for("http://127.0.0.1:1", REQUEST_TIMEOUT);
+        state.audit =
+            crate::audit::AuditClient::new(&crate::audit::test_server::stalled().await).unwrap();
+        let ctx = CallerContext {
+            token: Some(token(JWT_SECRET, "tenant-a", "agent-7")),
+        };
+        dispatch_tool(&state, "list_leases", serde_json::json!({}), ctx).await;
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while crate::audit::TOOL_CALLS_UNAUDITED.get() == before {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("the wait for an audit record is capped");
+        assert_eq!(crate::audit::TOOL_CALLS_UNAUDITED.get(), before + 1);
     }
 }
