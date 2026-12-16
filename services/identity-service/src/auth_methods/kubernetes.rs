@@ -27,7 +27,7 @@
 //!
 //! # Role binding
 //!
-//! Role configs are loaded from `VAULT_K8S_ROLES` (JSON object, see
+//! Role configs are the `roles` of `VAULT_K8S_CONFIG` (see
 //! [`KubernetesRoleConfig`]).  A role matches when:
 //! - `bound_service_account_namespaces` contains `"*"` **or** the namespace of
 //!   the authenticating SA.
@@ -105,40 +105,43 @@ pub enum KubernetesError {
     TokenIssuance(crate::signing_keys::IssueError),
 }
 
-impl KubernetesError {
-    fn status_code(&self) -> StatusCode {
-        match self {
-            KubernetesError::RoleNotFound(_) => StatusCode::NOT_FOUND,
-            KubernetesError::InvalidRoleName => StatusCode::BAD_REQUEST,
-            KubernetesError::TokenReviewFailed(_) => StatusCode::BAD_GATEWAY,
-            KubernetesError::UnboundServiceAccount { .. } => StatusCode::FORBIDDEN,
-            KubernetesError::JwtValidation(_) => StatusCode::UNAUTHORIZED,
-            KubernetesError::JwksFetch(_) => StatusCode::BAD_GATEWAY,
-            KubernetesError::TokenIssuance(e) => e.status(),
-        }
-    }
-
-    fn error_code(&self) -> &'static str {
-        match self {
-            KubernetesError::RoleNotFound(_) => "role_not_found",
-            KubernetesError::InvalidRoleName => "invalid_role_name",
-            KubernetesError::TokenReviewFailed(_) => "token_review_failed",
-            KubernetesError::UnboundServiceAccount { .. } => "unbound_service_account",
-            KubernetesError::JwtValidation(_) => "jwt_validation_failed",
-            KubernetesError::JwksFetch(_) => "jwks_fetch_failed",
-            KubernetesError::TokenIssuance(e) => e.code(),
-        }
-    }
-}
-
+/// What a failed login tells the caller. The detail stays in the `Display`
+/// text, which the login handler logs. An unknown role, a rejected token and
+/// an unbound service account answer alike, so a caller cannot learn which
+/// roles exist or whom they bind; a TokenReview or JWKS failure does not echo
+/// the API server's address, file paths or TLS errors.
 impl IntoResponse for KubernetesError {
     fn into_response(self) -> axum::response::Response {
+        const UNVERIFIABLE: &str = "the service-account token could not be verified";
+        let (status, code, message) = match &self {
+            KubernetesError::InvalidRoleName => (
+                StatusCode::BAD_REQUEST,
+                "invalid_role_name",
+                self.to_string(),
+            ),
+            KubernetesError::RoleNotFound(_)
+            | KubernetesError::UnboundServiceAccount { .. }
+            | KubernetesError::JwtValidation(_) => (
+                StatusCode::FORBIDDEN,
+                "permission_denied",
+                "permission denied".to_string(),
+            ),
+            KubernetesError::TokenReviewFailed(_) => (
+                StatusCode::BAD_GATEWAY,
+                "token_review_failed",
+                UNVERIFIABLE.to_string(),
+            ),
+            KubernetesError::JwksFetch(_) => (
+                StatusCode::BAD_GATEWAY,
+                "jwks_fetch_failed",
+                UNVERIFIABLE.to_string(),
+            ),
+            // Already generic; see `IssueError`.
+            KubernetesError::TokenIssuance(e) => (e.status(), e.code(), e.to_string()),
+        };
         (
-            self.status_code(),
-            Json(serde_json::json!({
-                "code": self.error_code(),
-                "message": self.to_string(),
-            })),
+            status,
+            Json(serde_json::json!({ "code": code, "message": message })),
         )
             .into_response()
     }
@@ -212,7 +215,9 @@ pub struct KubernetesRoleConfig {
     pub bound_service_account_names: Vec<String>,
 
     /// wslvault tenant_id assigned to principals authenticated via this role.
-    pub tenant_id: String,
+    /// A UUID: a slug or a typo fails `VAULT_K8S_CONFIG` when it is loaded,
+    /// rather than every login under the role.
+    pub tenant_id: uuid::Uuid,
 
     /// wslvault policy names granted to principals authenticated via this role.
     pub policies: Vec<String>,
@@ -405,7 +410,7 @@ impl KubernetesManager {
         Ok(KubernetesValidationResult {
             namespace: identity.namespace,
             service_account_name: identity.name,
-            tenant_id: role.tenant_id,
+            tenant_id: role.tenant_id.to_string(),
             policies: role.policies,
         })
     }
@@ -785,7 +790,7 @@ async fn issue_k8s_token(
 pub struct KubernetesLoginRequest {
     /// The service-account projected token JWT.
     pub jwt: String,
-    /// The role name configured in `VAULT_K8S_ROLES`.
+    /// The role name configured in `VAULT_K8S_CONFIG`.
     pub role: String,
 }
 
@@ -948,15 +953,11 @@ mod tests {
         .unwrap()
     }
 
-    fn make_role(
-        namespaces: Vec<&str>,
-        sa_names: Vec<&str>,
-        tenant_id: &str,
-    ) -> KubernetesRoleConfig {
+    fn make_role(namespaces: Vec<&str>, sa_names: Vec<&str>) -> KubernetesRoleConfig {
         KubernetesRoleConfig {
             bound_service_account_namespaces: namespaces.into_iter().map(str::to_owned).collect(),
             bound_service_account_names: sa_names.into_iter().map(str::to_owned).collect(),
-            tenant_id: tenant_id.to_string(),
+            tenant_id: uuid::Uuid::now_v7(),
             policies: vec!["read".to_string()],
             audience: None,
         }
@@ -999,7 +1000,7 @@ mod tests {
         let mut roles = HashMap::new();
         roles.insert(
             "my-role".to_string(),
-            make_role(vec!["default"], vec!["my-app"], "tenant-1"),
+            make_role(vec!["default"], vec!["my-app"]),
         );
         let mgr = make_manager(roles);
 
@@ -1014,10 +1015,7 @@ mod tests {
     #[test]
     fn check_role_bindings_wildcard_namespace_passes() {
         let mut roles = HashMap::new();
-        roles.insert(
-            "any-ns".to_string(),
-            make_role(vec!["*"], vec!["my-app"], "tenant-1"),
-        );
+        roles.insert("any-ns".to_string(), make_role(vec!["*"], vec!["my-app"]));
         let mgr = make_manager(roles);
 
         let identity = ServiceAccountIdentity {
@@ -1031,10 +1029,7 @@ mod tests {
     #[test]
     fn check_role_bindings_wildcard_sa_passes() {
         let mut roles = HashMap::new();
-        roles.insert(
-            "any-sa".to_string(),
-            make_role(vec!["default"], vec!["*"], "tenant-1"),
-        );
+        roles.insert("any-sa".to_string(), make_role(vec!["default"], vec!["*"]));
         let mgr = make_manager(roles);
 
         let identity = ServiceAccountIdentity {
@@ -1048,10 +1043,7 @@ mod tests {
     #[test]
     fn check_role_bindings_wrong_namespace_fails() {
         let mut roles = HashMap::new();
-        roles.insert(
-            "strict".to_string(),
-            make_role(vec!["staging"], vec!["*"], "tenant-1"),
-        );
+        roles.insert("strict".to_string(), make_role(vec!["staging"], vec!["*"]));
         let mgr = make_manager(roles);
 
         let identity = ServiceAccountIdentity {
@@ -1070,7 +1062,7 @@ mod tests {
         let mut roles = HashMap::new();
         roles.insert(
             "strict-sa".to_string(),
-            make_role(vec!["*"], vec!["allowed-app"], "tenant-1"),
+            make_role(vec!["*"], vec!["allowed-app"]),
         );
         let mgr = make_manager(roles);
 
@@ -1131,7 +1123,8 @@ mod tests {
             r#"{"kubernetes_host":"https://kubernetes.default.svc",
                 "roles":{"r":{"bound_service_account_namespaces":["ns"],
                               "bound_service_account_names":["sa"],
-                              "tenant_id":"t","policies":["p"],"audience":"wslvault"}}}"#,
+                              "tenant_id":"01a1d5fc-3bf9-7d73-a62d-b56cf842bf48",
+                              "policies":["p"],"audience":"wslvault"}}}"#,
         )
         .unwrap();
         assert!(!cfg.tls_skip_verify);
@@ -1144,10 +1137,27 @@ mod tests {
     fn role_audience_defaults_to_none() {
         let role: KubernetesRoleConfig = serde_json::from_str(
             r#"{"bound_service_account_namespaces":["ns"],"bound_service_account_names":["sa"],
-                "tenant_id":"t","policies":[]}"#,
+                "tenant_id":"01a1d5fc-3bf9-7d73-a62d-b56cf842bf48","policies":[]}"#,
         )
         .unwrap();
         assert!(role.audience.is_none());
+    }
+
+    /// A role's tenant is a UUID: a slug or a typo is refused when the config
+    /// is loaded, not at every login under the role.
+    #[test]
+    fn role_tenant_must_be_a_uuid() {
+        let config = |tenant: &str| {
+            serde_json::from_str::<KubernetesConfig>(&format!(
+                r#"{{"kubernetes_host":"https://kubernetes.default.svc",
+                    "roles":{{"r":{{"bound_service_account_namespaces":["ns"],
+                                  "bound_service_account_names":["sa"],
+                                  "tenant_id":"{tenant}","policies":[]}}}}}}"#
+            ))
+        };
+        assert!(config("homelab").is_err());
+        assert!(config("01a1d5fc-3bf9-7d73-a62d-b56cf842bf4").is_err());
+        assert!(config("01a1d5fc-3bf9-7d73-a62d-b56cf842bf48").is_ok());
     }
 
     #[test]
@@ -1302,8 +1312,51 @@ mod tests {
     async fn login_accepts_put_and_post() {
         // Both reach the handler, which rejects the unknown role before any
         // network call.
-        assert_eq!(login_status("PUT").await, StatusCode::NOT_FOUND);
-        assert_eq!(login_status("POST").await, StatusCode::NOT_FOUND);
+        assert_eq!(login_status("PUT").await, StatusCode::FORBIDDEN);
+        assert_eq!(login_status("POST").await, StatusCode::FORBIDDEN);
+    }
+
+    async fn rendered(err: KubernetesError) -> (StatusCode, String) {
+        let resp = err.into_response();
+        let status = resp.status();
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, String::from_utf8(body.to_vec()).unwrap())
+    }
+
+    /// The caller learns that it was refused, not why. An unknown role, a
+    /// rejected token and an unbound service account answer alike, so roles
+    /// cannot be enumerated; an upstream failure does not echo addresses or
+    /// paths. The login handler logs the detail.
+    #[tokio::test]
+    async fn login_errors_do_not_reveal_detail() {
+        let denied = rendered(KubernetesError::RoleNotFound("prod-db".into())).await;
+        assert_eq!(denied.0, StatusCode::FORBIDDEN);
+        assert!(!denied.1.contains("prod-db"), "{}", denied.1);
+        for err in [
+            KubernetesError::JwtValidation("token review: not authenticated".into()),
+            KubernetesError::UnboundServiceAccount {
+                namespace: "ns".into(),
+                name: "sa".into(),
+                role: "prod-db".into(),
+            },
+        ] {
+            assert_eq!(rendered(err).await, denied);
+        }
+        for err in [
+            KubernetesError::TokenReviewFailed(
+                "reviewer token unavailable (read /var/run/secrets/token: denied)".into(),
+            ),
+            KubernetesError::JwksFetch("discovery HTTP request: https://10.43.0.1/".into()),
+        ] {
+            let (status, body) = rendered(err).await;
+            assert_eq!(status, StatusCode::BAD_GATEWAY);
+            assert!(
+                !body.contains("/var/run") && !body.contains("10.43"),
+                "{body}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -1336,7 +1389,7 @@ mod tests {
             KubernetesRoleConfig {
                 bound_service_account_namespaces: vec!["*".to_string()],
                 bound_service_account_names: vec!["*".to_string()],
-                tenant_id: "tenant-integration".to_string(),
+                tenant_id: uuid::Uuid::now_v7(),
                 policies: vec!["read".to_string()],
                 audience: None,
             },

@@ -499,7 +499,8 @@ identityService:
     # verbatim, so they use its snake_case field names:
     #   bound_service_account_namespaces / bound_service_account_names:
     #     exact names (or ["*"]) allowed to log in under this role
-    #   tenant_id: the tenant the issued token belongs to
+    #   tenant_id: the tenant the issued token belongs to: its id (a UUID),
+    #              not its slug, or identity-service disables Kubernetes auth
     #   policies:  policy names in that tenant granted to the token
     #   audience:  optional; the SA token must be minted for this audience
     #              (set the same value in the SecretStore's

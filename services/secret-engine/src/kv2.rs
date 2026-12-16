@@ -398,7 +398,7 @@ async fn read(
         .into_response()
 }
 
-/// `POST /v1/kv/data/*path` — KV v2 write.
+/// `POST|PUT /v1/kv/data/*path` — KV v2 write.
 #[instrument(skip(state, headers, body), fields(path, tenant_id))]
 async fn write(
     State(state): State<AppState>,
@@ -670,7 +670,10 @@ async fn sys_health() -> Response {
 /// Router for the Vault-compatible surface, merged into the main app router.
 pub fn routes() -> Router<AppState> {
     Router::new()
-        .route("/v1/kv/data/*path", get(read).post(write))
+        // Vault's KV v2 writes with POST or PUT; the HashiCorp Go client —
+        // so `vault kv put` and the External Secrets Operator's PushSecret —
+        // sends PUT.
+        .route("/v1/kv/data/*path", get(read).post(write).put(write))
         .route("/v1/auth/token/lookup-self", get(lookup_self))
         // Vault accepts POST and PUT here; the HashiCorp Go client — and so
         // the External Secrets Operator — sends PUT (`RevokeSelfWithContext`).
