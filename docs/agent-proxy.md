@@ -121,7 +121,7 @@ homelab layout:
 
 | File | What |
 |---|---|
-| `identity-roles.json` | `VAULT_K8S_ROLES` for identity-service: one role for the proxy's SA, one per agent SA |
+| `identity-roles.json` | Kubernetes auth roles for identity-service (`VAULT_K8S_CONFIG`'s `roles`): one role for the proxy's SA, one per agent SA. Replace the placeholder `tenant_id` with your tenant's UUID |
 | `policies.json` | `agent-broker` reads `brokered/**`; `agent-claude` is explicitly **denied** it |
 | `routes.json` | route table (Helm: `agentProxy.routes`) |
 | `sandbox.yaml` | agent namespace, egress-only-via-broker NetworkPolicy, login init-container, agent pod |
@@ -137,8 +137,15 @@ jq -c '.[]' examples/agent-proxy/policies.json | while read -r p; do
     -H "Authorization: Bearer $ADMIN" -H 'Content-Type: application/json' -d "$p"
 done
 
-# 3. Give identity-service the Kubernetes roles.
-#    identityService.extraEnv: [{name: VAULT_K8S_ROLES, value: '<identity-roles.json>'}]
+# 3. Give identity-service the Kubernetes roles, with tenant_id set to your
+#    tenant's UUID. The chart passes them to identity-service in
+#    VAULT_K8S_CONFIG. API_SERVER_CIDRS is a JSON list of the kubernetes
+#    Service IP and API server endpoints: see identityService.kubernetesAuth
+#    in values.yaml.
+helm upgrade wslvault deploy/helm/wslvault --reuse-values \
+  --set identityService.kubernetesAuth.enabled=true \
+  --set-json "identityService.kubernetesAuth.apiServer.cidrs=$API_SERVER_CIDRS" \
+  --set-json "identityService.kubernetesAuth.roles=$(cat examples/agent-proxy/identity-roles.json)"
 
 # 4. Enable the proxy.
 helm upgrade wslvault deploy/helm/wslvault --reuse-values \

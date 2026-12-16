@@ -52,7 +52,7 @@ use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::sync::RwLock;
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 use crate::token::TokenManager;
 
@@ -200,8 +200,29 @@ pub struct KubernetesConfig {
     /// Validation mode.  Defaults to `TokenReview`.
     pub validation_mode: Option<ValidationMode>,
 
-    /// Map of role name → role configuration.
+    /// Map of role name → role configuration. A role that does not load (a
+    /// `tenant_id` that is not a UUID, a missing field) is left out with an
+    /// error naming it, so it does not take login away from the others.
+    #[serde(deserialize_with = "load_roles")]
     pub roles: HashMap<String, KubernetesRoleConfig>,
+}
+
+/// See [`KubernetesConfig::roles`]. A `roles` that is not an object still
+/// fails the whole config.
+fn load_roles<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<HashMap<String, KubernetesRoleConfig>, D::Error> {
+    let raw = HashMap::<String, serde_json::Value>::deserialize(d)?;
+    Ok(raw
+        .into_iter()
+        .filter_map(|(name, role)| match serde_json::from_value(role) {
+            Ok(role) => Some((name, role)),
+            Err(e) => {
+                error!(role = %name, error = %e, "Kubernetes auth role is invalid and was not loaded; its logins are refused");
+                None
+            }
+        })
+        .collect())
 }
 
 /// Defines which service accounts and namespaces may authenticate under a role,
@@ -215,8 +236,8 @@ pub struct KubernetesRoleConfig {
     pub bound_service_account_names: Vec<String>,
 
     /// wslvault tenant_id assigned to principals authenticated via this role.
-    /// A UUID: a slug or a typo fails `VAULT_K8S_CONFIG` when it is loaded,
-    /// rather than every login under the role.
+    /// A UUID: a role naming a slug or a typo is refused when the config is
+    /// loaded, rather than at every login under it.
     pub tenant_id: uuid::Uuid,
 
     /// wslvault policy names granted to principals authenticated via this role.
@@ -1143,23 +1164,6 @@ mod tests {
         assert!(role.audience.is_none());
     }
 
-    /// A role's tenant is a UUID: a slug or a typo is refused when the config
-    /// is loaded, not at every login under the role.
-    #[test]
-    fn role_tenant_must_be_a_uuid() {
-        let config = |tenant: &str| {
-            serde_json::from_str::<KubernetesConfig>(&format!(
-                r#"{{"kubernetes_host":"https://kubernetes.default.svc",
-                    "roles":{{"r":{{"bound_service_account_namespaces":["ns"],
-                                  "bound_service_account_names":["sa"],
-                                  "tenant_id":"{tenant}","policies":[]}}}}}}"#
-            ))
-        };
-        assert!(config("homelab").is_err());
-        assert!(config("01a1d5fc-3bf9-7d73-a62d-b56cf842bf4").is_err());
-        assert!(config("01a1d5fc-3bf9-7d73-a62d-b56cf842bf48").is_ok());
-    }
-
     #[test]
     fn resolve_ca_path_prefers_configured_path() {
         assert_eq!(
@@ -1362,6 +1366,66 @@ mod tests {
     #[tokio::test]
     async fn login_rejects_get() {
         assert_eq!(login_status("GET").await, StatusCode::METHOD_NOT_ALLOWED);
+    }
+
+    /// A role whose tenant is not a UUID (a slug, a typo) is refused when the
+    /// config loads, and only that role: the others keep logging in.
+    #[tokio::test]
+    async fn role_tenant_must_be_a_uuid() {
+        use tower::ServiceExt;
+        // A stand-in API server whose TokenReview accepts any token as ns/sa.
+        let api = Router::new().route(
+            "/apis/authentication.k8s.io/v1/tokenreviews",
+            post(|| async {
+                Json(serde_json::json!({"status": {"authenticated": true,
+                    "user": {"username": "system:serviceaccount:ns:sa"}}}))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let host = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, api).await });
+
+        let good = "01a1d5fc-3bf9-7d73-a62d-b56cf842bf48";
+        let role = |tenant: &str| {
+            format!(
+                r#"{{"bound_service_account_namespaces":["ns"],
+                    "bound_service_account_names":["sa"],
+                    "tenant_id":"{tenant}","policies":["p"]}}"#
+            )
+        };
+        let config: KubernetesConfig = serde_json::from_str(&format!(
+            r#"{{"kubernetes_host":"{host}","reviewer_token":"reviewer",
+                "roles":{{"good":{},"slug":{},"typo":{}}}}}"#,
+            role(good),
+            role("homelab"),
+            role(&good[..35]),
+        ))
+        .expect("a bad role must not fail the whole config");
+        assert_eq!(config.roles.keys().collect::<Vec<_>>(), ["good"]);
+
+        let state = KubernetesState {
+            manager: Arc::new(KubernetesManager::new(config).unwrap()),
+            ..test_state(None)
+        };
+        let login = |role: &str| {
+            axum::http::Request::builder()
+                .method("PUT")
+                .uri("/v1/auth/kubernetes/login")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(format!(
+                    r#"{{"role":"{role}","jwt":"sa-token"}}"#
+                )))
+                .unwrap()
+        };
+        let resp = router(state.clone()).oneshot(login("good")).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["tenant_id"], good);
+        let resp = router(state).oneshot(login("slug")).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
     }
 
     #[tokio::test]
