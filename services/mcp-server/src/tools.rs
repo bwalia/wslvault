@@ -5,17 +5,15 @@
 //!
 //! ## Audit trail
 //!
-//! After every tool call (success or failure) an audit event is fired
-//! asynchronously to the audit-service. The spawn is fire-and-forget so it
-//! never blocks the MCP response.
+//! Every tool call (success or failure) is recorded in the background through
+//! audit-service's gRPC `EmitEvent`, under the caller's verified tenant and
+//! principal. See [`crate::audit`].
 
 use axum::{extract::State, Json};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
-use chrono::Utc;
 use reqwest::RequestBuilder;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tracing::{error, warn};
 use wslvault_core::url_path::{encode_path, encode_segment};
 
 use crate::AppState;
@@ -81,48 +79,6 @@ pub struct ToolContent {
     #[serde(rename = "type")]
     pub content_type: String,
     pub text: String,
-}
-
-/// Payload posted to the audit service after each tool call.
-///
-/// It names no tenant: the only one this server knows of is the caller's
-/// unverified tool argument, which must not be recorded as fact.
-#[derive(Serialize)]
-struct AuditEvent {
-    event_type: String,
-    tool_name: String,
-    success: bool,
-    timestamp: String,
-}
-
-/// Fire an audit event to the audit service asynchronously.
-///
-/// This is intentionally fire-and-forget — a failure here must never
-/// propagate back to the caller or block the MCP response.
-fn fire_audit_event(client: reqwest::Client, audit_url: String, tool_name: String, success: bool) {
-    tokio::spawn(async move {
-        let event = AuditEvent {
-            event_type: "mcp_tool_call".into(),
-            tool_name: tool_name.clone(),
-            success,
-            timestamp: Utc::now().to_rfc3339(),
-        };
-
-        let url = format!("{}/v1/audit/events", audit_url);
-        match client.post(&url).json(&event).send().await {
-            Ok(resp) if !resp.status().is_success() => {
-                warn!(
-                    tool = %tool_name,
-                    status = %resp.status(),
-                    "audit service returned non-success status"
-                );
-            }
-            Err(err) => {
-                error!(tool = %tool_name, error = %err, "failed to send audit event");
-            }
-            Ok(_) => {}
-        }
-    });
 }
 
 /// Return the canonical list of all tool definitions.
@@ -314,6 +270,8 @@ pub async fn dispatch_tool(
     arguments: Value,
     ctx: CallerContext,
 ) -> CallToolResponse {
+    // Taken before the arguments, secret values among them, go to a handler.
+    let recorded = crate::audit::recorded_args(&arguments);
     let result = match tool_name {
         "read_secret" => handle_read_secret(state, arguments, &ctx).await,
         "write_secret" => handle_write_secret(state, arguments, &ctx).await,
@@ -328,12 +286,9 @@ pub async fn dispatch_tool(
         unknown => Err(format!("unknown tool: {unknown}")),
     };
 
-    fire_audit_event(
-        state.http.clone(),
-        state.audit_engine_url.clone(),
-        tool_name.to_owned(),
-        result.is_ok(),
-    );
+    state
+        .audit
+        .tool_call(&ctx, tool_name, recorded, result.is_ok());
 
     match result {
         Ok(text) => CallToolResponse {
@@ -839,7 +794,7 @@ mod tests {
         AppState {
             secret_engine_url: url.into(),
             transit_engine_url: url.into(),
-            audit_engine_url: "http://127.0.0.1:1".into(),
+            audit: crate::audit::AuditClient::new("http://127.0.0.1:1").unwrap(),
             lease_manager_url: url.into(),
             http: crate::http_client(timeout).unwrap(),
             auth_required: false,
@@ -1074,5 +1029,93 @@ mod tests {
             None,
             "an empty token must not be forwarded as a credential"
         );
+    }
+
+    const JWT_SECRET: &str = "mcp-audit-test-secret-at-least-32-bytes!";
+
+    /// A caller token the audit path verifies as `VAULT_JWT_SECRET` holders do.
+    fn token(secret: &str, tenant: &str, principal: &str) -> String {
+        // Every test that sets it sets the same value.
+        std::env::set_var("VAULT_JWT_SECRET", JWT_SECRET);
+        let claims = serde_json::json!({
+            "sub": principal, "tenant_id": tenant, "policies": ["default"],
+            "exp": chrono::Utc::now().timestamp() + 600,
+        });
+        jsonwebtoken::encode(
+            &jsonwebtoken::Header::default(),
+            &claims,
+            &jsonwebtoken::EncodingKey::from_secret(secret.as_bytes()),
+        )
+        .unwrap()
+    }
+
+    /// Each tool call, failed ones included, is recorded once under the
+    /// tenant and principal of the caller's token (never an argument's), with
+    /// what it acted on and its outcome, and with no secret value in it.
+    #[tokio::test]
+    async fn every_tool_call_is_audited_without_its_secret_values() {
+        let (audit_url, events) = crate::audit::test_server::serve().await;
+        let (url, _) = recording_backend(200, r#"{"count":1}"#).await;
+        let mut state = state_for(&url, REQUEST_TIMEOUT);
+        state.audit = crate::audit::AuditClient::new(&audit_url).unwrap();
+        let ctx = CallerContext {
+            token: Some(token(JWT_SECRET, "tenant-a", "agent-7")),
+        };
+        let mut args = args_for_every_tool();
+        args["data"] = serde_json::json!({ "k": "SECRET-DATA" });
+        args["plaintext"] = "SECRET-PLAINTEXT".into();
+        args["ciphertext"] = "SECRET-CIPHERTEXT".into();
+        args["tenant_id"] = "tenant-evil".into();
+
+        let tools = all_tool_definitions();
+        for tool in &tools {
+            dispatch_tool(&state, &tool.name, args.clone(), ctx.clone()).await;
+        }
+        let res = dispatch_tool(&state, "no_such_tool", args.clone(), ctx.clone()).await;
+        assert_eq!(res.is_error, Some(true));
+
+        let got = crate::audit::test_server::settle(&events, tools.len() + 1).await;
+        assert_eq!(got.len(), tools.len() + 1, "one record per call");
+        for e in &got {
+            assert_eq!(
+                (e.tenant_id.as_str(), e.principal_id.as_str()),
+                ("tenant-a", "agent-7")
+            );
+            assert_eq!(e.action, "mcp.tool_call");
+            let all = format!("{e:?}");
+            assert!(
+                !all.contains("SECRET"),
+                "a secret value was recorded: {all}"
+            );
+            let details: Value = serde_json::from_str(&e.details_json).unwrap();
+            assert_eq!(details["path"], "app/db", "{}", e.resource);
+        }
+        let outcome = |tool: &str| {
+            let r = format!("mcp/{tool}");
+            got.iter()
+                .find(|e| e.resource == r)
+                .unwrap()
+                .outcome
+                .clone()
+        };
+        assert_eq!(outcome("read_secret"), "success");
+        assert_eq!(outcome("no_such_tool"), "failure");
+    }
+
+    /// Without a verified caller there is no tenant to record a call under;
+    /// nothing is sent rather than a record under a tenant nobody vouched for.
+    #[tokio::test]
+    async fn a_call_without_a_verified_token_records_nothing() {
+        let (audit_url, events) = crate::audit::test_server::serve().await;
+        let mut state = state_for("http://127.0.0.1:1", REQUEST_TIMEOUT);
+        state.audit = crate::audit::AuditClient::new(&audit_url).unwrap();
+        let forged = token("not-the-verifiers-secret-at-least-32-bytes", "t", "p");
+        for token in [None, Some(forged)] {
+            let ctx = CallerContext { token };
+            dispatch_tool(&state, "list_leases", serde_json::json!({}), ctx).await;
+        }
+        assert!(crate::audit::test_server::settle(&events, 1)
+            .await
+            .is_empty());
     }
 }
