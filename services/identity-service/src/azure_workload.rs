@@ -381,74 +381,211 @@ pub struct JwkKey {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
 
-    /// A stand-in Azure AD that serves a discovery document pointing at an
-    /// empty key set, and counts every request it answers.
-    async fn stand_in_azure_ad() -> (String, Arc<AtomicUsize>) {
-        let hits = Arc::new(AtomicUsize::new(0));
+    /// An RSA key made for these tests only; it signs nothing else.
+    const TEST_KEY_PEM: &str = "-----BEGIN PRIVATE KEY-----\n\
+MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQCdSLR4VQfrz3Gw\n\
+LFmWHFdAtxISh6+5azUlkbMJN5ra1qL31TYXQ63rLLWECwqojxlGmpysDMb2rOb5\n\
+U9svelnLqNXYrp1ZVkSXKZKzJGe+jRi6Ke0TsvIalGnXJenjWjTpghxT6rRQkRx4\n\
+j23TkPzhhXTOJ4//qCrhAimn1oGo3ku1J1FhVUOFGRzD8djlCY6DjIV+5vS3Nr2p\n\
+VbP5wy/SN94g8Nks9w/IyhDegZZB08jNZkS1sm39qGoWL2ylGjRL1tDSySIXg/v0\n\
+UK5xB09cShXZuqHfa/vFZA3ucGYgaNqPTyxL9xnNWVh2PeBmpb+eViRdFKtN0Nmx\n\
+zmdNaTQnAgMBAAECggEAAlgLsyIL74G0lLGJ1ujZNrJZEe71DshVjxfFbppmM7iw\n\
+eQ0JCf5iNc0Bb379S6xw7f0ZNJ8uyoz3wY4fCBgaBST2UDevSfOKgM4yd3pQFCY6\n\
+JhwV17ik+axt31zwnV4XcnC+nKmKF7ackVdh2vNK3CQxrMN+K+CFCGa7Ltsi14di\n\
+kf1Iwy2OAC4ZG5Ml7jxDNkKKZ23JV+/U0VgJ3QXCSR/dtwTWu6wYI2OTJ9n1ldS/\n\
+mNrDpfTVPuFAP/O8XdcOkpBhWELR8LMQKODh+mTNgB670Rbl/cjJy1MgaET4FNmk\n\
+Cy6pGix1Xd+6/eD9mPmJ4maTCPJJPb5bqTnoQEeAgQKBgQDNJz4YgLzHOBZe6QJ7\n\
+NeqVGtwiu5lCGTIIjX6ihunHDB2hOAE95cl47KCxL1aHj0+ihA6aoADHvMaGSUp/\n\
+2NtmlsvaHKSg0E6ZZgsVmXAVP7/RE+H/kQXxGMOksYMj+NeY/EUfuRirsA6TcVuT\n\
+RV/43+li6M30oUcxMJLgVE3oRwKBgQDERDUJ7L6ey3/eyvdb7GfQCEuPJ+f4ECr0\n\
+Dtv+eRB10qTwfVLAXVQVKR/Lehpt/N6kYYmCZ1kWsGnk4grCy7KM+f3hv7XW2pqv\n\
+ohgdI2ZTjpYq9QOv7pv5K5lRG11aJFHwc8AOzSx8h/Klfik1uS1DALUSqToVM+UH\n\
+2WqrntQlIQKBgCxjZUgf8riYJh77A5JtJAiG+0J4nLx0fyLimpfH4SU0NeUAHSSr\n\
+Z2BGsq4js/E4zN44/H/wRrrw2XOMwBXRcgdMcWcL84LoD1mZfqR5woqWdIZkau3F\n\
+DygPV6V20w0hdmSfkMVAY1oiicTVLh87T3yl1fWUsZtQmfrGq8Dl/MVZAoGADnDO\n\
+TjqjE9/5OpVIefT89muF07Sl9rSJ1Ic7XI/fzCuBg0hVTF4Rj7UE593GEA2o/ANJ\n\
+MNUV0vuL7xFKpWaDbqf+LBwE7xgKhZ2xlINERiWZmvOIH+u4gi7ZCwSua7F8beq2\n\
+WOBzw33lNpP/yDolwGZO7F6TLXgyA8/Vb2cySMECgYEAro2IfEhkG/9gtB73Kq3y\n\
+xhbf9ShRRn+hGW0LpvEa0T+e0zthxa+lUHyTYovHqPrRYiYpbCP6wPk7XOnzQBS3\n\
+C3Yt9VZb5sSRmAHXqOzNr08Z+dmaV+1fOPKafU0Du33/26TfVqJ5KixJtfTQJVFu\n\
+pJrEbfmPI4vE5/2WiA7ehL0=\n\
+-----END PRIVATE KEY-----";
+    /// Its modulus, base64url, as Azure AD's key set publishes one.
+    const TEST_KEY_N: &str = "nUi0eFUH689xsCxZlhxXQLcSEoevuWs1JZGzCTea2tai99U2F0Ot6yy1hAsKqI8ZRpqcrAzG9qzm-VPbL3pZy6jV2K6dWVZElymSsyRnvo0YuintE7LyGpRp1yXp41o06YIcU-q0UJEceI9t05D84YV0zieP_6gq4QIpp9aBqN5LtSdRYVVDhRkcw_HY5QmOg4yFfub0tza9qVWz-cMv0jfeIPDZLPcPyMoQ3oGWQdPIzWZEtbJt_ahqFi9spRo0S9bQ0skiF4P79FCucQdPXEoV2bqh32v7xWQN7nBmIGjaj08sS_cZzVlYdj3gZqW_nlYkXRSrTdDZsc5nTWk0Jw";
+    const MAPPED_TID: &str = "5d9a3c1e-2b4f-4e6a-9c8d-7f1e0a2b3c4d";
+    const OTHER_TID: &str = "0b6f2e1d-9a8c-4b7e-8d6f-5e4d3c2b1a09";
+    const WSLVAULT_TENANT: &str = "01a1d5fc-3bf9-7d73-a62d-b56cf842bf48";
+
+    /// A stand-in Azure AD whose key set holds the test key, and a manager
+    /// pointed at it that maps `MAPPED_TID`. Returns the path of every
+    /// request the stand-in answers.
+    async fn manager_and_stand_in() -> (AzureWorkloadManager, Arc<Mutex<Vec<String>>>) {
+        let paths = Arc::new(Mutex::new(Vec::new()));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
-        let (counter, jwks_uri) = (hits.clone(), format!("{base}/keys"));
+        let (seen, jwks_uri) = (paths.clone(), format!("{base}/keys"));
         let app = axum::Router::new().fallback(move |uri: axum::http::Uri| {
-            counter.fetch_add(1, Ordering::SeqCst);
+            seen.lock().unwrap().push(uri.path().to_string());
             let body = if uri.path().ends_with("/openid-configuration") {
                 serde_json::json!({ "jwks_uri": jwks_uri })
             } else {
-                serde_json::json!({ "keys": [] })
+                serde_json::json!({ "keys": [
+                    { "kid": "k1", "kty": "RSA", "n": TEST_KEY_N, "e": "AQAB" }
+                ] })
             };
             async move { axum::Json(body) }
         });
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        (base, hits)
+
+        let mut manager = AzureWorkloadManager::new(AzureWorkloadConfig {
+            azure_tenant_map: HashMap::from([(MAPPED_TID.into(), WSLVAULT_TENANT.into())]),
+            ..AzureWorkloadConfig::default()
+        })
+        .unwrap();
+        manager.authority = base;
+        (manager, paths)
+    }
+
+    /// A token for `MAPPED_TID` signed with the test key, as Azure AD issues
+    /// one, with `changes` applied to its claims (`null` removes a claim).
+    fn token(manager: &AzureWorkloadManager, changes: serde_json::Value) -> String {
+        let mut claims = serde_json::json!({
+            "sub": "subject-1",
+            "oid": "object-1",
+            "tid": MAPPED_TID,
+            "aud": "api://wslvault",
+            "iss": format!("{}/{MAPPED_TID}/v2.0", manager.authority),
+            "exp": Utc::now().timestamp() + 600,
+        });
+        for (claim, value) in changes.as_object().unwrap() {
+            match value {
+                serde_json::Value::Null => claims.as_object_mut().unwrap().remove(claim),
+                _ => claims
+                    .as_object_mut()
+                    .unwrap()
+                    .insert(claim.clone(), value.clone()),
+            };
+        }
+        jsonwebtoken::encode(
+            &jsonwebtoken::Header {
+                kid: Some("k1".into()),
+                ..jsonwebtoken::Header::new(Algorithm::RS256)
+            },
+            &claims,
+            &jsonwebtoken::EncodingKey::from_rsa_pem(TEST_KEY_PEM.as_bytes()).unwrap(),
+        )
+        .unwrap()
     }
 
     #[tokio::test]
     async fn an_unmapped_azure_tenant_is_refused_before_anything_is_fetched() {
-        let (authority, hits) = stand_in_azure_ad().await;
-        let mut manager = AzureWorkloadManager::new(AzureWorkloadConfig {
-            azure_tenant_map: HashMap::from([(
-                "mapped-tid".to_string(),
-                "01a1d5fc-3bf9-7d73-a62d-b56cf842bf48".to_string(),
-            )]),
-            ..AzureWorkloadConfig::default()
-        })
-        .unwrap();
-        manager.authority = authority;
-        // Only the header is read before the keys are fetched.
-        let header = jsonwebtoken::Header {
-            kid: Some("k1".into()),
-            ..jsonwebtoken::Header::default()
-        };
-        let jwt = jsonwebtoken::encode(
-            &header,
-            &serde_json::json!({ "sub": "s" }),
-            &jsonwebtoken::EncodingKey::from_secret(b"unused"),
-        )
-        .unwrap();
+        let (manager, paths) = manager_and_stand_in().await;
+        let jwt = token(&manager, serde_json::json!({}));
 
-        for claimed in ["unmapped-tid", "../../elsewhere"] {
+        for claimed in [OTHER_TID, "../../elsewhere"] {
             let err = manager.validate(&jwt, claimed).await.unwrap_err();
             assert!(
                 matches!(err, AzureWorkloadError::UnmappedTenant { .. }),
                 "{err}"
             );
         }
-        assert_eq!(
-            hits.load(Ordering::SeqCst),
-            0,
+        assert!(
+            paths.lock().unwrap().is_empty(),
             "nothing fetched for an unmapped tenant"
         );
         assert!(manager.jwks_cache.read().await.is_empty(), "nothing cached");
 
-        // The stand-in is wired in: a mapped tenant does reach it.
-        let err = manager.validate(&jwt, "mapped-tid").await.unwrap_err();
-        assert!(
-            matches!(err, AzureWorkloadError::NoMatchingKey { .. }),
-            "{err}"
+        // A mapped tenant's keys are fetched from that Azure AD tenant.
+        let result = manager.validate(&jwt, MAPPED_TID).await.unwrap();
+        assert_eq!(result.tenant_id, WSLVAULT_TENANT);
+        assert_eq!(
+            *paths.lock().unwrap(),
+            [
+                format!("/{MAPPED_TID}/.well-known/openid-configuration"),
+                "/keys".into()
+            ]
         );
-        assert_eq!(hits.load(Ordering::SeqCst), 2, "discovery, then keys");
         assert_eq!(manager.jwks_cache.read().await.len(), 1);
+    }
+
+    /// The tenant is resolved from the claimed Azure AD tenant before the
+    /// token is read, so the token must be that tenant's: signed by its keys,
+    /// issued by it, and naming it in `tid`.
+    #[tokio::test]
+    async fn a_token_must_belong_to_the_claimed_azure_tenant() {
+        let (mut manager, _) = manager_and_stand_in().await;
+
+        let ok = manager
+            .validate(&token(&manager, serde_json::json!({})), MAPPED_TID)
+            .await
+            .unwrap();
+        assert_eq!(
+            (
+                ok.tenant_id.as_str(),
+                ok.azure_tenant_id.as_str(),
+                ok.object_id.as_str()
+            ),
+            (WSLVAULT_TENANT, MAPPED_TID, "object-1")
+        );
+
+        let other_issuer = format!("{}/{OTHER_TID}/v2.0", manager.authority);
+        let expired = Utc::now().timestamp() - 3600;
+        for (why, changes) in [
+            (
+                "another tenant's tid",
+                serde_json::json!({ "tid": OTHER_TID }),
+            ),
+            ("no tid", serde_json::json!({ "tid": null })),
+            (
+                "another tenant's issuer",
+                serde_json::json!({ "iss": other_issuer }),
+            ),
+            (
+                "another audience",
+                serde_json::json!({ "aud": "api://elsewhere" }),
+            ),
+            ("expired", serde_json::json!({ "exp": expired })),
+        ] {
+            let err = manager
+                .validate(&token(&manager, changes), MAPPED_TID)
+                .await
+                .unwrap_err();
+            let expected = match why {
+                "another tenant's tid" => matches!(err, AzureWorkloadError::TenantMismatch { .. }),
+                "no tid" => matches!(err, AzureWorkloadError::MissingClaim(_)),
+                _ => matches!(err, AzureWorkloadError::JwtValidation(_)),
+            };
+            assert!(expected, "{why}: {err}");
+        }
+
+        // A bound subscription admits only tokens from that subscription.
+        manager.config.bound_subscription_ids = vec!["sub-1".into()];
+        let mirid = |sub: &str| {
+            format!("/subscriptions/{sub}/resourcegroups/rg/providers/Microsoft.ManagedIdentity/userAssignedIdentities/id")
+        };
+        let ok = manager
+            .validate(
+                &token(&manager, serde_json::json!({ "xms_mirid": mirid("sub-1") })),
+                MAPPED_TID,
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok.subscription_id.as_deref(), Some("sub-1"));
+        for changes in [
+            serde_json::json!({ "xms_mirid": mirid("sub-2") }),
+            serde_json::json!({}),
+        ] {
+            let err = manager
+                .validate(&token(&manager, changes), MAPPED_TID)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, AzureWorkloadError::UnboundSubscription { .. }),
+                "{err}"
+            );
+        }
     }
 
     #[test]
