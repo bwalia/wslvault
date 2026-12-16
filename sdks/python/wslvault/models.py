@@ -46,6 +46,21 @@ class ListResponse(_Base):
     paths: list[str]
 
 
+class RotationSchedule(_Base):
+    """A secret's rotation schedule; every rotation-schedule call answers it.
+
+    ``interval_seconds``, ``webhook_url`` and ``next_rotation_at`` are None
+    while no schedule is set.
+    """
+
+    path: str
+    secret_type: str
+    interval_seconds: Optional[int] = None
+    webhook_url: Optional[str] = None
+    next_rotation_at: Optional[str] = None
+    last_rotated_at: Optional[str] = None
+
+
 # ---------------------------------------------------------------------------
 # Policy models
 # ---------------------------------------------------------------------------

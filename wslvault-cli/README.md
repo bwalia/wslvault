@@ -78,6 +78,12 @@ wslvault secret list prod/
 # Delete a version
 wslvault secret delete prod/database/creds --versions 1 2
 
+# Remind a webhook every 90 days once the secret is due for rotation
+wslvault secret rotation-schedule set prod/database/creds \
+  --interval-seconds 7776000 --webhook https://hooks.example.com/rotate
+wslvault secret rotation-schedule get prod/database/creds
+wslvault secret rotation-schedule clear prod/database/creds
+
 # Output as JSON
 wslvault --format json secret get prod/database/creds
 ```

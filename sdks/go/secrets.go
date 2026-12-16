@@ -5,6 +5,9 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"net/url"
+	"strconv"
+	"time"
 )
 
 // SecretsClient provides methods for the KV secrets engine.
@@ -82,6 +85,51 @@ func (s *SecretsClient) List(ctx context.Context, prefix string) (*ListResponse,
 	params := map[string]string{"prefix": prefix}
 	var out ListResponse
 	if err := s.c.do(ctx, "GET", "/v1/secret/list", requestOptions{params: params, expectBody: true}, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// GetRotationSchedule reads the rotation schedule of the secret at path. A
+// schedule belongs to the region it was set in: another region shows none.
+func (s *SecretsClient) GetRotationSchedule(ctx context.Context, path string) (*RotationSchedule, error) {
+	return s.rotationSchedule(ctx, "GET", path, nil)
+}
+
+// SetRotationSchedule makes the secret at path due for rotation every
+// interval (1 hour to 10 years, whole seconds): once it is due, the vault
+// POSTs a reminder to webhookURL, which must be https to a public host on port
+// 443 (another port is an error, without a request). A shorter interval brings
+// a pending reminder forward; a longer one takes effect from the next confirmed
+// rotation. The schedule belongs to the region it is set in: only that region
+// reminds, and it is not replicated.
+func (s *SecretsClient) SetRotationSchedule(ctx context.Context, path string, interval time.Duration, webhookURL string) (*RotationSchedule, error) {
+	if interval%time.Second != 0 {
+		return nil, fmt.Errorf("wslvault: rotation interval %s is not a whole number of seconds", interval)
+	}
+	// A URL Go cannot parse is left to the server to refuse.
+	if u, err := url.Parse(webhookURL); err == nil && u.Port() != "" {
+		if n, err := strconv.Atoi(u.Port()); err != nil || n != 443 {
+			return nil, fmt.Errorf("wslvault: webhook URL names port %s: webhooks are sent to 443 only", u.Port())
+		}
+	}
+	body := map[string]interface{}{
+		"interval_seconds": int64(interval / time.Second),
+		"webhook_url":      webhookURL,
+	}
+	return s.rotationSchedule(ctx, "PUT", path, body)
+}
+
+// ClearRotationSchedule removes the rotation schedule of the secret at path.
+// Clearing a secret that has none succeeds.
+func (s *SecretsClient) ClearRotationSchedule(ctx context.Context, path string) (*RotationSchedule, error) {
+	return s.rotationSchedule(ctx, "DELETE", path, nil)
+}
+
+func (s *SecretsClient) rotationSchedule(ctx context.Context, method, path string, body interface{}) (*RotationSchedule, error) {
+	var out RotationSchedule
+	opts := requestOptions{body: body, expectBody: true}
+	if err := s.c.do(ctx, method, "/v1/secret/rotation-schedule/"+escapePath(path), opts, &out); err != nil {
 		return nil, err
 	}
 	return &out, nil

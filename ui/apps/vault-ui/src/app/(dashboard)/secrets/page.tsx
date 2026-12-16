@@ -10,6 +10,7 @@ import { buildSecretTree, ancestorsOf, type TreeNode } from '@/lib/secret-tree'
 import { PageHeader } from '@/components/ui/PageHeader'
 import { Card, CardHeader, CardTitle, CardBody } from '@/components/ui/Card'
 import { Button } from '@/components/ui/Button'
+import { Input } from '@/components/ui/Input'
 import { EmptyState } from '@/components/ui/EmptyState'
 import { ConfirmModal } from '@/components/ui/ConfirmModal'
 import { ErrorBanner, LoadError } from '@/components/ErrorBanner'
@@ -343,6 +344,289 @@ function FieldEditor({
 }
 
 // ---------------------------------------------------------------------------
+// Rotation schedule
+
+/** Wire shape of `/v1/secret/rotation-schedule/*path`; GET, PUT and DELETE all answer it. */
+interface RotationSchedule {
+  path: string
+  secret_type: string
+  interval_seconds: number | null
+  webhook_url: string | null
+  next_rotation_at: string | null
+  last_rotated_at: string | null
+}
+
+const UNIT_SECONDS = { hours: 3600, days: 86_400 } as const
+type IntervalUnit = keyof typeof UNIT_SECONDS
+
+/** The interval the server accepts: 1 hour to 10 years. */
+const MIN_INTERVAL_SECONDS = 3600
+const MAX_INTERVAL_SECONDS = 10 * 365 * 86_400
+
+/** Why the server would refuse this schedule, or '' if it would not (as far as a browser can tell). */
+function scheduleProblem(seconds: number, webhook: string): string {
+  if (
+    !Number.isInteger(seconds) ||
+    seconds < MIN_INTERVAL_SECONDS ||
+    seconds > MAX_INTERVAL_SECONDS
+  ) {
+    return 'The interval must be a whole number of hours or days, from 1 hour to 10 years.'
+  }
+  let url: URL
+  try {
+    url = new URL(webhook)
+  } catch {
+    return 'The webhook must be a URL.'
+  }
+  if (url.protocol !== 'https:') return 'The webhook must use https.'
+  if (url.username || url.password) return 'The webhook must not carry a user name or password.'
+  // '' for https's own port, 443, written out or not.
+  if (url.port) return 'The webhook must use port 443: the vault sends reminders to no other.'
+  return ''
+}
+
+/** The interval in its largest whole unit, e.g. "90 days". */
+function formatInterval(seconds: number): string {
+  const [n, unit] =
+    seconds % 86_400 === 0
+      ? [seconds / 86_400, 'day']
+      : seconds % 3600 === 0
+        ? [seconds / 3600, 'hour']
+        : [seconds, 'second']
+  return `${n} ${unit}${n === 1 ? '' : 's'}`
+}
+
+function RotationSchedulePanel({ path }: { path: string }) {
+  const vaultMutate = useVaultMutate()
+  // SecretEditor renders this only once the path has encoded, so this cannot throw.
+  const url = api.secret.rotationSchedule(path)
+  const { data, error, isLoading, mutate: revalidate } = useVaultSWR<RotationSchedule>(url)
+
+  const [editing, setEditing] = useState(false)
+  const [amount, setAmount] = useState('90')
+  const [unit, setUnit] = useState<IntervalUnit>('days')
+  // The stored interval, kept exactly until the amount or unit is changed:
+  // one set through the API need not be a whole number of hours.
+  const [keptSeconds, setKeptSeconds] = useState<number | null>(null)
+  const [webhook, setWebhook] = useState('')
+  const [clearOpen, setClearOpen] = useState(false)
+  const save = useAsyncAction()
+  const clear = useAsyncAction()
+
+  const startEditing = useCallback(() => {
+    const seconds = data?.interval_seconds ?? null
+    if (seconds) {
+      const inUnit = (['days', 'hours'] as const).find(u => seconds % UNIT_SECONDS[u] === 0)
+      if (inUnit) {
+        setUnit(inUnit)
+        setAmount(String(seconds / UNIT_SECONDS[inUnit]))
+      } else {
+        // Not a whole number of hours: the note under the field states it exactly.
+        setAmount('')
+      }
+    }
+    setKeptSeconds(seconds)
+    setWebhook(data?.webhook_url ?? '')
+    save.clearError()
+    setEditing(true)
+  }, [data, save])
+
+  /** PUT and DELETE answer the schedule as stored; anything else is not a confirmation. */
+  const apply = useCallback(
+    async (method: 'PUT' | 'DELETE', body?: unknown) => {
+      const res = await vaultMutate<RotationSchedule>(url, method, body)
+      if (!res || typeof res.secret_type !== 'string') {
+        throw new Error('Unexpected response from the secret engine — change not confirmed.')
+      }
+      await revalidate(res, { revalidate: false })
+    },
+    [vaultMutate, url, revalidate],
+  )
+
+  const onSave = useCallback(() => {
+    void save.run(
+      async () => {
+        // "1.5" hours is refused, not sent as 5400 seconds: NaN fails the check.
+        const n = Number(amount)
+        const seconds = keptSeconds ?? (Number.isInteger(n) ? n * UNIT_SECONDS[unit] : NaN)
+        const webhookUrl = webhook.trim()
+        const problem = scheduleProblem(seconds, webhookUrl)
+        if (problem) throw new Error(problem)
+        await apply('PUT', { interval_seconds: seconds, webhook_url: webhookUrl })
+      },
+      { fallback: 'Could not set the rotation schedule', onSuccess: () => setEditing(false) },
+    )
+  }, [save, keptSeconds, amount, unit, webhook, apply])
+
+  const onClear = useCallback(() => {
+    void clear.run(() => apply('DELETE'), {
+      fallback: 'Could not clear the rotation schedule',
+      onSuccess: () => setClearOpen(false),
+    })
+  }, [clear, apply])
+
+  let body: React.ReactNode
+  if (isLoading) {
+    body = <p className="text-sm text-ink-faint">Loading…</p>
+  } else if (error || !data) {
+    body = (
+      <LoadError error={error} what="the rotation schedule" onRetry={() => void revalidate()} />
+    )
+  } else if (data.secret_type === 'EPHEMERAL') {
+    body = (
+      <p className="text-sm text-ink-muted">
+        This secret is ephemeral: it expires rather than rotates, so it takes no schedule.
+      </p>
+    )
+  } else {
+    const due = data.next_rotation_at ? new Date(data.next_rotation_at) : null
+    const overdue = due !== null && due.getTime() <= Date.now()
+    body = (
+      <>
+        <p className="text-xs text-ink-muted">
+          A schedule belongs to the region it was set in: another region neither shows it nor
+          sends its reminders.
+        </p>
+        {data.interval_seconds !== null ? (
+          <dl className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div>
+              <dt className="text-xs text-ink-faint">Rotate every</dt>
+              <dd className="text-sm text-ink">{formatInterval(data.interval_seconds)}</dd>
+            </div>
+            <div>
+              <dt className="text-xs text-ink-faint">Next due</dt>
+              <dd className="font-mono text-sm text-ink tabular">
+                {due ? due.toLocaleString() : '—'}
+                {overdue && (
+                  <span className="ml-2 font-sans text-xs font-medium text-danger-600 dark:text-danger-400">
+                    overdue
+                  </span>
+                )}
+              </dd>
+            </div>
+            <div className="sm:col-span-2 min-w-0">
+              <dt className="text-xs text-ink-faint">Reminder webhook</dt>
+              <dd className="font-mono text-sm text-ink break-all">{data.webhook_url}</dd>
+            </div>
+            <div>
+              <dt className="text-xs text-ink-faint">Last rotated</dt>
+              <dd className="font-mono text-sm text-ink tabular">
+                {data.last_rotated_at ? new Date(data.last_rotated_at).toLocaleString() : 'Never'}
+              </dd>
+            </div>
+          </dl>
+        ) : (
+          !editing && (
+            <p className="text-sm text-ink-muted">
+              No schedule in this region. Set one and the vault posts a reminder to your webhook
+              whenever this secret is due for rotation.
+            </p>
+          )
+        )}
+
+        {editing ? (
+          <div className="space-y-3">
+            <div className="flex items-end gap-2">
+              <div className="w-32">
+                <Input
+                  id="rotation-amount"
+                  label="Rotate every"
+                  type="number"
+                  inputMode="numeric"
+                  min={1}
+                  step={1}
+                  value={amount}
+                  onChange={e => {
+                    setAmount(e.target.value)
+                    setKeptSeconds(null)
+                  }}
+                />
+              </div>
+              <select
+                aria-label="Interval unit"
+                value={unit}
+                onChange={e => {
+                  setUnit(e.target.value as IntervalUnit)
+                  setKeptSeconds(null)
+                }}
+                className="px-3 py-2.5 text-sm rounded-lg border border-line-strong bg-surface text-ink focus:outline-none focus:ring-2 focus:ring-primary-500/40 focus:border-primary-500"
+              >
+                <option value="hours">hours</option>
+                <option value="days">days</option>
+              </select>
+            </div>
+            {keptSeconds !== null && keptSeconds % UNIT_SECONDS.hours !== 0 && (
+              <p className="text-xs text-ink-muted">
+                Now every {formatInterval(keptSeconds)}, which is not a whole number of hours. It
+                is kept unless you enter a new interval.
+              </p>
+            )}
+            <p className="text-xs text-ink-muted">
+              Between 1 hour and 10 years, in whole hours or days. A shorter interval brings the
+              next reminder forward; a longer one takes effect from the next rotation.
+            </p>
+            <Input
+              id="rotation-webhook"
+              label="Reminder webhook"
+              type="url"
+              mono
+              autoComplete="off"
+              spellCheck={false}
+              placeholder="https://hooks.example.com/rotate"
+              value={webhook}
+              onChange={e => setWebhook(e.target.value)}
+              hint="HTTPS on port 443, to a public address. The vault POSTs here when the secret is due."
+            />
+            <ErrorBanner message={save.error} onDismiss={save.clearError} />
+            <div className="flex items-center gap-2">
+              <Button size="sm" loading={save.pending} onClick={onSave}>
+                Save schedule
+              </Button>
+              <Button size="sm" variant="ghost" onClick={() => setEditing(false)}>
+                Cancel
+              </Button>
+            </div>
+          </div>
+        ) : (
+          <div className="flex items-center gap-2">
+            <Button size="sm" variant="secondary" onClick={startEditing}>
+              {data.interval_seconds !== null ? 'Change schedule' : 'Set schedule'}
+            </Button>
+            {data.interval_seconds !== null && (
+              <Button size="sm" variant="ghost" onClick={() => setClearOpen(true)}>
+                Clear schedule
+              </Button>
+            )}
+          </div>
+        )}
+        <ConfirmModal
+          open={clearOpen}
+          onClose={() => {
+            setClearOpen(false)
+            clear.clearError()
+          }}
+          onConfirm={onClear}
+          title="Clear rotation schedule"
+          description={`Stop rotation reminders for "${path}"? Its interval and webhook URL are discarded.`}
+          confirmLabel="Clear schedule"
+          loading={clear.pending}
+          error={clear.error}
+        />
+      </>
+    )
+  }
+
+  return (
+    <section aria-labelledby="rotation-schedule-heading" className="border-t border-line pt-4 space-y-3">
+      <h3 id="rotation-schedule-heading" className="text-sm font-medium text-ink">
+        Rotation schedule
+      </h3>
+      {body}
+    </section>
+  )
+}
+
+// ---------------------------------------------------------------------------
 // Editor
 
 function SecretEditor({ path, onDeleted }: { path: string; onDeleted: () => void }) {
@@ -558,6 +842,8 @@ function SecretEditor({ path, onDeleted }: { path: string; onDeleted: () => void
           <Trash2 className="w-3.5 h-3.5" aria-hidden="true" /> Delete secret
         </Button>
       </div>
+
+      <RotationSchedulePanel path={path} />
 
       <ConfirmModal
         open={deleteOpen}
