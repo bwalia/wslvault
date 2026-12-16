@@ -61,7 +61,7 @@ same way under its own ServiceAccount and role.
 | Token verifies (HS256 or EdDSA via JWKS, not expired) | 401 / 407 |
 | Token tenant = the broker's tenant | 403 `tenant_mismatch` |
 | Token holds one of the route's `allowed_policies` | 403 `policy_denied` |
-| Principal (`namespace:serviceaccount`) matches `allowed_principals` | 403 `principal_denied` |
+| Principal (`k8s:namespace:serviceaccount`) matches `allowed_principals` | 403 `principal_denied` |
 | Method in `allowed_methods`, path under `allowed_path_prefixes`, no dot-segments | 403 / 400 |
 | Destination host is a configured route | 403 `egress_denied` |
 | `CONNECT` tunnels | 403 `tunnel_refused` |
@@ -183,12 +183,33 @@ Route fields:
 
 - **Required:** `upstream`, `allowed_policies`, `secret_path` and
   `inject_header`.
-- **Optional:** `hosts`, `allowed_principals` (a trailing `*` is a prefix
-  match), `secret_key`, `inject_format` (default `{secret}`, e.g.
-  `Bearer {secret}`), `allowed_methods`, `allowed_path_prefixes` and
-  `strip_headers`.
+- **Optional:** `hosts`, `allowed_principals` (see below), `secret_key`,
+  `inject_format` (default `{secret}`, e.g. `Bearer {secret}`),
+  `allowed_methods`, `allowed_path_prefixes` and `strip_headers`.
 - **Validation:** unknown fields, an empty `allowed_policies` and a non-https
   upstream all fail startup.
+
+`allowed_principals` lists patterns; a trailing `*` is a prefix match, and an
+empty list allows every principal. A Kubernetes login is
+`k8s:<namespace>:<serviceaccount>`; before that prefix it was
+`<namespace>:<serviceaccount>`. A pattern is matched like this:
+
+| Pattern | Principal | Compared against |
+|---|---|---|
+| starts with `k8s:`, `aws:`, `azure:`, `mtls:` or `oidc:` | any | the full principal |
+| anything else | `k8s:<ns>:<sa>` | `<ns>:<sa>` only |
+| anything else | any other | the full principal |
+
+So `agents:*` keeps matching Kubernetes logins in namespace `agents`, in both
+forms, and `azure:*` never matches a namespace named `azure`. `k8s:*` is
+every Kubernetes login. Write new routes as `k8s:<ns>:<sa>`.
+
+A route written for a namespace named `k8s`, `aws`, `azure`, `mtls` or `oidc`
+(`aws:deployer`, `azure:*`) now reads as method-prefixed. It matches that
+namespace's old-form tokens, but not the `k8s:aws:deployer` that
+identity-service issues once it has the prefix: rewrite it as
+`k8s:aws:deployer`, and keep the old entry beside it for the hour old tokens
+stay valid.
 
 ## 6. Known limits
 
