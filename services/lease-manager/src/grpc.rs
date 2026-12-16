@@ -471,4 +471,18 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.code(), tonic::Code::NotFound);
     }
+
+    /// Only a real miss is NOT_FOUND; a caller reads it as "already gone".
+    #[test]
+    fn store_errors_keep_their_meaning_over_grpc() {
+        use tonic::Code;
+        for (err, code) in [
+            (StoreError::NotFound, Code::NotFound),
+            (StoreError::Rejected("r".into()), Code::FailedPrecondition),
+            (StoreError::Unavailable("u".into()), Code::Unavailable),
+            (StoreError::Internal("i".into()), Code::Internal),
+        ] {
+            assert_eq!(Status::from(err).code(), code);
+        }
+    }
 }

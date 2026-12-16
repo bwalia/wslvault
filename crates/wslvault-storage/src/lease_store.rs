@@ -57,11 +57,36 @@ pub async fn create_lease(pool: &DbPool, lease: &Lease) -> Result<(), VaultError
     .bind(lease.expires_at)
     .execute(pool.inner())
     .await
-    .map_err(|e| VaultError::Database {
-        reason: e.to_string(),
-    })?;
+    .map_err(query_err)?;
 
     Ok(())
+}
+
+/// A failed query. Only what a retry can fix is an outage (`Database`): the
+/// connection, the pool, or a server-side error of a class that passes
+/// (connection, serialization or deadlock, resources, shutdown, I/O). Anything
+/// else, a constraint above all, fails the same way again (`Internal`).
+fn query_err(e: sqlx::Error) -> VaultError {
+    let retry_may_pass = match &e {
+        sqlx::Error::Database(db) => db.code().is_some_and(|c| {
+            ["08", "40", "53", "57", "58"]
+                .iter()
+                .any(|k| c.starts_with(k))
+        }),
+        sqlx::Error::Io(_)
+        | sqlx::Error::Tls(_)
+        | sqlx::Error::Protocol(_)
+        | sqlx::Error::PoolTimedOut
+        | sqlx::Error::PoolClosed
+        | sqlx::Error::WorkerCrashed => true,
+        _ => false,
+    };
+    let reason = e.to_string();
+    if retry_may_pass {
+        VaultError::Database { reason }
+    } else {
+        VaultError::Internal { reason }
+    }
 }
 
 /// Retrieve a lease by ID.
@@ -74,9 +99,7 @@ pub async fn get_lease(pool: &DbPool, lease_id: &LeaseId) -> Result<Lease, Vault
     .bind(lease_id.0)
     .fetch_optional(pool.inner())
     .await
-    .map_err(|e| VaultError::Database {
-        reason: e.to_string(),
-    })?
+    .map_err(query_err)?
     .ok_or_else(|| VaultError::LeaseNotFound {
         lease_id: lease_id.to_string(),
     })?;
@@ -101,9 +124,7 @@ pub async fn renew_lease(
     .bind(new_ttl_seconds as i64)
     .execute(pool.inner())
     .await
-    .map_err(|e| VaultError::Database {
-        reason: e.to_string(),
-    })?;
+    .map_err(query_err)?;
 
     if result.rows_affected() == 0 {
         return Err(VaultError::LeaseNotFound {
@@ -124,9 +145,7 @@ pub async fn revoke_lease(pool: &DbPool, lease_id: &LeaseId) -> Result<(), Vault
             .bind(lease_id.0)
             .execute(pool.inner())
             .await
-            .map_err(|e| VaultError::Database {
-                reason: e.to_string(),
-            })?;
+            .map_err(query_err)?;
 
     if result.rows_affected() == 0 {
         return Err(VaultError::LeaseNotFound {
@@ -158,9 +177,7 @@ pub async fn list_leases(
     .bind(state_filter)
     .fetch_all(pool.inner())
     .await
-    .map_err(|e| VaultError::Database {
-        reason: e.to_string(),
-    })?;
+    .map_err(query_err)?;
 
     rows.into_iter().map(row_to_lease).collect()
 }
@@ -178,9 +195,7 @@ pub async fn list_stale_leases(pool: &DbPool, batch_size: i32) -> Result<Vec<Lea
     .bind(batch_size)
     .fetch_all(pool.inner())
     .await
-    .map_err(|e| VaultError::Database {
-        reason: e.to_string(),
-    })?;
+    .map_err(query_err)?;
 
     rows.into_iter().map(row_to_lease).collect()
 }
@@ -192,9 +207,7 @@ pub async fn mark_lease_expired(pool: &DbPool, lease_id: &LeaseId) -> Result<(),
         .bind(lease_id.0)
         .execute(pool.inner())
         .await
-        .map_err(|e| VaultError::Database {
-            reason: e.to_string(),
-        })?;
+        .map_err(query_err)?;
     Ok(())
 }
 
@@ -217,23 +230,6 @@ fn row_to_lease(row: sqlx::postgres::PgRow) -> Result<Lease, VaultError> {
         expires_at: row.get("expires_at"),
         revoked_at: row.get("revoked_at"),
     })
-}
-
-/// Batch-expire active leases that have passed their expiration time.
-/// Returns the IDs of expired leases.
-pub async fn expire_leases(pool: &DbPool, batch_size: i32) -> Result<Vec<LeaseId>, VaultError> {
-    let rows = sqlx::query("SELECT * FROM shared.vault_expire_leases($1)")
-        .bind(batch_size)
-        .fetch_all(pool.inner())
-        .await
-        .map_err(|e| VaultError::Database {
-            reason: e.to_string(),
-        })?;
-
-    Ok(rows
-        .into_iter()
-        .map(|r| LeaseId(r.get::<Uuid, _>(0)))
-        .collect())
 }
 
 #[cfg(test)]

@@ -132,8 +132,9 @@ fn core_lease_to_record(lease: Lease) -> LeaseRecord {
 // LeaseStoreBackend implementation
 // ---------------------------------------------------------------------------
 
-/// A storage error as the store's typed error. Only `LeaseNotFound` is a miss;
-/// a database error is an outage, never "not found".
+/// A storage error as the store's typed error. Only `LeaseNotFound` is a miss.
+/// `Database` is what a retry can fix (see `lease_store::query_err`), so an
+/// outage, never "not found"; a constraint violation arrives as `Internal`.
 fn store_err(e: VaultError) -> StoreError {
     match e {
         VaultError::LeaseNotFound { .. } => StoreError::NotFound,
@@ -305,6 +306,32 @@ mod tests {
         assert!(matches!(
             store.revoke_lease(&missing).await,
             Err(StoreError::NotFound)
+        ));
+
+        // A refusal that a retry cannot fix is not an outage: a lease for a
+        // tenant that does not exist breaks `leases_tenant_id_fkey`.
+        let now = Utc::now();
+        let orphan = LeaseRecord {
+            id: LeaseId::new(),
+            tenant_id: Uuid::now_v7().to_string(),
+            target_type: "token".into(),
+            target_data: serde_json::to_string(&wslvault_core::types::lease::LeaseTarget::Token {
+                token_id: "a".repeat(64),
+                principal_id: "p".into(),
+                token_expires_at: 0,
+            })
+            .unwrap(),
+            state: crate::store::LeaseState::Active,
+            ttl_seconds: 60,
+            max_ttl_seconds: 60,
+            renewable: true,
+            issued_at: now,
+            expires_at: now + chrono::Duration::seconds(60),
+            revoked_at: None,
+        };
+        assert!(matches!(
+            store.insert_lease(orphan).await,
+            Err(StoreError::Internal(_))
         ));
 
         pool.inner().close().await;

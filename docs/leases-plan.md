@@ -295,7 +295,8 @@ This is the security close.
 
 **Revoke/expire path** (lease-manager):
 
-1. On `revoke_lease` and on each id returned by `expire_stale_leases`,
+1. On `revoke_lease` and on each lease the sweep finds due
+   (`list_stale_active_leases`, before `mark_expired`),
    if `target_type == token`, call identity gRPC
    `RevokeTokenByHash { token_hash, tenant_id, principal_id, expires_at }`.
 2. Add that RPC on identity-service; it inserts into the same table

@@ -345,7 +345,7 @@ mod tests {
             max_ttl_seconds: 60,
             renewable: true,
             issued_at: now,
-            expires_at: now,
+            expires_at: now + chrono::Duration::seconds(60),
             revoked_at: None,
         }
     }
@@ -382,5 +382,181 @@ mod tests {
         });
         assert!(!may_act_on(&alice, &dynamic));
         assert!(may_act_on(&admin, &dynamic));
+    }
+
+    use axum::body::Body;
+    use axum::http::Request;
+    use tower::ServiceExt;
+
+    /// Identity comes from trusted gateway headers. A token cannot stand in:
+    /// HS256 refuses the administrator policy, and EdDSA needs a JWKS server.
+    /// Every test here sets the flag to the same value, so none races another.
+    async fn call(
+        router: &Router,
+        method: &str,
+        uri: &str,
+        principal: &str,
+        policies: &str,
+    ) -> (StatusCode, serde_json::Value) {
+        std::env::set_var("VAULT_TRUST_GATEWAY_HEADERS", "true");
+        let req = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("x-tenant-id", "t")
+            .header("x-principal-id", principal)
+            .header("x-policies", policies)
+            .header("content-type", "application/json")
+            .body(Body::from("{}"))
+            .unwrap();
+        let resp = router.clone().oneshot(req).await.unwrap();
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null),
+        )
+    }
+
+    fn listed(body: &serde_json::Value) -> Vec<String> {
+        let mut ids: Vec<String> = body["leases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|l| l["id"].as_str().unwrap().to_string())
+            .collect();
+        ids.sort();
+        ids
+    }
+
+    /// Every route applies the ownership rule: a member sees and acts on its
+    /// own token leases, and gets 404 for anyone else's; an administrator acts
+    /// on every lease in the tenant.
+    #[tokio::test]
+    async fn routes_limit_members_to_their_own_leases() {
+        let store = Arc::new(crate::store::InMemoryLeaseStore::new());
+        let mine = lease(token("alice"));
+        let mut mine_revoked = lease(token("alice"));
+        mine_revoked.state = LeaseState::Revoked;
+        let theirs = lease(token("bob"));
+        let dynamic = lease(LeaseTarget::DynamicSecret {
+            path: "db/creds".into(),
+            role: "ro".into(),
+        });
+        for r in [&mine, &mine_revoked, &theirs, &dynamic] {
+            store.insert_lease(r.clone()).await.unwrap();
+        }
+        let router = router(store, None);
+        let admin = auth::admin_policy_name();
+        let (alice, ops) = (("alice", "default"), ("ops", admin.as_str()));
+        let id = |r: &LeaseRecord| r.id.to_string();
+        let sorted = |mut v: Vec<String>| {
+            v.sort();
+            v
+        };
+
+        let as_ = |who: (&'static str, &str), method: &'static str, uri: String| {
+            let router = router.clone();
+            let policies = who.1.to_string();
+            async move { call(&router, method, &uri, who.0, &policies).await }
+        };
+
+        // List, with and without a state filter.
+        let (status, body) = as_(alice, "GET", "/v1/leases".into()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(listed(&body), sorted(vec![id(&mine), id(&mine_revoked)]));
+        let (_, body) = as_(alice, "GET", "/v1/leases?state=active".into()).await;
+        assert_eq!(listed(&body), vec![id(&mine)]);
+        let (_, body) = as_(ops, "GET", "/v1/leases".into()).await;
+        assert_eq!(
+            listed(&body),
+            sorted(vec![
+                id(&mine),
+                id(&mine_revoked),
+                id(&theirs),
+                id(&dynamic)
+            ])
+        );
+
+        // Get and renew.
+        for (method, suffix) in [("GET", ""), ("POST", "/renew")] {
+            let uri = |r: &LeaseRecord| format!("/v1/leases/{}{suffix}", r.id);
+            assert_eq!(
+                as_(alice, method, uri(&theirs)).await.0,
+                StatusCode::NOT_FOUND
+            );
+            assert_eq!(as_(alice, method, uri(&mine)).await.0, StatusCode::OK);
+            assert_eq!(as_(ops, method, uri(&theirs)).await.0, StatusCode::OK);
+        }
+
+        // Revoke. Alice's own lease is already revoked, so it answers without
+        // the identity-service a live token lease would need.
+        let revoke = |r: &LeaseRecord| format!("/v1/leases/{}/revoke", r.id);
+        assert_eq!(
+            as_(alice, "POST", revoke(&theirs)).await.0,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            as_(alice, "POST", revoke(&dynamic)).await.0,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            as_(alice, "POST", revoke(&mine_revoked)).await.0,
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            as_(ops, "POST", revoke(&dynamic)).await.0,
+            StatusCode::NO_CONTENT
+        );
+    }
+
+    /// A store that is down.
+    struct Down;
+
+    #[async_trait::async_trait]
+    impl LeaseStoreBackend for Down {
+        async fn insert_lease(&self, _: LeaseRecord) -> Result<LeaseId, StoreError> {
+            Err(StoreError::Unavailable("down".into()))
+        }
+        async fn get_lease(&self, _: &LeaseId) -> Result<Option<LeaseRecord>, StoreError> {
+            Err(StoreError::Unavailable("down".into()))
+        }
+        async fn renew_lease(&self, _: &LeaseId, _: i64) -> Result<LeaseRecord, StoreError> {
+            Err(StoreError::Unavailable("down".into()))
+        }
+        async fn revoke_lease(&self, _: &LeaseId) -> Result<(), StoreError> {
+            Err(StoreError::Unavailable("down".into()))
+        }
+        async fn list_leases(
+            &self,
+            _: &str,
+            _: Option<&str>,
+        ) -> Result<Vec<LeaseRecord>, StoreError> {
+            Err(StoreError::Unavailable("down".into()))
+        }
+        async fn list_stale_active_leases(&self) -> Result<Vec<LeaseRecord>, StoreError> {
+            Err(StoreError::Unavailable("down".into()))
+        }
+        async fn mark_expired(&self, _: &LeaseId) -> Result<(), StoreError> {
+            Err(StoreError::Unavailable("down".into()))
+        }
+    }
+
+    /// An outage is 503 on every route, never 404: a client reads 404 on
+    /// revoke as "already gone".
+    #[tokio::test]
+    async fn an_outage_is_503() {
+        let router = router(Arc::new(Down), None);
+        let id = LeaseId::new();
+        for (method, uri) in [
+            ("GET", "/v1/leases".to_string()),
+            ("GET", format!("/v1/leases/{id}")),
+            ("POST", format!("/v1/leases/{id}/renew")),
+            ("POST", format!("/v1/leases/{id}/revoke")),
+        ] {
+            let (status, _) = call(&router, method, &uri, "alice", "default").await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{method} {uri}");
+        }
     }
 }
