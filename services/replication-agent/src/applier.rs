@@ -1069,7 +1069,8 @@ async fn apply_tenant_update(
 }
 
 /// Apply a `region_promote` event: promote the specified region to `active`
-/// status in the local `system.regions` table and emit an audit record.
+/// status in the local `system.regions` table, and log it (the agent has no
+/// audit client; see below).
 ///
 /// If the promoted region is THIS region (`local_region`), we additionally
 /// mark all other regions as `degraded` so that the gateway stops routing

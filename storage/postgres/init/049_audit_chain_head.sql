@@ -23,8 +23,10 @@ AS $$
     )
     SELECT seq,
            CASE
-               WHEN prior_seq IS NULL
+               WHEN prior_seq IS NULL AND seq <> 1
                    THEN 'chain does not start at its first record: the oldest records are missing'
+               WHEN prior_seq IS NULL
+                   THEN 'the first record carries a prev_hash: it was altered'
                WHEN seq <> prior_seq + 1
                    THEN 'sequence gap: records are missing'
                ELSE 'prev_hash does not match the preceding record'

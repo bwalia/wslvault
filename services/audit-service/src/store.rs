@@ -51,8 +51,9 @@ pub struct AuditRecord {
 }
 
 impl AuditRecord {
-    /// The record as Postgres will hand it back, so a signature computed now
-    /// still verifies after a round trip.
+    /// The record in one canonical form. The append path signs it and the read
+    /// path normalises what Postgres hands back before checking, so a
+    /// signature computed now still verifies after a round trip.
     ///
     /// Every record read back from Postgres failed verification: the column
     /// types rewrite three signed fields on the way through. A UUID comes back
@@ -72,7 +73,10 @@ impl AuditRecord {
     }
 }
 
-/// An address in the form Postgres prints it (via `host()`), or empty.
+/// An address in one canonical form (Rust's `IpAddr` display), or empty.
+///
+/// Postgres prints some IPv6 forms differently (`::1:2` as `::0.1.0.2`), so
+/// the read path puts what it reads back through this too.
 ///
 /// Empty is stored as NULL. A value that is not an address used to fail the
 /// `::inet` cast and lose the whole audit event; now only the address is lost.
@@ -248,7 +252,7 @@ mod normalize_tests {
     use super::*;
 
     #[test]
-    fn addresses_take_the_form_postgres_prints() {
+    fn addresses_take_one_canonical_form() {
         assert_eq!(canonical_ip("10.0.0.1"), "10.0.0.1");
         assert_eq!(canonical_ip("10.0.0.1/32"), "10.0.0.1");
         assert_eq!(canonical_ip("10.0.0.1:5432"), "10.0.0.1");

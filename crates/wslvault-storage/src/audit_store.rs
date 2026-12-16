@@ -152,11 +152,14 @@ where
     Ok((seq, prev_hash))
 }
 
-/// Structural breaks in a tenant's chain: sequence gaps, or a record whose
+/// Structural breaks in a tenant's chain: a chain that does not start at its
+/// genesis record (seq 1, empty `prev_hash`), sequence gaps, or a record whose
 /// `prev_hash` does not match its predecessor.
 ///
-/// Finds deletions, truncations and reordering without needing the HMAC key.
-/// Verifying the signatures themselves needs the key and happens in the service.
+/// Finds records deleted from the head or the middle, and reordering, without
+/// needing the HMAC key. Deleting the newest records leaves a valid shorter
+/// chain and is not detected. Verifying the signatures themselves needs the key
+/// and happens in the service.
 pub async fn audit_chain_breaks(
     pool: &DbPool,
     tenant_id: &str,
