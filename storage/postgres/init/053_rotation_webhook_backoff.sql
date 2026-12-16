@@ -1,4 +1,4 @@
--- 054: a rotation webhook that fails is retried with a growing backoff,
+-- 053: a rotation webhook that fails is retried with a growing backoff,
 -- not on every sweep.
 --
 -- WHY

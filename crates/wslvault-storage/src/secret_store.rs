@@ -641,7 +641,7 @@ pub async fn rollback_secret(
 /// and so never loses its type to one. A secret with no live version (every
 /// version deleted or destroyed) takes no new schedule either.
 ///
-/// Both reset the sweep's failure backoff (054), so a changed webhook is
+/// Both reset the sweep's failure backoff (053), so a changed webhook is
 /// tried at the next sweep. Neither moves `updated_at`, which 046 moves only
 /// with `current_version` and replication orders writes by. Neither is
 /// announced to peers: the schedule is this region's, and its lease-manager

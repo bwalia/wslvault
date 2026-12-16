@@ -23,7 +23,7 @@ Facts and line numbers are as of 2026-12-15. Check a line before acting on it.
   - `pool.rs`: `DbPool`.
 - `crates/wslvault-cluster`, `crates/wslvault-connectors`: replication and region support; sync connectors.
 - `proto/wslvault/<svc>/*.proto`: gRPC contracts.
-- `storage/postgres/init/NNN_*.sql`: migrations 001–054. **Mirror** in `deploy/helm/wslvault/files/migrations/`, and keep both identical. The only intended difference is `019_rls_enforce.sql.disabled`.
+- `storage/postgres/init/NNN_*.sql`: migrations 001–053. **Mirror** in `deploy/helm/wslvault/files/migrations/`, and keep both identical. The only intended difference is `019_rls_enforce.sql.disabled`.
 - `ui/apps/vault-ui`: Next 15, Tailwind v4, SWR.
 - `gateway/`: OpenResty (compose only).
 - `deploy/helm/wslvault`: the real deploy.
@@ -348,7 +348,7 @@ Ports 8088, 3011 and 6379 are often held by the user's **other** projects' conta
   - A peer's key whose name (or new name) an active key already holds here is renamed `<name>-<first 8 chars of its id>` here, and takes its name back with a later event for the key once the name is free.
   - MFA `last_used_step` is per region, so a TOTP code can be replayed once in the other region within its window.
   - A secret's rotation schedule (`/v1/secret/rotation-schedule`) is per region and never replicated: each region's lease-manager reminds from its own rows. After a failover the other region sends no reminders; a read through the shared alias can land on the region without the schedule; setting it in both regions sends two reminders per due date; and a rotation confirmed in one region does not stop the other's reminders.
-- **Secret rotation reminders** (050, 054): `PUT /v1/secret/rotation-schedule/*path` makes a secret `ROTATION_REQUIRED` with an interval and an https webhook. The lease-manager sweep POSTs a reminder when `next_rotation_at` passes, then every `ROTATION_RENOTIFY_SECS` (a day) until a rotation is under way. A failed webhook is retried after 2×, 4×, … the sweep interval, at most `ROTATION_RENOTIFY_SECS`. The webhook body is not signed. In Helm the sweep reaches webhooks through `leaseManager.webhookEgress` (public 443). Schedules are per region (see Replication).
+- **Secret rotation reminders** (050, 053): `PUT /v1/secret/rotation-schedule/*path` makes a secret `ROTATION_REQUIRED` with an interval and an https webhook. The lease-manager sweep POSTs a reminder when `next_rotation_at` passes, then every `ROTATION_RENOTIFY_SECS` (a day) until a rotation is under way. A failed webhook is retried after 2×, 4×, … the sweep interval, at most `ROTATION_RENOTIFY_SECS`. The webhook body is not signed. In Helm the sweep reaches webhooks through `leaseManager.webhookEgress` (public 443). Schedules are per region (see Replication).
 - **`cargo audit`** still fails:
   - fixes need major upgrades: zip 2→9, kube-client 0.98→4.2/5.2, crypto-bigint 0.5→0.7, libsqlite3-sys;
   - no fix exists: chrono RUSTSEC-2026-0543, and the unmaintained backoff, instant, pin-utils, rustls-pemfile and unsafe-libyaml.

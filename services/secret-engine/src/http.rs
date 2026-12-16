@@ -3329,7 +3329,7 @@ mod rotation_schedule_tests {
             );
         }
 
-        // Setting or clearing resets the sweep's failure backoff (054).
+        // Setting or clearing resets the sweep's failure backoff (053).
         let failing = "UPDATE shared.secrets SET rotation_failures = 3, rotation_failed_at = now()
                        WHERE tenant_id = $1 AND path = $2 RETURNING path";
         let failures = "SELECT rotation_failures::text || ',' || (rotation_failed_at IS NULL)
