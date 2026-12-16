@@ -234,6 +234,53 @@ impl McpClient {
         handle_response(resp).await
     }
 
+    /// Read a secret's rotation schedule.
+    pub async fn get_rotation_schedule(&self, path: &str) -> anyhow::Result<serde_json::Value> {
+        self.rotation_schedule(reqwest::Method::GET, path, None)
+            .await
+    }
+
+    /// Make a secret due for rotation every `interval_seconds`, with a reminder
+    /// POSTed to `webhook_url` once it is due.
+    pub async fn set_rotation_schedule(
+        &self,
+        path: &str,
+        interval_seconds: u64,
+        webhook_url: &str,
+    ) -> anyhow::Result<serde_json::Value> {
+        let body = serde_json::json!({
+            "interval_seconds": interval_seconds,
+            "webhook_url": webhook_url,
+        });
+        self.rotation_schedule(reqwest::Method::PUT, path, Some(body))
+            .await
+    }
+
+    /// Remove a secret's rotation schedule.
+    pub async fn clear_rotation_schedule(&self, path: &str) -> anyhow::Result<serde_json::Value> {
+        self.rotation_schedule(reqwest::Method::DELETE, path, None)
+            .await
+    }
+
+    async fn rotation_schedule(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<serde_json::Value>,
+    ) -> anyhow::Result<serde_json::Value> {
+        let url = format!(
+            "{}/v1/secret/rotation-schedule/{}",
+            self.endpoint,
+            crate::url_path(path)?
+        );
+        debug!(url, %method, "rotation schedule");
+        let mut req = self.request(method, &url);
+        if let Some(body) = body {
+            req = req.json(&body);
+        }
+        handle_response(req.send().await?).await
+    }
+
     // ── Transit REST API Methods ────────────────────────────────────────
 
     pub async fn transit_encrypt(
@@ -395,6 +442,10 @@ mod tests {
                 c.transit_verify(bad, "cA==", "s").await,
                 c.transit_create_key(bad).await,
                 c.transit_rotate_key(bad).await,
+                c.get_rotation_schedule(bad).await,
+                c.set_rotation_schedule(bad, 3600, "https://example.com")
+                    .await,
+                c.clear_rotation_schedule(bad).await,
             ];
             for (i, r) in results.into_iter().enumerate() {
                 let err = r.expect_err("must be refused").to_string();
@@ -403,6 +454,75 @@ mod tests {
                     "method {i} with {bad:?} was not refused: {err}"
                 );
             }
+        }
+    }
+
+    /// Answers one HTTP request with `{}`; resolves to its request line and body.
+    async fn answer_once() -> (String, tokio::task::JoinHandle<(String, String)>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let (line, body) = loop {
+                let n = sock.read(&mut chunk).await.unwrap();
+                assert!(n > 0, "connection closed before the request was complete");
+                buf.extend_from_slice(&chunk[..n]);
+                let text = String::from_utf8_lossy(&buf).into_owned();
+                let Some((head, body)) = text.split_once("\r\n\r\n") else {
+                    continue;
+                };
+                let len = head
+                    .lines()
+                    .find_map(|l| {
+                        let l = l.to_ascii_lowercase();
+                        l.strip_prefix("content-length:")
+                            .map(|v| v.trim().parse::<usize>().unwrap())
+                    })
+                    .unwrap_or(0);
+                if body.len() >= len {
+                    break (head.lines().next().unwrap().to_string(), body.to_string());
+                }
+            };
+            sock.write_all(
+                b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
+                  content-length: 2\r\nconnection: close\r\n\r\n{}",
+            )
+            .await
+            .unwrap();
+            (line, body)
+        });
+        (endpoint, task)
+    }
+
+    #[tokio::test]
+    async fn rotation_schedule_calls_its_route() {
+        let route = "/v1/secret/rotation-schedule/app/db%3Fx HTTP/1.1";
+        for (call, want_line, want_body) in [
+            ("get", format!("GET {route}"), String::new()),
+            (
+                "set",
+                format!("PUT {route}"),
+                r#"{"interval_seconds":7776000,"webhook_url":"https://hooks.example.com/r"}"#
+                    .to_string(),
+            ),
+            ("clear", format!("DELETE {route}"), String::new()),
+        ] {
+            let (endpoint, server) = answer_once().await;
+            let c = McpClient::new(&endpoint, None, None).unwrap();
+            match call {
+                "get" => c.get_rotation_schedule("app/db?x").await,
+                "set" => {
+                    c.set_rotation_schedule("app/db?x", 7_776_000, "https://hooks.example.com/r")
+                        .await
+                }
+                _ => c.clear_rotation_schedule("app/db?x").await,
+            }
+            .unwrap();
+            let (line, body) = server.await.unwrap();
+            assert_eq!((line, body), (want_line, want_body), "{call}");
         }
     }
 }

@@ -177,7 +177,7 @@ impl IdentityServiceImpl {
         &self,
         request: &Request<T>,
         tenant_id: &str,
-    ) -> Result<(), Status> {
+    ) -> Result<crate::api_keys::AdminIdentity, Status> {
         let auth = self.admin_auth.as_ref().ok_or_else(|| {
             Status::unavailable("service-account administration is not configured")
         })?;
@@ -192,24 +192,28 @@ impl IdentityServiceImpl {
                     Status::permission_denied("the administrator policy is required")
                 }
             })?;
-        match identity.tenant_id {
+        match &identity.tenant_id {
             Some(own) if own != tenant_id => Err(Status::permission_denied(
                 "an administrator token may only manage its own tenant",
             )),
-            _ => Ok(()),
+            _ => Ok(identity),
         }
     }
 
-    /// Whether the token has been explicitly revoked before its natural expiry.
+    /// Whether the token has been explicitly revoked before its natural expiry,
+    /// or `tenant_id` (its verified claim) names no live tenant. The latter
+    /// needs the database, so the in-memory set answers only the former.
     ///
     /// **Fails closed.** If the revocation list cannot be consulted — the
     /// database is unreachable, or the in-memory lock is poisoned — this
     /// reports the token as revoked. The previous implementation did the
     /// opposite and treated an unreadable list as "not revoked", so the one
     /// moment revocation mattered most was the moment it stopped working.
-    async fn is_revoked(&self, token: &str) -> bool {
+    async fn is_revoked(&self, token: &str, tenant_id: &str) -> bool {
         if let Some(pool) = &self.revocation_pool {
-            return match wslvault_storage::revocation_store::is_revoked(pool, token).await {
+            return match wslvault_storage::revocation_store::is_revoked(pool, token, tenant_id)
+                .await
+            {
                 Ok(revoked) => revoked,
                 Err(e) => {
                     error!(error = %e, "revocation lookup failed — denying (fail-closed)");
@@ -538,8 +542,9 @@ impl IdentityService for IdentityServiceImpl {
 
     /// Validates a JWT and returns the embedded principal information.
     ///
-    /// Also checks the in-memory revocation set so that explicitly revoked
-    /// tokens are rejected even before their natural expiry.
+    /// Then, with a database, refuses a token that was revoked or whose tenant
+    /// is deleted (`revocation_store::is_revoked`). Without one, only a token
+    /// revoked through this process is refused.
     async fn validate_token(
         &self,
         request: Request<ValidateTokenRequest>,
@@ -555,17 +560,17 @@ impl IdentityService for IdentityServiceImpl {
             }));
         }
 
-        // A revoked token is invalid regardless of its cryptographic validity.
-        if self.is_revoked(&req.token).await {
-            return Ok(Response::new(ValidateTokenResponse {
-                valid: false,
-                principal_id: String::new(),
-                tenant_id: String::new(),
-                policies: vec![],
-            }));
-        }
-
         match self.verify(&req.token).await {
+            // A revoked token, or one of a deleted tenant, is invalid
+            // regardless of its cryptographic validity.
+            Ok(claims) if self.is_revoked(&req.token, &claims.tenant_id).await => {
+                Ok(Response::new(ValidateTokenResponse {
+                    valid: false,
+                    principal_id: String::new(),
+                    tenant_id: String::new(),
+                    policies: vec![],
+                }))
+            }
             Ok(claims) => Ok(Response::new(ValidateTokenResponse {
                 valid: true,
                 principal_id: claims.sub,
@@ -707,7 +712,8 @@ impl IdentityService for IdentityServiceImpl {
         &self,
         request: Request<CreateServiceAccountRequest>,
     ) -> Result<Response<CreateServiceAccountResponse>, Status> {
-        self.authorize_admin(&request, &request.get_ref().tenant_id)
+        let admin = self
+            .authorize_admin(&request, &request.get_ref().tenant_id)
             .await?;
         let req = request.into_inner();
 
@@ -718,12 +724,21 @@ impl IdentityService for IdentityServiceImpl {
             return Err(Status::invalid_argument("name must not be empty"));
         }
 
-        let principal_id = Uuid::now_v7().to_string();
-        let ttl_seconds = if req.ttl_seconds > 0 {
-            req.ttl_seconds
-        } else {
-            DEFAULT_TTL_SECONDS
+        // 0 is proto3's "unset". Above the cap the token would outlive the
+        // lease that tracks it (lease-manager caps a token lease there), and
+        // the response carries no expiry, so a shortened token is refused
+        // rather than silently issued.
+        let ttl_seconds = match req.ttl_seconds {
+            0 => DEFAULT_TTL_SECONDS,
+            t if (1..=crate::lease_client::TOKEN_LEASE_MAX_TTL_SECONDS).contains(&t) => t,
+            _ => {
+                return Err(Status::invalid_argument(format!(
+                    "ttl_seconds must be between 1 and {}, or 0 for the default",
+                    crate::lease_client::TOKEN_LEASE_MAX_TTL_SECONDS
+                )))
+            }
         };
+        let principal_id = Uuid::now_v7().to_string();
 
         let record = PrincipalRecord {
             id: principal_id.clone(),
@@ -739,7 +754,12 @@ impl IdentityService for IdentityServiceImpl {
         // Issue first: a refused token must not leave a principal behind, and
         // a token that is never returned to anyone is harmless.
         let (token, _expires_at) = self
-            .issue(&principal_id, &req.tenant_id, req.policies, ttl_seconds)
+            .issue(
+                &principal_id,
+                &req.tenant_id,
+                req.policies.clone(),
+                ttl_seconds,
+            )
             .await?;
 
         self.store
@@ -759,6 +779,9 @@ impl IdentityService for IdentityServiceImpl {
             principal_id = %principal_id,
             tenant_id = %req.tenant_id,
             name = %req.name,
+            created_by = %admin.principal_id,
+            ttl_seconds,
+            policies = ?req.policies,
             "service account created"
         );
 
@@ -860,6 +883,74 @@ mod tests {
             .0
     }
 
+    /// ValidateToken refuses a token whose tenant has since been deleted.
+    /// Skipped when DATABASE_URL is unset.
+    #[tokio::test]
+    async fn validate_token_refuses_a_deleted_tenants_token() {
+        let Ok(url) = std::env::var("DATABASE_URL") else {
+            return;
+        };
+        let config = wslvault_core::config::DatabaseConfig {
+            url,
+            ..Default::default()
+        };
+        let pool = wslvault_storage::pool::DbPool::connect(&config)
+            .await
+            .expect("connect DATABASE_URL");
+        let tenant = uuid::Uuid::now_v7();
+        let mut scope = pool.begin_cross_tenant("test setup").await.unwrap();
+        sqlx::query(
+            "INSERT INTO system.tenants (id, slug, display_name, tier, root_key_id)
+             VALUES ($1, $2, 'validate token test', 'shared', 'test')",
+        )
+        .bind(tenant)
+        .bind(format!("validate-token-{tenant}"))
+        .execute(scope.conn())
+        .await
+        .expect("insert test tenant");
+        scope.commit().await.unwrap();
+
+        let svc = IdentityServiceImpl::new(
+            TokenManager::new(SECRET),
+            PrincipalStore::new(),
+            None,
+            None,
+            None,
+            None,
+            Some(pool.clone()),
+        );
+        let (token, _) = TokenManager::new(SECRET)
+            .issue_token("ci", &tenant.to_string(), vec!["read".into()], 3600)
+            .unwrap();
+        let valid = || async {
+            svc.validate_token(Request::new(ValidateTokenRequest {
+                token: token.clone(),
+            }))
+            .await
+            .unwrap()
+            .into_inner()
+            .valid
+        };
+        let before = valid().await;
+        wslvault_storage::tenant_store::soft_delete_tenant(
+            &pool,
+            &wslvault_core::types::tenant::TenantId(tenant),
+        )
+        .await
+        .expect("delete tenant");
+        let after = valid().await;
+
+        let mut scope = pool.begin_cross_tenant("test cleanup").await.unwrap();
+        sqlx::query("DELETE FROM system.tenants WHERE id = $1")
+            .bind(tenant)
+            .execute(scope.conn())
+            .await
+            .expect("clean up");
+        scope.commit().await.unwrap();
+        assert!(before, "a live tenant's token is valid");
+        assert!(!after, "a deleted tenant's token is not");
+    }
+
     /// Every service holds the shared secret, so a platform-admin token under
     /// it is a forgery and the gate must not accept it.
     #[tokio::test]
@@ -956,5 +1047,38 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.code(), tonic::Code::Unavailable);
+    }
+
+    /// Mint with `ttl_seconds`; the token's lifetime on success.
+    async fn mint_with_ttl(ttl_seconds: i64) -> Result<i64, tonic::Code> {
+        let svc = svc();
+        let mut req = create_req("t1", Some(&admin_token("t1")));
+        req.get_mut().ttl_seconds = ttl_seconds;
+        let resp = svc
+            .create_service_account(req)
+            .await
+            .map_err(|e| e.code())?;
+        let claims = svc
+            .verify(&resp.into_inner().token)
+            .await
+            .expect("issued token verifies");
+        Ok(claims.exp - claims.iat)
+    }
+
+    /// A service-account token is bounded like a lease: no longer than the
+    /// lease that tracks it, never negative, and 0 means the default.
+    #[tokio::test]
+    async fn service_account_ttl_is_bounded() {
+        let max = crate::lease_client::TOKEN_LEASE_MAX_TTL_SECONDS;
+        assert_eq!(mint_with_ttl(0).await, Ok(DEFAULT_TTL_SECONDS));
+        assert_eq!(mint_with_ttl(1).await, Ok(1));
+        assert_eq!(mint_with_ttl(max).await, Ok(max));
+        for refused in [max + 1, i64::MAX, -1, i64::MIN] {
+            assert_eq!(
+                mint_with_ttl(refused).await,
+                Err(tonic::Code::InvalidArgument),
+                "ttl_seconds {refused}"
+            );
+        }
     }
 }

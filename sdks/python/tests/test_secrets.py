@@ -59,6 +59,59 @@ async def test_list_secrets(client: WslVaultClient, mock_api: respx.MockRouter) 
     assert "prod/db/password" in resp.paths
 
 
+async def test_rotation_schedule(client: WslVaultClient, mock_api: respx.MockRouter) -> None:
+    url = "/v1/secret/rotation-schedule/app/db%3Fpass"
+    scheduled = {
+        "path": "app/db?pass",
+        "secret_type": "ROTATION_REQUIRED",
+        "interval_seconds": 7_776_000,
+        "webhook_url": "https://hooks.example.com/r",
+        "next_rotation_at": "2027-03-16T00:00:00Z",
+        "last_rotated_at": None,
+    }
+    cleared = {
+        **scheduled,
+        "secret_type": "STALE_TTL",
+        "interval_seconds": None,
+        "webhook_url": None,
+        "next_rotation_at": None,
+    }
+    put = mock_api.put(url).respond(200, json=scheduled)
+    get = mock_api.get(url).respond(200, json=scheduled)
+    delete = mock_api.delete(url).respond(200, json=cleared)
+
+    s = await client.secrets.set_rotation_schedule(
+        "app/db?pass", 7_776_000, "https://hooks.example.com/r"
+    )
+    assert (s.secret_type, s.interval_seconds, s.next_rotation_at) == (
+        "ROTATION_REQUIRED",
+        7_776_000,
+        "2027-03-16T00:00:00Z",
+    )
+    assert json.loads(put.calls.last.request.content) == {
+        "interval_seconds": 7_776_000,
+        "webhook_url": "https://hooks.example.com/r",
+    }
+    assert (await client.secrets.get_rotation_schedule("app/db?pass")) == s
+    c = await client.secrets.clear_rotation_schedule("app/db?pass")
+    assert (c.secret_type, c.interval_seconds, c.webhook_url) == ("STALE_TTL", None, None)
+    assert (put.call_count, get.call_count, delete.call_count) == (1, 1, 1)
+
+
+async def test_rotation_schedule_webhook_on_443_only(
+    client: WslVaultClient, mock_api: respx.MockRouter
+) -> None:
+    put = mock_api.put("/v1/secret/rotation-schedule/app/db").respond(
+        200, json={"path": "app/db", "secret_type": "ROTATION_REQUIRED"}
+    )
+    for url in ("https://hooks.example.com:8443/r", "https://[2606:4700::1111]:80/r"):
+        with pytest.raises(ValueError, match="443"):
+            await client.secrets.set_rotation_schedule("app/db", 3600, url)
+    assert put.call_count == 0
+    await client.secrets.set_rotation_schedule("app/db", 3600, "https://hooks.example.com:443/r")
+    assert put.call_count == 1
+
+
 async def test_get_secret_not_found(
     client: WslVaultClient, mock_api: respx.MockRouter
 ) -> None:

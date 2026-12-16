@@ -161,9 +161,9 @@ type PublishedKey = (Vec<u8>, Option<String>);
 /// [`JWKS_MAX_STALE`]: an unreachable identity-service must not reject every
 /// token at once.
 ///
-/// A miss re-fetches at most once every [`JWKS_MIN_REFETCH`], so an
-/// unrecognised `kid` — which is what a forged token looks like — cannot be
-/// used to hammer the identity-service.
+/// Every fetch, for a stale set or an unknown `kid`, is at most once every
+/// [`JWKS_MIN_REFETCH`], so an unrecognised `kid` — which is what a forged
+/// token looks like — cannot be used to hammer the identity-service.
 struct JwksCache {
     /// `None` reads [`JWKS_URL_ENV`] at each fetch.
     url: Option<String>,
@@ -177,7 +177,7 @@ struct Published {
     fetched_at: Option<std::time::Instant>,
 }
 
-/// Floor on how often an unknown `kid` may trigger a JWKS fetch.
+/// Floor on how often the JWKS is fetched, whatever triggers the fetch.
 const JWKS_MIN_REFETCH: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// How long a fetched key set is trusted before it is fetched again.
@@ -447,9 +447,13 @@ fn verify_token(token: &str) -> Result<TokenClaims, AuthFailure> {
 /// [`set_token_revocation`]. Without it, a cryptographically valid JWT is
 /// accepted until `exp` — fine for local in-memory mode, not for production.
 /// The checker **fails closed**: an error is treated as "do not authenticate".
+///
+/// A token is also refused when `tenant_id`, its own verified `tenant_id`
+/// claim, names no live tenant: deleting a tenant must cut off the tokens it
+/// already holds, not only stop new logins.
 #[async_trait::async_trait]
 pub trait TokenRevocation: Send + Sync {
-    async fn is_revoked(&self, token: &str) -> Result<bool, AuthFailure>;
+    async fn is_revoked(&self, token: &str, tenant_id: &str) -> Result<bool, AuthFailure>;
 }
 
 static TOKEN_REVOCATION: once_cell::sync::OnceCell<std::sync::Arc<dyn TokenRevocation>> =
@@ -479,9 +483,11 @@ fn token_revocation() -> Option<&'static std::sync::Arc<dyn TokenRevocation>> {
 /// Returns `Ok(false)` when no checker is installed. That is the in-memory
 /// development configuration, which warns loudly at startup; a deployment with
 /// `DATABASE_URL` set always has one.
-pub async fn is_token_revoked(token: &str) -> Result<bool, AuthFailure> {
+///
+/// `tenant_id` must come from the token's verified claims.
+pub async fn is_token_revoked(token: &str, tenant_id: &str) -> Result<bool, AuthFailure> {
     match token_revocation() {
-        Some(checker) => checker.is_revoked(token).await,
+        Some(checker) => checker.is_revoked(token, tenant_id).await,
         None => Ok(false),
     }
 }
@@ -605,9 +611,11 @@ pub async fn resolve_identity(headers: &HeaderMap) -> Result<Identity, AuthFailu
     if let Some(token) = extract_token(headers) {
         let claims = verify_token_async(&token).await?;
         if let Some(checker) = token_revocation() {
-            match checker.is_revoked(&token).await {
+            match checker.is_revoked(&token, &claims.tenant_id).await {
                 Ok(true) => {
-                    return Err(AuthFailure("token has been revoked".to_string()));
+                    return Err(AuthFailure(
+                        "token has been revoked, or its tenant has been deleted".to_string(),
+                    ));
                 }
                 Ok(false) => {}
                 Err(e) => return Err(e),
@@ -891,6 +899,49 @@ mod tests {
             vec!["read-only"],
             "policies must come from the token, not the X-Policies header"
         );
+    }
+
+    /// The revocation checker is asked about the token's own verified tenant:
+    /// that is how deleting a tenant cuts off its tokens. The checker here
+    /// refuses one tenant only, so installing it process-wide changes no other
+    /// test.
+    #[tokio::test]
+    async fn the_checker_is_asked_about_the_tokens_tenant() {
+        use jsonwebtoken::{encode, EncodingKey, Header};
+
+        struct RefuseOneTenant;
+        #[async_trait::async_trait]
+        impl TokenRevocation for RefuseOneTenant {
+            async fn is_revoked(&self, _token: &str, tenant_id: &str) -> Result<bool, AuthFailure> {
+                Ok(tenant_id == "deleted-tenant")
+            }
+        }
+        set_token_revocation(std::sync::Arc::new(RefuseOneTenant));
+
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        std::env::set_var(JWT_SECRET_ENV, "test-secret-at-least-32-bytes-long!!");
+        std::env::remove_var(TRUST_GATEWAY_HEADERS_ENV);
+        let mut results = Vec::new();
+        for tenant in ["deleted-tenant", "acme"] {
+            // One subject for both: a checker asked about it refuses both.
+            let token = encode(
+                &Header::new(Algorithm::HS256),
+                &serde_json::json!({
+                    "sub": "deleted-tenant",
+                    "tenant_id": tenant,
+                    "policies": [],
+                    "exp": chrono::Utc::now().timestamp() + 3600,
+                }),
+                &EncodingKey::from_secret(b"test-secret-at-least-32-bytes-long!!"),
+            )
+            .expect("test token should encode");
+            let auth = format!("Bearer {token}");
+            results.push(resolve_identity(&headers(&[("authorization", &auth)])).await);
+        }
+        std::env::remove_var(JWT_SECRET_ENV);
+
+        assert!(results[0].is_err(), "a deleted tenant's token is refused");
+        assert_eq!(results[1].as_ref().unwrap().tenant_id, "acme");
     }
 
     /// Every service holds the shared secret, so a superuser claim under it is

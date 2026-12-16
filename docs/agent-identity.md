@@ -178,9 +178,8 @@ the deny-list.
 3. **Agent PII convention:** path `agents/<namespace_uuid>/<agent_uuid>/pii`, tag
    `pii:agent-owner`, and a policy template granting opsapi's service identity
    access to `agents/*/pii` only.
-4. **Audit fix:** mcp-server's audit POST goes to a route that does not
-   exist. Add `POST /v1/audit/events` (service-authenticated) or move
-   mcp-server to gRPC `EmitEvent`, and add `principal_type` to `details`.
+4. **Audit fix:** mcp-server now records each tool call through gRPC
+   `EmitEvent`. Still to do: add `principal_type` to `details`.
 
 ### opsapi
 
