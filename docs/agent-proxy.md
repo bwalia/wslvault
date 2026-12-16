@@ -204,6 +204,13 @@ So `agents:*` keeps matching Kubernetes logins in namespace `agents`, in both
 forms, and `azure:*` never matches a namespace named `azure`. `k8s:*` is
 every Kubernetes login. Write new routes as `k8s:<ns>:<sa>`.
 
+A route written for a namespace named `k8s`, `aws`, `azure`, `mtls` or `oidc`
+(`aws:deployer`, `azure:*`) now reads as method-prefixed. It matches that
+namespace's old-form tokens, but not the `k8s:aws:deployer` that
+identity-service issues once it has the prefix: rewrite it as
+`k8s:aws:deployer`, and keep the old entry beside it for the hour old tokens
+stay valid.
+
 ## 6. Known limits
 
 - **No TLS interception.** `CONNECT` is refused rather than MITM'd. Tools must

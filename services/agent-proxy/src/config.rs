@@ -395,6 +395,10 @@ mod tests {
         assert!(allowed("agents:*", "agents:coder"), "an old pod's token");
         assert!(!allowed("agents:*", "k8s:agents-evil:x"));
         assert!(!allowed("k*", "k8s:prod:x"), "no wider than on main");
+        // A method prefix includes its colon: `azure-prod` is a namespace.
+        for m in ["k8s", "aws", "azure", "mtls", "oidc"] {
+            assert!(allowed(&format!("{m}-prod:*"), &format!("k8s:{m}-prod:x")));
+        }
         // An old identity pod's `k8s:<sa>` (namespace `k8s`) is compared in
         // full, so it is not an API key's id.
         let key = "0193f5a2-1111-7222-8333-444455556666";
