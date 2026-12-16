@@ -227,13 +227,8 @@ type requestOptions struct {
 // is true and out is non-nil). On failure one of the typed errors from
 // errors.go is returned.
 func (c *Client) do(ctx context.Context, method, path string, opts requestOptions, out interface{}) error {
-	// The route templates never contain a "." or ".." segment, so one here came
-	// from a caller's path or name. URL handling and proxies collapse them, and
-	// "../destroy/x" would reach another route: refuse before sending.
-	for _, seg := range strings.Split(path, "/") {
-		if seg == "." || seg == ".." {
-			return &VaultInvalidPathError{Path: path}
-		}
+	if !safePath(path) {
+		return &VaultInvalidPathError{Path: path}
 	}
 	rawURL := c.endpoint + path
 	if len(opts.params) > 0 {
@@ -374,9 +369,34 @@ func (c *Client) do(ctx context.Context, method, path string, opts requestOption
 	return &VaultConnectionError{Message: "request failed after all retry attempts"}
 }
 
+// safePath reports whether a request path may be sent. The route templates
+// never contain an empty, "." or ".." segment, so one here came from a
+// caller's path or name. URL handling and proxies collapse dot segments, so
+// "../destroy/x" would reach another route, and an empty name would address
+// the collection route. A name's own "/" or "\" arrives encoded; its parts
+// are checked too, in case a hop decodes them before cleaning the path.
+func safePath(path string) bool {
+	for i, seg := range strings.Split(path, "/") {
+		if i == 0 {
+			continue // before the leading "/"
+		}
+		raw, err := url.PathUnescape(seg)
+		if seg == "" || err != nil {
+			return false
+		}
+		for _, part := range strings.FieldsFunc(raw, func(r rune) bool { return r == '/' || r == '\\' }) {
+			if part == "." || part == ".." {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 // escapePath percent-encodes each "/"-separated segment of a secret path.
+// Leading and trailing slashes are dropped, as the server drops them.
 func escapePath(p string) string {
-	segs := strings.Split(p, "/")
+	segs := strings.Split(strings.Trim(p, "/"), "/")
 	for i, s := range segs {
 		segs[i] = url.PathEscape(s)
 	}

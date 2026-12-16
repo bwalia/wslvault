@@ -14,6 +14,7 @@ import { ConfirmModal } from '@/components/ui/ConfirmModal'
 import { Key, RefreshCw, XCircle } from 'lucide-react'
 import { formatDateTime, getRemainingSeconds, formatDuration } from '@/lib/utils'
 import { cn } from '@/lib/utils'
+import { encodeSegment } from '@/lib/api'
 
 interface Lease {
   id: string
@@ -78,7 +79,7 @@ export default function LeasesPage() {
       void renew
         .run(
           async () => {
-            await vaultMutate(`${LEASES_KEY}/${lease.id}/renew`, 'POST', {
+            await vaultMutate(`${LEASES_KEY}/${encodeSegment(lease.id)}/renew`, 'POST', {
               increment_seconds: 3600,
             })
             await swrMutate(query)
@@ -97,7 +98,7 @@ export default function LeasesPage() {
     const self = leaseId !== null && revokeTarget.id === leaseId
     void revoke.run(
       async () => {
-        await vaultMutate(`${LEASES_KEY}/${revokeTarget.id}/revoke`, 'POST', {})
+        await vaultMutate(`${LEASES_KEY}/${encodeSegment(revokeTarget.id)}/revoke`, 'POST', {})
         if (self) {
           logout()
           return

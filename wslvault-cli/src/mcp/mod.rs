@@ -374,4 +374,35 @@ mod tests {
         let mut bad = serde_json::json!({ "data": "not base64!" });
         assert!(decode_secret_data(&mut bad).is_err());
     }
+
+    /// URL handling collapses "." and "..", so `delete_secret("../destroy/x")`
+    /// would reach another route. Every method that puts a path or key name in
+    /// the URL must refuse one before sending. Nothing listens on the endpoint,
+    /// so a method that sent anyway would fail with a connection error instead.
+    #[tokio::test]
+    async fn dot_and_empty_paths_are_refused_before_sending() {
+        let c = McpClient::new("http://127.0.0.1:1", None, None).unwrap();
+        let v = serde_json::Value::Null;
+        for bad in ["../x", "a/./b", "", "x\\.."] {
+            let results = [
+                c.get_secret(bad, None).await,
+                c.put_secret(bad, v.clone(), None).await,
+                c.delete_secret(bad, &[]).await,
+                c.destroy_secret(bad, &[1]).await,
+                c.transit_encrypt(bad, "cA==").await,
+                c.transit_decrypt(bad, "x").await,
+                c.transit_sign(bad, "cA==").await,
+                c.transit_verify(bad, "cA==", "s").await,
+                c.transit_create_key(bad).await,
+                c.transit_rotate_key(bad).await,
+            ];
+            for (i, r) in results.into_iter().enumerate() {
+                let err = r.expect_err("must be refused").to_string();
+                assert!(
+                    err.contains("'.' or '..'") || err.contains("must not be empty"),
+                    "method {i} with {bad:?} was not refused: {err}"
+                );
+            }
+        }
+    }
 }

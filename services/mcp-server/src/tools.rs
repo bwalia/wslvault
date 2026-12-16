@@ -896,6 +896,49 @@ mod tests {
         assert!(decode_secret_body(r#"{"data":"not base64!"}"#).is_err());
     }
 
+    /// URL handling collapses a "." or ".." segment before sending, so
+    /// `delete_secret("../destroy/x")` would reach another route. Every tool
+    /// that puts a path or name in the URL must refuse one, and an empty name,
+    /// before any request. The backends are unreachable here, so a tool that
+    /// failed to refuse would answer "request failed" instead.
+    #[tokio::test]
+    async fn path_and_name_tools_refuse_dot_and_empty_segments() {
+        let state = AppState {
+            secret_engine_url: "http://127.0.0.1:1".into(),
+            transit_engine_url: "http://127.0.0.1:1".into(),
+            audit_engine_url: "http://127.0.0.1:1".into(),
+            lease_manager_url: "http://127.0.0.1:1".into(),
+            auth_required: false,
+        };
+        let base = serde_json::json!({
+            "tenant_id": "t", "data": {"k": "v"}, "plaintext": "cA==",
+            "ciphertext": "x", "version": 1,
+        });
+        let tools = [
+            ("read_secret", "path"),
+            ("write_secret", "path"),
+            ("delete_secret", "path"),
+            ("destroy_secret_version", "path"),
+            ("encrypt_data", "key_name"),
+            ("decrypt_data", "key_name"),
+            ("rotate_transit_key", "key_name"),
+            ("revoke_lease", "lease_id"),
+        ];
+        for (tool, field) in tools {
+            for bad in ["../x", "a/./b", "", "x\\.."] {
+                let mut args = base.clone();
+                args[field] = bad.into();
+                let res = dispatch_tool(&state, tool, args, CallerContext::default()).await;
+                let text = &res.content[0].text;
+                assert!(
+                    res.is_error == Some(true)
+                        && (text.contains("'.' or '..'") || text.contains("must not be empty")),
+                    "{tool}({field}={bad:?}) was not refused: {text}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn absent_token_stays_none_rather_than_empty() {
         let ctx = caller_context_from_headers(&axum::http::HeaderMap::new());

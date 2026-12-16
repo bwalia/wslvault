@@ -105,16 +105,20 @@ describe("SecretsSection", () => {
     restore = r;
     const client = new WslVaultClient({ endpoint: ENDPOINT, token: TOKEN, maxRetries: 0 });
 
-    for (const bad of ["../destroy/x", "a/./b", ".."]) {
+    for (const bad of ["../destroy/x", "a/./b", "..", "", "/", "a//b", "..\\x"]) {
       await expect(client.secrets.put(bad, { k: "v" })).rejects.toBeInstanceOf(
         VaultInvalidPathError,
       );
     }
-    await expect(client.leases.revoke("..")).rejects.toBeInstanceOf(VaultInvalidPathError);
+    // A name is one segment: its "/" is encoded, and its dot parts still refused.
+    for (const bad of ["..", "", "../x", "x\\.."]) {
+      await expect(client.leases.revoke(bad)).rejects.toBeInstanceOf(VaultInvalidPathError);
+    }
+    await expect(client.policies.get("")).rejects.toBeInstanceOf(VaultInvalidPathError);
     expect(calls).toHaveLength(0);
 
     // The mock answers 404; only the path that fetch would send matters here.
-    await client.secrets.put("app/a?x#y", { k: "v" }).catch(() => undefined);
+    await client.secrets.put("/app/a?x#y/", { k: "v" }).catch(() => undefined);
     await client.policies.get("wslvault:platform-admin").catch(() => undefined);
     await client.leases.revoke("a/b").catch(() => undefined);
     expect(calls.map((c) => `${c.method} ${new URL(c.url).pathname}`)).toEqual([

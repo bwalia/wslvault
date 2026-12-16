@@ -349,7 +349,15 @@ function SecretEditor({ path, onDeleted }: { path: string; onDeleted: () => void
   const vaultMutate = useVaultMutate()
   const { mutate: globalMutate } = useSWRConfig()
 
-  const dataKey = api.secret.data(path)
+  // Encoding refuses a '.' or '..' segment, and a listed path can hold one if a
+  // raw client wrote it. Show that as an error; it must never throw out of render.
+  const [dataKey, pathError] = useMemo((): [string | null, Error | null] => {
+    try {
+      return [api.secret.data(path), null]
+    } catch (e) {
+      return [null, e instanceof Error ? e : new Error(String(e))]
+    }
+  }, [path])
   const { data, error, isLoading, mutate: revalidate } = useVaultSWR<SecretReadResponse>(dataKey)
 
   const [fields, setFields] = useState<Field[]>([])
@@ -400,6 +408,7 @@ function SecretEditor({ path, onDeleted }: { path: string; onDeleted: () => void
   const onSave = useCallback(() => {
     void save.run(
       async () => {
+        if (!dataKey) throw pathError
         const encoded = encodeSecretBlob(buildPayload())
         if (!encoded.ok) throw new Error(encoded.error)
         await vaultMutate(dataKey, 'POST', { data: encoded.value })
@@ -407,7 +416,7 @@ function SecretEditor({ path, onDeleted }: { path: string; onDeleted: () => void
       },
       { fallback: 'Save failed' },
     )
-  }, [save, buildPayload, vaultMutate, dataKey, revalidate])
+  }, [save, buildPayload, vaultMutate, dataKey, pathError, revalidate])
 
   const onDelete = useCallback(() => {
     void del.run(
@@ -443,6 +452,10 @@ function SecretEditor({ path, onDeleted }: { path: string; onDeleted: () => void
       },
     )
   }, [del, vaultMutate, path, globalMutate, onDeleted])
+
+  if (pathError) {
+    return <LoadError error={pathError} what="this secret" />
+  }
 
   if (isLoading) {
     return <div className="py-12 text-center text-sm text-ink-faint">Loading…</div>

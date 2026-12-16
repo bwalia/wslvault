@@ -133,9 +133,32 @@ function encodeSeg(name: string): string {
   return name.replace(PCHAR, (c) => encodeURIComponent(c));
 }
 
-/** A secret path as URL path segments. */
+/** A secret path as URL path segments, outer slashes dropped as the server does. */
 function encodePath(path: string): string {
-  return path.split("/").map(encodeSeg).join("/");
+  return path.replace(/^\/+|\/+$/g, "").split("/").map(encodeSeg).join("/");
+}
+
+/**
+ * Whether a request path may be sent. The route templates never contain an
+ * empty, "." or ".." segment, so one here came from a caller's path or name.
+ * URL handling (fetch included) and proxies collapse dot segments, so
+ * "../destroy/x" would reach another route, and an empty name would address
+ * the collection route. A name's own "/" or "\\" arrives encoded; its parts
+ * are checked too, in case a hop decodes them before cleaning the path.
+ */
+function safePath(path: string): boolean {
+  return path
+    .split("/")
+    .slice(1)
+    .every((seg) => {
+      let raw: string;
+      try {
+        raw = decodeURIComponent(seg);
+      } catch {
+        return false;
+      }
+      return seg !== "" && raw.split(/[/\\]/).every((p) => p !== "." && p !== "..");
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -460,10 +483,7 @@ export class WslVaultClient {
   ): Promise<T> {
     const { params, body, expectBody = true } = options;
 
-    // The route templates never contain a "." or ".." segment, so one here
-    // came from a caller's path or name. URL parsing (fetch included) and
-    // proxies collapse them, and "../destroy/x" would reach another route.
-    if (path.split("/").some((seg) => seg === "." || seg === "..")) {
+    if (!safePath(path)) {
       throw new VaultInvalidPathError(path);
     }
 

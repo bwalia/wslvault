@@ -970,21 +970,27 @@ func TestPathsAreEncodedAndDotSegmentsRefused(t *testing.T) {
 	})
 	ctx := context.Background()
 
-	for _, p := range []string{"../destroy/x", "a/./b", ".."} {
+	var invalid *wslvault.VaultInvalidPathError
+	for _, p := range []string{"../destroy/x", "a/./b", "..", "", "/", "a//b", `..\x`} {
 		_, err := client.Secrets.Put(ctx, p, map[string]interface{}{"k": "v"})
-		var invalid *wslvault.VaultInvalidPathError
 		if !errors.As(err, &invalid) {
 			t.Fatalf("Put(%q): want VaultInvalidPathError, got %v", p, err)
 		}
 	}
-	if err := client.Leases.Revoke(ctx, ".."); err == nil {
-		t.Fatal(`Revoke(".."): want an error`)
+	// A name is one segment: its "/" is encoded, and its dot parts still refused.
+	for _, id := range []string{"..", "", "../x", `x\..`} {
+		if err := client.Leases.Revoke(ctx, id); !errors.As(err, &invalid) {
+			t.Fatalf("Revoke(%q): want VaultInvalidPathError, got %v", id, err)
+		}
+	}
+	if _, err := client.Policies.Get(ctx, ""); !errors.As(err, &invalid) {
+		t.Fatalf(`Policies.Get(""): want VaultInvalidPathError, got %v`, err)
 	}
 	if len(seen) != 0 {
 		t.Fatalf("nothing may be sent for a dot segment, sent %v", seen)
 	}
 
-	_, _ = client.Secrets.Put(ctx, "app/a?x#y", map[string]interface{}{"k": "v"})
+	_, _ = client.Secrets.Put(ctx, "/app/a?x#y/", map[string]interface{}{"k": "v"})
 	_, _ = client.Policies.Get(ctx, "wslvault:platform-admin")
 	_ = client.Leases.Revoke(ctx, "a/b")
 	want := []string{

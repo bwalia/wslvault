@@ -36,8 +36,9 @@ import asyncio
 import base64
 import json as _json
 import logging
+import re
 from typing import Any, Optional, Type, TypeVar
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 
 import httpx
 
@@ -95,8 +96,26 @@ def _seg(name: str) -> str:
 
 
 def _path(path: str) -> str:
-    """A secret path as URL path segments."""
-    return quote(path, safe=_PCHAR + "/")
+    """A secret path as URL path segments, outer slashes dropped as the server does."""
+    return quote(path.strip("/"), safe=_PCHAR + "/")
+
+
+def _safe_path(path: str) -> bool:
+    """Whether a request path may be sent.
+
+    The route templates never contain an empty, "." or ".." segment, so one
+    here came from a caller's path or name. URL handling (httpx included) and
+    proxies collapse dot segments, so "../destroy/x" would reach another
+    route, and an empty name would address the collection route. A name's own
+    "/" or "\\" arrives encoded; its parts are checked too, in case a hop
+    decodes them before cleaning the path.
+    """
+    for seg in path.split("/")[1:]:
+        if not seg or any(
+            part in (".", "..") for part in re.split(r"[/\\]", unquote(seg))
+        ):
+            return False
+    return True
 
 
 def _is_retryable(exc: Exception) -> bool:
@@ -437,10 +456,7 @@ class WslVaultClient:
 
         Retries on :data:`_RETRYABLE_STATUSES` and network-level errors.
         """
-        # The route templates never contain a "." or ".." segment, so one here
-        # came from a caller's path or name. URL handling (httpx included) and
-        # proxies collapse them, and "../destroy/x" would reach another route.
-        if any(seg in (".", "..") for seg in path.split("/")):
+        if not _safe_path(path):
             raise VaultInvalidPathError(path)
 
         delay_ms = 0.1  # seconds; doubles each retry, capped at 10 s

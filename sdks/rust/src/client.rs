@@ -305,6 +305,9 @@ fn url_segment(name: &str) -> Result<String, VaultClientError> {
 
 /// `base` with `params` form-encoded as its query string.
 fn with_query<V: AsRef<str>>(base: &str, params: &[(&str, V)]) -> Result<String, VaultClientError> {
+    if params.is_empty() {
+        return Ok(base.to_string());
+    }
     let pairs = params.iter().map(|(k, v)| (*k, v.as_ref()));
     reqwest::Url::parse_with_params(base, pairs)
         .map(String::from)
@@ -1010,5 +1013,48 @@ mod tests {
         let resp: AuditQueryResponse = serde_json::from_value(body).unwrap();
         assert_eq!(resp.events[0].event_id, "evt-001");
         assert_eq!(resp.events[0].verified, Some(true));
+    }
+
+    /// Every method that puts a caller's path or name in a URL refuses a dot
+    /// segment before sending. Nothing listens on the endpoint, so a request
+    /// that went out would fail as a connection error, not `InvalidPath`.
+    #[tokio::test]
+    async fn paths_and_names_with_dot_segments_are_never_sent() {
+        let c = VaultClient::builder()
+            .endpoint("http://127.0.0.1:1")
+            .max_retries(0)
+            .build()
+            .unwrap();
+        macro_rules! refused {
+            ($call:expr) => {
+                assert!(
+                    matches!($call.await, Err(VaultClientError::InvalidPath(_))),
+                    "{}",
+                    stringify!($call)
+                )
+            };
+        }
+        let (p, n) = ("../destroy/x", "..");
+        refused!(c.read_secret(p));
+        refused!(c.write_secret(p, serde_json::json!({})));
+        refused!(c.delete_secret(p, &[]));
+        refused!(c.get_policy(n));
+        refused!(c.delete_policy(n));
+        refused!(c.get_lease(n));
+        refused!(c.revoke_lease(n));
+        refused!(c.renew_lease(n, 60));
+        refused!(c.transit_encrypt(n, "x"));
+        refused!(c.transit_decrypt(n, "x"));
+        refused!(c.transit_sign(n, "x"));
+        refused!(c.transit_verify(n, "x", "y"));
+        refused!(c.transit_hmac(n, "x"));
+        refused!(c.transit_create_key(n));
+        refused!(c.transit_rotate_key(n));
+        refused!(c.get_tenant(n));
+        refused!(c.delete_tenant(n));
+        refused!(c.revoke_api_key(n));
+        refused!(c.rotate_api_key(n));
+        // One name holding a dot part is refused too, not sent as "..%2Fx".
+        refused!(c.get_policy("../x"));
     }
 }

@@ -82,16 +82,20 @@ async def test_dot_segments_are_refused_and_names_encoded(
 
     mock_api.route().mock(side_effect=record)
 
-    for bad in ["../destroy/x", "a/./b", ".."]:
+    for bad in ["../destroy/x", "a/./b", "..", "", "/", "a//b", "..\\x"]:
         with pytest.raises(VaultInvalidPathError):
             await client.secrets.put(bad, {"k": "v"})
+    # A name is one segment: its "/" is encoded, and its dot parts still refused.
+    for bad in ["..", "", "../x", "x\\.."]:
+        with pytest.raises(VaultInvalidPathError):
+            await client.leases.revoke(bad)
     with pytest.raises(VaultInvalidPathError):
-        await client.leases.revoke("..")
+        await client.policies.get("")
     assert seen == []
 
     # The canned "{}" doesn't parse as every response model; only the path matters.
     for call in (
-        client.secrets.put("app/a?x#y", {"k": "v"}),
+        client.secrets.put("/app/a?x#y/", {"k": "v"}),
         client.policies.get("wslvault:platform-admin"),
         client.leases.revoke("a/b"),
     ):

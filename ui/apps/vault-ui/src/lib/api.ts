@@ -20,12 +20,11 @@
  * A wildcard will not match a percent-encoded `%2F`, so slashes must survive as
  * real separators — encode each segment individually rather than the whole path.
  */
-export const encodeSecretPath = (path: string): string =>
-  path
-    .split('/')
-    .filter(Boolean)
-    .map(encodeSegment)
-    .join('/')
+export const encodeSecretPath = (path: string): string => {
+  const segs = path.split('/').filter(Boolean)
+  if (segs.length === 0) throw new Error('A secret path must not be empty')
+  return segs.map(encodeSegment).join('/')
+}
 
 /**
  * Encode one URL path segment, refusing `.` and `..`.
@@ -35,8 +34,11 @@ export const encodeSecretPath = (path: string): string =>
  * destroy route. Throws rather than send.
  */
 export function encodeSegment(segment: string): string {
-  if (segment === '.' || segment === '..') {
-    throw new Error("A path or name must not contain '.' or '..' segments")
+  // A name's own "/" or "\\" is encoded, but a hop that decodes it before
+  // cleaning the path would see the dot parts, so they are refused too. An
+  // empty name would address the collection route instead.
+  if (segment === '' || segment.split(/[/\\]/).some(p => p === '.' || p === '..')) {
+    throw new Error("A path or name must not be empty or contain '.' or '..' segments")
   }
   return encodeURIComponent(segment)
 }

@@ -10,24 +10,41 @@
 //! `..` segments. Which characters a path may contain stays the server's call.
 
 /// Encode a `/`-separated path (a secret path) for use in a URL path.
+///
+/// Leading and trailing slashes are dropped, as the server drops them; an
+/// empty path or an empty segment (`a//b`) is refused, as the server would.
 pub fn encode_path(raw: &str) -> Result<String, String> {
-    raw.split('/')
-        .map(|seg| encode_segment_inner(seg, raw))
+    let trimmed = raw.trim_matches('/');
+    if trimmed.is_empty() {
+        return Err("path must not be empty".into());
+    }
+    trimmed
+        .split('/')
+        .map(|seg| {
+            if seg.is_empty() {
+                return Err(format!("'{raw}' must not contain empty segments"));
+            }
+            encode(seg, raw)
+        })
         .collect::<Result<Vec<_>, _>>()
         .map(|segs| segs.join("/"))
 }
 
 /// Encode a single name (a key id, lease id, policy or transit key name) as
-/// one URL path segment: a `/` inside it is encoded, not a separator.
+/// one URL path segment: a `/` inside it is encoded, not a separator. An
+/// empty name is refused: it would address the collection route instead.
 pub fn encode_segment(raw: &str) -> Result<String, String> {
     if raw.is_empty() {
         return Err("name must not be empty".into());
     }
-    encode_segment_inner(raw, raw)
+    encode(raw, raw)
 }
 
-fn encode_segment_inner(seg: &str, whole: &str) -> Result<String, String> {
-    if seg == "." || seg == ".." {
+fn encode(seg: &str, whole: &str) -> Result<String, String> {
+    // Checked on the parts a decoding hop could see too: "../x" as one name
+    // is sent as "..%2Fx", inert unless something decodes %2F (or treats a
+    // backslash as a slash, as WHATWG URLs do) before cleaning dot segments.
+    if seg.split(['/', '\\']).any(|p| p == "." || p == "..") {
         return Err(format!("'{whole}' must not contain '.' or '..' segments"));
     }
     // RFC 3986 `pchar` stays as is (so names that work today keep their wire
@@ -48,13 +65,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn dot_segments_are_refused() {
-        for p in ["../destroy/x", "a/../b", "a/./b", ".", "..", "a/.."] {
-            assert!(encode_path(p).is_err(), "{p}");
+    fn dot_and_empty_segments_are_refused() {
+        for p in [
+            "../destroy/x",
+            "a/../b",
+            "a/./b",
+            ".",
+            "..",
+            "a/..",
+            "",
+            "/",
+            "a//b",
+        ] {
+            assert!(encode_path(p).is_err(), "{p:?}");
         }
-        for n in [".", "..", ""] {
+        for n in [".", "..", "", "../x", "a/..", "..\\x", "x\\."] {
             assert!(encode_segment(n).is_err(), "{n:?}");
         }
+    }
+
+    #[test]
+    fn outer_slashes_are_dropped() {
+        assert_eq!(encode_path("/app/db/").unwrap(), "app/db");
     }
 
     #[test]
