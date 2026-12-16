@@ -396,11 +396,9 @@ impl TransitKeyStoreBackend for PgTransitKeyBackend {
 
 #[cfg(test)]
 mod tests {
-    //! Wrapping round-trip and AAD binding. The PostgreSQL paths need a live
-    //! database and are covered by the migration/integration checks instead;
-    //! what is pinned here is the part that made restarts destroy data — that
-    //! key material is genuinely wrapped, and that a wrapped blob is bound to
-    //! exactly one tenant, key and version.
+    //! Wrapping round-trip and AAD binding: key material is genuinely wrapped,
+    //! and a wrapped blob is bound to exactly one tenant, key and version.
+    //! Then two replicas against one database, when DATABASE_URL is set.
 
     use super::*;
 
@@ -458,6 +456,7 @@ mod tests {
     // the migrations first); without it there is nothing to test against.
     // -----------------------------------------------------------------------
 
+    use std::str::FromStr;
     use std::sync::Arc;
 
     use wslvault_core::config::DatabaseConfig;
@@ -615,6 +614,79 @@ mod tests {
         let key = b.get_key(&t, "race").await.unwrap();
         assert_eq!(key.current_version, 1 + won.len() as u32);
         assert_eq!(key.versions.len(), 1 + won.len());
+    }
+
+    /// The interleaving the race above rarely hits: the loser reads the
+    /// versions, the winner commits a rotation, and only then does the loser
+    /// retire the active version, which is now the winner's. Its insert
+    /// conflicts, and its rollback must put the winner's version back.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_lost_rotation_rolls_back_what_it_retired() {
+        let Some((a, _, t)) = replicas().await else {
+            return;
+        };
+        a.create_key(&t, "held", KeyAlgorithm::Aes256Gcm)
+            .await
+            .unwrap();
+        let tenant = Uuid::parse_str(&t).unwrap();
+
+        // The loser has a pool of its own, named so it can be watched.
+        let app = format!("transit-loser-{tenant}");
+        let opts =
+            sqlx::postgres::PgConnectOptions::from_str(&std::env::var("DATABASE_URL").unwrap())
+                .unwrap()
+                .application_name(&app);
+        let loser_pool = DbPool::from_pool(sqlx::PgPool::connect_with(opts).await.unwrap());
+        let loser = PgTransitKeyBackend::with_root_key(loser_pool, Zeroizing::new(root()));
+
+        // SHARE lets the loser's reads through and holds its UPDATE.
+        let mut winner = a.pool.begin_tenant(&TenantId(tenant)).await.unwrap();
+        sqlx::query("LOCK TABLE system.key_descriptors IN SHARE MODE")
+            .execute(winner.conn())
+            .await
+            .unwrap();
+        let t2 = t.clone();
+        let lost = tokio::spawn(async move { loser.rotate_key(&t2, "held").await });
+        let mut waits = 0;
+        loop {
+            let (n,): (i64,) = sqlx::query_as(
+                "SELECT count(*) FROM pg_stat_activity
+                 WHERE application_name = $1 AND wait_event_type = 'Lock'",
+            )
+            .bind(&app)
+            .fetch_one(a.pool.inner())
+            .await
+            .unwrap();
+            if n == 1 {
+                break;
+            }
+            waits += 1;
+            assert!(waits < 200, "the loser never waited on the lock");
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+
+        retire_active_named_key(winner.conn(), &tenant, &KeyPurpose::Transit, "held")
+            .await
+            .unwrap();
+        let wrapped = wrap_material(&root(), &t, "held", 2, &material()).unwrap();
+        let desc = PgTransitKeyBackend::descriptor(tenant, 2, KeyAlgorithm::Aes256Gcm);
+        assert!(
+            insert_named_key_descriptor(winner.conn(), &desc, &wrapped, "held")
+                .await
+                .unwrap()
+        );
+        winner.commit().await.unwrap();
+
+        let err = lost.await.unwrap().unwrap_err();
+        assert!(matches!(err, VaultError::CasConflict { .. }), "{err:?}");
+        assert_eq!(
+            stored(&a, &t, "held").await,
+            [("rotating_out".to_string(), 1), ("active".to_string(), 2)]
+        );
+        assert_eq!(
+            a.get_key(&t, "held").await.unwrap().current_material(),
+            &material()
+        );
     }
 
     #[tokio::test]

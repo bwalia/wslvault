@@ -95,7 +95,8 @@ impl KeyAlgorithm {
 #[derive(Debug, Clone)]
 pub struct TransitKey {
     pub name: String,
-    /// All key versions, index 0 corresponds to version 1.
+    /// The key's usable versions, in ascending order. A version that could not
+    /// be loaded is missing, so look one up by number, never by position.
     pub versions: Vec<KeyVersion>,
     /// The current (latest) version number. Encryptions always use this version.
     pub current_version: u32,
@@ -104,18 +105,20 @@ pub struct TransitKey {
 }
 
 impl TransitKey {
-    /// Returns the raw key material for the current version.
+    /// Returns the raw key material for the current version. Both backends
+    /// set `current_version` from a version they hold.
     pub fn current_material(&self) -> &[u8; 32] {
-        // current_version is 1-based; versions vec is 0-based.
-        let idx = (self.current_version as usize).saturating_sub(1);
-        &self.versions[idx].material
+        self.material_for_version(self.current_version)
+            .expect("current_version is one of the key's versions")
     }
 
     /// Returns the raw key material for a specific version, or None if the
-    /// version does not exist.
+    /// key has no usable version of that number.
     pub fn material_for_version(&self, version: u32) -> Option<&[u8; 32]> {
-        let idx = (version as usize).saturating_sub(1);
-        self.versions.get(idx).map(|kv| &kv.material)
+        self.versions
+            .iter()
+            .find(|kv| kv.version == version)
+            .map(|kv| &kv.material)
     }
 }
 
@@ -240,16 +243,6 @@ impl TransitKeyStoreBackend for InMemoryTransitKeyStore {
 // migration; prefer InMemoryTransitKeyStore::new() directly)
 // ---------------------------------------------------------------------------
 
-/// Create a new empty raw key store map.
-///
-/// Prefer constructing an `InMemoryTransitKeyStore` or `PgTransitKeyBackend`
-/// through their respective `new()` functions.  This remains public so that
-/// the `pg_store` module can initialise its internal cache.
-#[allow(dead_code)]
-pub fn new_key_store() -> SharedKeyStore {
-    Arc::new(RwLock::new(HashMap::new()))
-}
-
 // ---------------------------------------------------------------------------
 // Private helper implementations used by InMemoryTransitKeyStore
 // ---------------------------------------------------------------------------
@@ -296,9 +289,7 @@ async fn create_key(
 
 /// Every key held for `tenant_id`, ordered by name.
 ///
-/// Both backends keep the full key set in this map — the PG backend warm-loads
-/// it on startup and writes through on create and rotate — so a listing needs
-/// no query of its own.
+/// The in-memory backend's listing: the map holds every key.
 async fn list_keys(
     store: &SharedKeyStore,
     tenant_id: &str,
@@ -373,6 +364,33 @@ pub(crate) fn generate_key_material() -> [u8; 32] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A version that could not be loaded leaves a gap (Postgres skips a row
+    /// it cannot unwrap, and a rotation numbers past it). Versions are found
+    /// by number: the gap is missing, not served by a neighbour's material.
+    #[test]
+    fn versions_are_found_by_number_across_a_gap() {
+        let key = TransitKey {
+            name: "k".into(),
+            versions: vec![
+                KeyVersion {
+                    version: 1,
+                    material: [1; 32],
+                },
+                KeyVersion {
+                    version: 3,
+                    material: [3; 32],
+                },
+            ],
+            current_version: 3,
+            algorithm: KeyAlgorithm::Aes256Gcm,
+            created_at: Utc::now(),
+        };
+        assert_eq!(key.current_material(), &[3; 32]);
+        assert_eq!(key.material_for_version(1), Some(&[1; 32]));
+        assert_eq!(key.material_for_version(2), None);
+        assert_eq!(key.material_for_version(4), None);
+    }
 
     /// A listing must never reach past the tenant it was asked for.
     ///
