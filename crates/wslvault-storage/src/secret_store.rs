@@ -319,7 +319,7 @@ pub async fn upsert_secret_version(
                         actual: 0,
                     }
                 } else {
-                    VaultError::Database { reason: msg }
+                    rotation_pending(&e, path).unwrap_or(VaultError::Database { reason: msg })
                 }
             })?;
 
@@ -564,11 +564,23 @@ pub async fn rollback_secret(
                     version: Some(target_version),
                 }
             } else {
-                VaultError::Database { reason: msg }
+                rotation_pending(&e, path).unwrap_or(VaultError::Database { reason: msg })
             }
         })?;
 
     Ok(row.get::<i32, _>("new_version") as u32)
+}
+
+/// The write was refused because a rotation of the secret is still pending:
+/// SQLSTATE 55000 from `shared.vault_settle_rotations` (migration 047). It used
+/// to surface as a duplicate-key database error.
+fn rotation_pending(e: &sqlx::Error, path: &str) -> Option<VaultError> {
+    let code = e.as_database_error()?.code()?;
+    (code == "55000").then(|| VaultError::Conflict {
+        reason: format!(
+            "a rotation of secret {path} is pending: confirm it or wait for it to expire"
+        ),
+    })
 }
 
 /// List all versions with lifecycle metadata for a secret (no ciphertext).
@@ -713,5 +725,152 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(env, "PROD");
+    }
+
+    /// A rotation nobody confirms blocks the secret only until it expires
+    /// (migration 047): while it is live a write or rollback is a 409-mapped
+    /// Conflict, not a duplicate-key error; once it has expired the next write
+    /// settles it and lands, and a new rotation can start. A write also keeps
+    /// the secret's grace period.
+    #[tokio::test]
+    async fn an_unconfirmed_rotation_blocks_writes_only_until_it_expires() {
+        let Ok(url) = std::env::var("DATABASE_URL") else {
+            return;
+        };
+        let config = wslvault_core::config::DatabaseConfig {
+            url,
+            ..Default::default()
+        };
+        let pool = crate::pool::DbPool::connect(&config)
+            .await
+            .expect("DATABASE_URL is set but the database is unreachable");
+        let tenant = Uuid::now_v7();
+        // Cross-tenant: creating a tenant also creates its quota row, which is
+        // row-level secured, so this works as the app role too.
+        let mut scope = pool
+            .begin_cross_tenant("test: create tenant")
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO system.tenants (id, slug, display_name, tier, root_key_id)
+             VALUES ($1, $2, 'rotation test', 'shared', 'test')",
+        )
+        .bind(tenant)
+        .bind(format!("rotation-test-{tenant}"))
+        .execute(scope.conn())
+        .await
+        .unwrap();
+        scope.commit().await.unwrap();
+        let tid = wslvault_core::TenantId(tenant);
+        let path = "app/rotated";
+
+        // One transaction per step, as one per request in the service: a
+        // refused step aborts its transaction.
+        async fn write(pool: &crate::pool::DbPool, tid: &TenantId) -> Result<u32, VaultError> {
+            let mut scope = pool.begin_tenant(tid).await.unwrap();
+            let (_, v) = upsert_secret_version(
+                scope.conn(),
+                tid,
+                "app/rotated",
+                &SecretEngine::KvV2,
+                "ciphertext",
+                "dek",
+                None,
+                10,
+                false,
+                &HashMap::new(),
+                None,
+                None,
+            )
+            .await?;
+            scope.commit().await.unwrap();
+            Ok(v)
+        }
+        async fn rotate(
+            pool: &crate::pool::DbPool,
+            tid: &TenantId,
+        ) -> Result<(String, u32), VaultError> {
+            let mut scope = pool.begin_tenant(tid).await.unwrap();
+            let r = initiate_rotation(
+                scope.conn(),
+                tid,
+                "app/rotated",
+                "next",
+                "dek",
+                "test",
+                None,
+                None,
+            )
+            .await?;
+            scope.commit().await.unwrap();
+            Ok(r)
+        }
+        async fn sql(pool: &crate::pool::DbPool, tid: &TenantId, sql: &str) -> String {
+            let mut scope = pool.begin_tenant(tid).await.unwrap();
+            let out = sqlx::query_scalar::<_, String>(sql)
+                .bind(tid.as_uuid())
+                .fetch_optional(scope.conn())
+                .await
+                .unwrap()
+                .unwrap_or_default();
+            scope.commit().await.unwrap();
+            out
+        }
+        let expire = "UPDATE shared.secret_rotations SET expires_at = now() - interval '1 second'
+                      WHERE tenant_id = $1 AND status = 'pending_activation' RETURNING 'x'";
+        let grace = "SELECT grace_period_seconds::text FROM shared.secrets WHERE tenant_id = $1";
+
+        assert_eq!(write(&pool, &tid).await.unwrap(), 1);
+        sql(
+            &pool,
+            &tid,
+            "UPDATE shared.secrets SET grace_period_seconds = 120 WHERE tenant_id = $1
+             RETURNING 'x'",
+        )
+        .await;
+        assert_eq!(write(&pool, &tid).await.unwrap(), 2);
+        assert_eq!(sql(&pool, &tid, grace).await, "120");
+
+        // A live rotation refuses writes, rollbacks and a second rotation.
+        assert_eq!(rotate(&pool, &tid).await.unwrap().1, 3);
+        let err = write(&pool, &tid).await.unwrap_err();
+        assert!(matches!(err, VaultError::Conflict { .. }), "{err:?}");
+        assert_eq!(err.http_status(), 409);
+        let mut scope = pool.begin_tenant(&tid).await.unwrap();
+        let err = rollback_secret(scope.conn(), &tid, path, 1, "test")
+            .await
+            .unwrap_err();
+        drop(scope);
+        assert!(matches!(err, VaultError::Conflict { .. }), "{err:?}");
+        let err = rotate(&pool, &tid).await.unwrap_err();
+        assert!(
+            matches!(err, VaultError::InvalidOperation { .. }),
+            "{err:?}"
+        );
+
+        // Expired: the next write settles it and takes the version it held.
+        assert_eq!(sql(&pool, &tid, expire).await, "x");
+        assert_eq!(write(&pool, &tid).await.unwrap(), 3);
+        let state = "SELECT r.status || '/' || s.rotation_status || '/' ||
+                            (SELECT count(*) FROM shared.secret_versions v
+                             WHERE v.secret_id = s.id AND v.status = 'pending')
+                     FROM shared.secret_rotations r JOIN shared.secrets s ON s.id = r.secret_id
+                     WHERE r.tenant_id = $1 ORDER BY r.created_at DESC LIMIT 1";
+        assert_eq!(sql(&pool, &tid, state).await, "expired/none/0");
+
+        // A rotation can start again after one expired, settle on its own
+        // expiry, and still be confirmed normally.
+        rotate(&pool, &tid).await.unwrap();
+        assert_eq!(sql(&pool, &tid, expire).await, "x");
+        let (rotation, pending) = rotate(&pool, &tid).await.unwrap();
+        assert_eq!(pending, 4);
+        let mut scope = pool.begin_tenant(&tid).await.unwrap();
+        let (old, new, _) = confirm_rotation(scope.conn(), &tid, path, &rotation, "test")
+            .await
+            .unwrap();
+        scope.commit().await.unwrap();
+        assert_eq!((old, new), (3, 4));
+        assert_eq!(write(&pool, &tid).await.unwrap(), 5);
+        assert_eq!(sql(&pool, &tid, grace).await, "120");
     }
 }

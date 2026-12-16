@@ -50,6 +50,11 @@ pub enum VaultError {
     #[error("check-and-set conflict: expected version {expected}, got {actual}")]
     CasConflict { expected: u32, actual: u32 },
 
+    /// The resource is in a state that refuses this request until it changes,
+    /// e.g. a write to a secret with a rotation pending.
+    #[error("conflict: {reason}")]
+    Conflict { reason: String },
+
     #[error("secret version {version} has been destroyed")]
     VersionDestroyed { version: u32 },
 
@@ -106,6 +111,7 @@ impl VaultError {
             VaultError::KeyRotationFailed { .. } => "key_rotation_failed",
             VaultError::InvalidPath { .. } => "invalid_path",
             VaultError::CasConflict { .. } => "cas_conflict",
+            VaultError::Conflict { .. } => "conflict",
             VaultError::VersionDestroyed { .. } => "version_destroyed",
             VaultError::ValidationError { .. } => "validation_error",
             VaultError::InvalidOperation { .. } => "invalid_operation",
@@ -132,7 +138,7 @@ impl VaultError {
             | VaultError::TenantNotFound { .. }
             | VaultError::KeyNotFound { .. }
             | VaultError::LeaseNotFound { .. } => 404,
-            VaultError::CasConflict { .. } => 409,
+            VaultError::CasConflict { .. } | VaultError::Conflict { .. } => 409,
             VaultError::VersionDestroyed { .. } => 410,
             VaultError::QuotaExceeded { .. } => 429,
             VaultError::ValidationError { .. }

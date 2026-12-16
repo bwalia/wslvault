@@ -23,7 +23,7 @@ Facts and line numbers are as of 2026-12-15. Check a line before acting on it.
   - `pool.rs`: `DbPool`.
 - `crates/wslvault-cluster`, `crates/wslvault-connectors`: replication and region support; sync connectors.
 - `proto/wslvault/<svc>/*.proto`: gRPC contracts.
-- `storage/postgres/init/NNN_*.sql`: migrations 001–046. **Mirror** in `deploy/helm/wslvault/files/migrations/`, and keep both identical. The only intended difference is `019_rls_enforce.sql.disabled`.
+- `storage/postgres/init/NNN_*.sql`: migrations 001–047. **Mirror** in `deploy/helm/wslvault/files/migrations/`, and keep both identical. The only intended difference is `019_rls_enforce.sql.disabled`.
 - `ui/apps/vault-ui`: Next 15, Tailwind v4, SWR.
 - `gateway/`: OpenResty (compose only).
 - `deploy/helm/wslvault`: the real deploy.
@@ -337,7 +337,7 @@ Ports 8088, 3011 and 6379 are often held by the user's **other** projects' conta
   - The `vector_clock` conflict strategy is ineffective: secret events carry an empty clock, so every conflict falls to the region-name tiebreak. Use `lww` (the default).
   - A policy delete is last-write-wins against `updated_at`, with no tombstone. A concurrent update in the peer region can resurrect it.
   - A secret's soft delete and destroy don't move its `updated_at`, and their events name version numbers, which differ between regions. A peer's write older than a local delete still lands and makes the secret live again.
-  - While a secret rotation is pending, `vault_initiate_rotation` has added version `current_version + 1` without moving `current_version`, so every write to that secret fails with a duplicate key, local or replicated, until the rotation is confirmed. Replicated writes park until then. Nothing expires an unconfirmed rotation.
+  - While a secret rotation is pending (until it is confirmed or its `expires_at`, 24 h by default, passes), every write and rollback of that secret is refused: 409 locally, and replicated writes park until then. The first write or initiate after expiry marks the rotation `expired` and removes its pending version (047).
   - API keys (045): the key's own fields are last-write-wins on `updated_at`, the time of the last edit of those fields. Revocation, `mfa_required`, `is_superuser` and the enrolment only move one way: a peer never undoes them. Only confirmed enrolments replicate (a pending one is confirmed where it was started), and between two confirmed ones the first confirmed wins, logged as an error. So an authenticator removed, or a key demoted, by hand in one region comes back with the next event for that key from a peer. Do it in every region at once, with replication stopped, or revoke the key and mint a new one. Nothing in the product removes an authenticator (`mfa_store::delete` has no caller) or demotes a key. These guarantees hold only between regions running 045: a 042 peer's events are ordered by when they were written, and its recovery codes only fill an empty set, so don't regenerate codes until every region runs 045.
   - A peer's key whose name (or new name) an active key already holds here is renamed `<name>-<first 8 chars of its id>` here, and takes its name back with a later event for the key once the name is free.
   - MFA `last_used_step` is per region, so a TOTP code can be replayed once in the other region within its window.
