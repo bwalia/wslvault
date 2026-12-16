@@ -321,6 +321,7 @@ Ports 8088, 3011 and 6379 are often held by the user's **other** projects' conta
 
 - **Internal gRPC is open until `VAULT_INTERNAL_TOKEN` is set and enforced** (the runbook is in `deploy/gitops/README.md`). With it unset, crypto `Encrypt`/`Decrypt`, audit `EmitEvent` and lease `Get`/`Renew`/`Revoke` trust whoever can reach the port. NetworkPolicy exists only in Helm.
 - **lease gRPC `Get`/`Renew`/`Revoke` take no tenant id.** Any authenticated internal caller can act on any lease. Fixing it needs a proto change.
+- **MCP tool calls are not audited by mcp-server.** It POSTs each call's event to audit-service's HTTP `/v1/audit/events`, which serves only GET (events are taken over gRPC `EmitEvent`), so nothing lands; the Helm NetworkPolicy doesn't open that lane either. Calls that reach secret-engine or transit-engine are audited there; lease calls (`list_leases`, `revoke_lease`) leave no record.
 - **API key `path_prefixes` and `rate_limit_per_minute`** are stored but never enforced. There is no rate limiting outside the compose gateway, except the MFA lockout.
 - **HS256 is still accepted** (never for superuser or the platform-admin policy) under a secret every service holds. Retiring it is a deployment change: drop `VAULT_JWT_SECRET` from every service except identity once per-tenant signing keys are on.
 - **Helm boots crypto from `VAULT_ROOT_KEY`**, not the Shamir seal.
