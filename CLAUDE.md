@@ -122,8 +122,10 @@ Helm's `HTTP_PORT`/`GRPC_PORT` env vars are **ignored** by the binaries. Each bi
 ### Internal gRPC (`crates/wslvault-core/src/grpc_auth.rs`)
 
 - Every gRPC server wraps its service with `with_interceptor(.., grpc_auth::check)`. Every client wraps its channel with `grpc_auth::authed(channel)` (or uses `grpc_auth::connect`).
-- The shared token is `VAULT_INTERNAL_TOKEN`, sent as `x-wslvault-internal` and compared in constant time. Helm: `secrets.internalToken`.
+- The shared token is `VAULT_INTERNAL_TOKEN`, sent as `x-wslvault-internal` and compared in constant time. Helm: `secrets.internalToken`, or the `internal-token` key of `secrets.existingSecret`.
 - **It fails open while unset** (a startup warning says so). Set it in every environment.
+- `VAULT_INTERNAL_TOKEN_SECONDARY` is also accepted, never sent (rotation). `VAULT_INTERNAL_TOKEN_ENFORCE=false` sends the token but lets calls without it through; any other value enforces. A server that has a token counts the calls it receives without a valid one in `wslvault_internal_calls_unverified_total`, enforcing or not. Helm: `internalAuth.enforce`, and `internalAuth.revision` to roll pods after changing an external Secret.
+- Pods read the token only at start, and an enforcing server refuses a client without it, so switching it on and rotating go in steps: `scripts/wslvault-mesh-keys.sh internal-token <ns> <step>`. Each step restarts the token deployments and waits for the old pods; `check` says whether the next may start; `stop-enforcing` is the emergency off-switch (never delete the token instead). Runbook in `deploy/gitops/README.md`. Production values hold `enforce: false` until it is switched on.
 
 ### Admins and superusers
 
@@ -317,7 +319,7 @@ Ports 8088, 3011 and 6379 are often held by the user's **other** projects' conta
 
 ## Known issues (verified 2026-12-15, after PRs #97–#113), most severe first
 
-- **Internal gRPC is open until `VAULT_INTERNAL_TOKEN` is set.** With it unset, crypto `Encrypt`/`Decrypt`, audit `EmitEvent` and lease `Get`/`Renew`/`Revoke` trust whoever can reach the port. NetworkPolicy exists only in Helm.
+- **Internal gRPC is open until `VAULT_INTERNAL_TOKEN` is set and enforced** (the runbook is in `deploy/gitops/README.md`). With it unset, crypto `Encrypt`/`Decrypt`, audit `EmitEvent` and lease `Get`/`Renew`/`Revoke` trust whoever can reach the port. NetworkPolicy exists only in Helm.
 - **lease gRPC `Get`/`Renew`/`Revoke` take no tenant id.** Any authenticated internal caller can act on any lease. Fixing it needs a proto change.
 - **API key `path_prefixes` and `rate_limit_per_minute`** are stored but never enforced. There is no rate limiting outside the compose gateway, except the MFA lockout.
 - **HS256 is still accepted** (never for superuser or the platform-admin policy) under a secret every service holds. Retiring it is a deployment change: drop `VAULT_JWT_SECRET` from every service except identity once per-tenant signing keys are on.

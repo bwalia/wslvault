@@ -290,6 +290,9 @@ secrets:
   # reach them, including CryptoService.Decrypt. Optional so existing installs
   # keep working; set it. Generate with: openssl rand -hex 32
   internalToken: ""
+  # -- A second internal token that services accept but never send, for
+  # rotating internalToken without refusing calls; see internalAuth.
+  internalTokenSecondary: ""
   # -- SMTP password for tenant invitation emails. Optional: without it,
   # invitations are still created and the link is returned for the operator to
   # deliver by hand. For Gmail this must be an APP PASSWORD (2-Step
@@ -317,7 +320,24 @@ secrets:
     adminToken: admin-token
     # Optional: absent means internal gRPC stays unauthenticated.
     internalToken: internal-token
+    # Optional: present only while a rotation is under way.
+    internalTokenSecondary: internal-token-secondary
     smtpPassword: smtp-password
+
+# -- How services treat the internal gRPC token (secrets.internalToken, or the
+# internal-token key of secrets.existingSecret). Pods read it only when they
+# start, and a server that has it refuses a client that doesn't yet, so it is
+# switched on and rotated in steps, each a normal deploy that rolls every pod.
+# The steps are in deploy/gitops/README.md ("Internal service token").
+internalAuth:
+  # -- false: services send the token but still accept calls without it, and
+  # count them in wslvault_internal_calls_unverified_total. Use it to switch
+  # the token on: deploy with false, check the counter stays flat, then true.
+  enforce: true
+  # -- Bump (any new value) whenever the token keys in secrets.existingSecret
+  # change, so the deploy rolls every pod onto them. Chart-managed token values
+  # roll the pods by themselves.
+  revision: ""
 
 # -- crypto-service: AES-GCM and ChaCha20 encryption primitives
 cryptoService:

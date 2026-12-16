@@ -58,12 +58,7 @@ spec:
               protocol: TCP
           env:
             # policy-engine refuses gRPC calls without it once it is set.
-            - name: VAULT_INTERNAL_TOKEN
-              valueFrom:
-                secretKeyRef:
-                  name: {{ include "wslvault.internalTokenSecretName" . }}
-                  key: {{ include "wslvault.internalTokenSecretKey" . }}
-                  optional: true
+            {{- include "wslvault.internalTokenEnv" . | nindent 12 }}
             - name: HTTP_PORT
               value: {{ .Values.pkiEngine.httpPort | quote }}
             # Root KEK that envelope-encrypts tenant CA private keys at rest
