@@ -212,10 +212,15 @@ pub(crate) async fn validate_secret_environment(
 fn vault_err_to_response(err: VaultError) -> Response {
     let status =
         StatusCode::from_u16(err.http_status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-    let body = ApiError {
+    let mut body = serde_json::json!(ApiError {
         code: err.code(),
         message: err.to_string(),
-    };
+    });
+    // When a blocked writer can retry. Not the rotation's id: confirm needs
+    // only that and write access.
+    if let VaultError::RotationPending { expires_at, .. } = &err {
+        body["expires_at"] = expires_at.to_rfc3339().into();
+    }
     (status, Json(body)).into_response()
 }
 
@@ -678,7 +683,7 @@ pub async fn get_secret(
         (status = 200, description = "Secret version written", body = PutSecretResponseBody),
         (status = 400, description = "Missing or invalid header, or invalid base64 data"),
         (status = 403, description = "Authorization denied by policy-engine"),
-        (status = 409, description = "CAS version mismatch"),
+        (status = 409, description = "CAS version mismatch, or a rotation of the secret is pending (`expires_at` in the body)"),
         (status = 503, description = "Crypto-service or policy-engine unavailable"),
     ),
     tag = "secrets"
@@ -1515,9 +1520,31 @@ pub struct InitiateRotationBody {
     pub data: String,
     #[serde(default)]
     pub webhook_url: Option<String>,
-    /// Rotation confirmation timeout in seconds (default 86400 = 24 h).
+    /// Rotation confirmation timeout in seconds (default 86400 = 24 h), within
+    /// [`ROTATION_TIMEOUT_SECS`].
     #[serde(default)]
     pub timeout_secs: Option<i32>,
+}
+
+/// How long a rotation may wait for its confirmation. A pending rotation
+/// refuses every write to its secret, in every region, until it is confirmed
+/// or expires, so the window is bounded: a minute at least, a week at most
+/// (long enough for a manual confirmation over a weekend). Migration 047
+/// clamps to the same range.
+pub const ROTATION_TIMEOUT_SECS: std::ops::RangeInclusive<i32> = 60..=7 * 86_400;
+
+fn check_rotation_timeout(timeout_secs: Option<i32>) -> Result<(), VaultError> {
+    match timeout_secs {
+        Some(t) if !ROTATION_TIMEOUT_SECS.contains(&t) => Err(VaultError::ValidationError {
+            field: "timeout_secs".into(),
+            reason: format!(
+                "must be between {} and {} seconds",
+                ROTATION_TIMEOUT_SECS.start(),
+                ROTATION_TIMEOUT_SECS.end()
+            ),
+        }),
+        _ => Ok(()),
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -1623,6 +1650,10 @@ pub async fn initiate_rotation(
     tracing::Span::current().record("path", &normalized_path.as_str());
     tracing::Span::current().record("tenant_id", &tenant_id.as_str());
     info!("http initiate_rotation");
+
+    if let Err(e) = check_rotation_timeout(body.timeout_secs) {
+        return vault_err_to_response(e);
+    }
 
     let resource = format!("secret/data/{}", normalized_path);
     if let Err(e) = state
@@ -2426,6 +2457,51 @@ mod auth_tests {
 
 #[cfg(test)]
 mod label_tests {
+    #[test]
+    fn rotation_timeout_is_bounded() {
+        assert!(super::check_rotation_timeout(None).is_ok());
+        assert!(super::check_rotation_timeout(Some(60)).is_ok());
+        assert!(super::check_rotation_timeout(Some(7 * 86_400)).is_ok());
+        for bad in [i32::MIN, -1, 0, 59, 7 * 86_400 + 1, i32::MAX] {
+            let err = super::check_rotation_timeout(Some(bad)).unwrap_err();
+            assert_eq!(err.http_status(), 400, "{bad}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_pending_rotation_s_expiry_is_in_the_409() {
+        async fn body(err: super::VaultError) -> (u16, serde_json::Value) {
+            let resp = super::vault_err_to_response(err);
+            let status = resp.status().as_u16();
+            let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            (status, serde_json::from_slice(&bytes).unwrap())
+        }
+        let expires_at = chrono::DateTime::parse_from_rfc3339("2026-12-17T10:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let (status, json) = body(super::VaultError::RotationPending {
+            path: "app/db".into(),
+            expires_at,
+        })
+        .await;
+        assert_eq!(status, 409);
+        assert_eq!(json["code"], "conflict");
+        assert_eq!(json["expires_at"], "2026-12-17T10:00:00+00:00");
+        let keys: Vec<_> = json.as_object().unwrap().keys().cloned().collect();
+        assert_eq!(keys, ["code", "expires_at", "message"]);
+
+        // Every other error keeps exactly the shape clients parse.
+        let (_, json) = body(super::VaultError::CasConflict {
+            expected: 1,
+            actual: 2,
+        })
+        .await;
+        let keys: Vec<_> = json.as_object().unwrap().keys().cloned().collect();
+        assert_eq!(keys, ["code", "message"]);
+    }
+
     use super::write_labels;
     use std::collections::HashMap;
     use wslvault_core::SecretEnvironment;

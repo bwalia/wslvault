@@ -84,14 +84,18 @@ async fn fetch_one(
     }))
 }
 
-/// Look up one key by `kid`, regardless of state.
+/// Look up one key by `kid`, if it is published (see [`publishable`]).
 ///
-/// Verification needs retired-but-not-yet-expired keys too: a token signed
-/// before a rotation is still valid until its own `exp`.
+/// Verification needs `rotating_out` keys too: a token signed before a
+/// rotation is still valid until its own `exp`. A `retired` key is not: it
+/// used to verify here, regardless of state, while every other service's JWKS
+/// had already dropped it, so retiring a compromised key left identity-service
+/// accepting tokens it signed.
 pub async fn by_kid(pool: &DbPool, kid: &str) -> Result<Option<SigningKeyRecord>, VaultError> {
     let row = sqlx::query(
         "SELECT kid, tenant_id, public_key, wrapped_private_key, state
-         FROM system.tenant_signing_keys WHERE kid = $1",
+         FROM system.tenant_signing_keys
+         WHERE kid = $1 AND state IN ('active', 'rotating_out')",
     )
     .bind(kid)
     .fetch_optional(pool.inner())
@@ -180,4 +184,65 @@ pub async fn mark_rotating_out(pool: &DbPool, kid: &str) -> Result<(), VaultErro
         reason: format!("could not retire signing key: {e}"),
     })?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Retiring a key must stop it verifying. `rotating_out` keys still verify,
+    /// since tokens they signed are valid until their own `exp`.
+    #[tokio::test]
+    async fn a_retired_key_is_not_found_for_verification() {
+        let Ok(url) = std::env::var("DATABASE_URL") else {
+            return;
+        };
+        let config = wslvault_core::config::DatabaseConfig {
+            url,
+            ..Default::default()
+        };
+        let pool = DbPool::connect(&config)
+            .await
+            .expect("connect DATABASE_URL");
+        let tenant = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO system.tenants (id, slug, display_name, tier, root_key_id)
+             VALUES ($1, $2, 'signing key test', 'shared', 'test')",
+        )
+        .bind(tenant)
+        .bind(format!("sk-test-{tenant}"))
+        .execute(pool.inner())
+        .await
+        .expect("insert test tenant");
+        for state in ["rotating_out", "retired"] {
+            sqlx::query(
+                "INSERT INTO system.tenant_signing_keys
+                 (kid, tenant_id, public_key, wrapped_private_key, state)
+                 VALUES ($1, $2, 'x', 'w', $3)",
+            )
+            .bind(format!("{state}-{tenant}"))
+            .bind(tenant)
+            .bind(state)
+            .execute(pool.inner())
+            .await
+            .expect("insert signing key");
+        }
+
+        let rotating_out = by_kid(&pool, &format!("rotating_out-{tenant}")).await;
+        assert!(rotating_out.unwrap().is_some());
+        let retired = by_kid(&pool, &format!("retired-{tenant}")).await;
+        assert!(retired.unwrap().is_none());
+
+        // The rotating_out row would otherwise be published in a dev DB's JWKS.
+        for sql in [
+            "DELETE FROM system.tenant_signing_keys WHERE tenant_id = $1",
+            "DELETE FROM system.tenants WHERE id = $1",
+        ] {
+            sqlx::query(sql)
+                .bind(tenant)
+                .execute(pool.inner())
+                .await
+                .expect("clean up");
+        }
+    }
 }
