@@ -959,7 +959,8 @@ mod tests {
 
     /// Held by every test that runs a sweep or needs a legacy-only row to
     /// stay that way: a sweep reaches every tenant's rows, including those of
-    /// tests running beside it.
+    /// tests running beside it. Also by the two tests that lock the table
+    /// itself, so neither's lock lands inside the other's window.
     static SWEEPS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     fn config() -> Option<DatabaseConfig> {
@@ -1266,6 +1267,9 @@ mod tests {
         let Some(Rig { a, t, .. }) = rig().await else {
             return;
         };
+        // A trigger's DDL queued behind our SHARE lock would hold the loser
+        // before it reads the versions, and it would then rotate cleanly.
+        let _guard = SWEEPS.lock().await;
         a.create_key(&t, "held", KeyAlgorithm::Aes256Gcm)
             .await
             .unwrap();
@@ -1758,43 +1762,51 @@ mod tests {
         assert_eq!(copies(&a, &t, "gd").await[0].2, None);
     }
 
-    /// Without the root key: new versions carry no legacy copy, and a version
-    /// that has only one is skipped (and counted by the sweep), never
-    /// panicked over.
     /// A version whose crypto-service copy does not unwrap is skipped, even
     /// though its legacy copy still would: once a version has a crypto-service
-    /// copy, the seal decides whether it is served, never the root key.
+    /// copy, the seal decides whether it is served, never the root key. Both
+    /// ways crypto-service refuses a copy: the tag check fails (INTERNAL), and
+    /// its DEK cannot be loaded (NOT_FOUND).
     #[tokio::test]
     async fn a_crypto_copy_that_fails_is_never_replaced_by_the_legacy_copy() {
         let Some(Rig { a, b, t, .. }) = rig().await else {
             return;
         };
-        a.create_key(&t, "nf", KeyAlgorithm::Aes256Gcm)
-            .await
-            .unwrap();
-        a.rotate_key(&t, "nf").await.unwrap();
-        let rows = copies(&a, &t, "nf").await;
-        // v2's crypto-service copy onto v1: it no longer unwraps there.
-        tamper(
-            &a,
-            "UPDATE system.key_descriptors SET crypto_wrapped_key = $2
-             WHERE tenant_id = $1::uuid AND key_name = 'nf' AND version = 1",
-            &[&t, rows[1].2.as_deref().unwrap()],
-        )
-        .await;
-        let (_, legacy, _) = &rows[0];
-        assert!(
-            unwrap_material(&root(), &t, "nf", 1, legacy).is_ok(),
-            "v1's legacy copy is intact, so falling back to it would serve v1"
-        );
+        for (name, sql) in [
+            // v2's crypto-service copy onto v1: its tag check fails there.
+            (
+                "nf",
+                "UPDATE system.key_descriptors v1 SET crypto_wrapped_key = v2.crypto_wrapped_key
+                 FROM system.key_descriptors v2
+                 WHERE v1.tenant_id = $1::uuid AND v1.key_name = $2 AND v1.version = 1
+                   AND v2.tenant_id = v1.tenant_id AND v2.key_name = $2 AND v2.version = 2",
+            ),
+            // v1's copy names a DEK crypto-service does not have.
+            (
+                "nf-dek",
+                "UPDATE system.key_descriptors SET crypto_wrapped_key = 'gone-' || crypto_wrapped_key
+                 WHERE tenant_id = $1::uuid AND key_name = $2 AND version = 1",
+            ),
+        ] {
+            a.create_key(&t, name, KeyAlgorithm::Aes256Gcm)
+                .await
+                .unwrap();
+            a.rotate_key(&t, name).await.unwrap();
+            tamper(&a, sql, &[&t, name]).await;
+            let (_, legacy, _) = &copies(&a, &t, name).await[0];
+            assert!(
+                unwrap_material(&root(), &t, name, 1, legacy).is_ok(),
+                "{name}: v1's legacy copy is intact, so falling back to it would serve v1"
+            );
 
-        let key = b.get_key(&t, "nf").await.unwrap();
-        let versions: Vec<u32> = key.versions.iter().map(|v| v.version).collect();
-        assert_eq!(
-            versions,
-            [2],
-            "v1 must be skipped, not served via its legacy copy"
-        );
+            let key = b.get_key(&t, name).await.unwrap();
+            let versions: Vec<u32> = key.versions.iter().map(|v| v.version).collect();
+            assert_eq!(
+                versions,
+                [2],
+                "{name}: v1 must be skipped, not served via its legacy copy"
+            );
+        }
     }
 
     /// A version crypto-service refuses to wrap, while it serves everything
@@ -1811,7 +1823,6 @@ mod tests {
         *fake.refuse_aad.lock().unwrap() = Some(crypto_aad(&tenant_id_to_uuid(&t), "r-a", 1));
 
         let (_, left) = a.migrate_legacy_keys().await.expect("the pass completes");
-        assert!(left >= 1, "the refused version is counted as left");
         assert!(copies(&a, &t, "r-a").await[0].2.is_none());
         let c = copies(&a, &t, "r-b")
             .await
@@ -1819,6 +1830,17 @@ mod tests {
             .2
             .expect("the version after the refused one is migrated");
         assert_eq!(via_crypto(&a, &t, "r-b", 1, &c).await, [32; 32]);
+
+        // Other tenants' rows may be left too, by both passes alike (the
+        // lock keeps any new ones out): only the refused row differs.
+        *fake.refuse_aad.lock().unwrap() = None;
+        let (_, left_after) = a.migrate_legacy_keys().await.unwrap();
+        assert!(copies(&a, &t, "r-a").await[0].2.is_some());
+        assert_eq!(
+            left,
+            left_after + 1,
+            "the refused version is counted as left"
+        );
     }
 
     /// Storing an adopted copy can fail; then the request fails too, rather
@@ -1890,6 +1912,9 @@ mod tests {
         assert!(copies(&a, &t, "ac").await[0].2.is_some());
     }
 
+    /// Without the root key: new versions carry no legacy copy, and a version
+    /// that has only one is skipped (and counted by the sweep), never
+    /// panicked over.
     #[tokio::test]
     async fn without_the_root_key_only_crypto_copies_are_used() {
         let Some(Rig { a, t, endpoint, .. }) = rig().await else {
