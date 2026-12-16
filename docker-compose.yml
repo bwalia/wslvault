@@ -175,6 +175,8 @@ services:
       context: .
       dockerfile: deploy/docker/mcp-server/Dockerfile
     environment:
+      # Its tool-call audit records go to audit-service over gRPC.
+      VAULT_INTERNAL_TOKEN: "dev-internal-token-change-in-production"
       VAULT_SECRET_ENGINE_ADDR: "http://secret-engine:8081"
       VAULT_LISTEN_ADDR: "0.0.0.0:8087"
       RUST_LOG: "info,mcp_server=debug"
@@ -237,6 +239,8 @@ services:
       context: .
       dockerfile: deploy/docker/region-health/Dockerfile
     environment:
+      # Its promote audit records go to audit-service over gRPC.
+      VAULT_INTERNAL_TOKEN: "dev-internal-token-change-in-production"
       DATABASE_URL: "postgres://wslvault:devpassword@postgres:5432/wslvault"
       REGION_ID: "local"
       REGION_HEALTH_LISTEN_ADDR: "0.0.0.0:8092"
