@@ -146,7 +146,7 @@ done
 # ─────────────────────────────────────────────────────────────────────────────
 note "NetworkPolicies allow every call a pod is configured to make"
 # A lane missing from either side drops the call silently: mcp-server's
-# transit tools and every MCP audit event were blocked this way.
+# transit tools were blocked this way.
 for f in "$OUT"/*.yaml; do
   r="$(basename "$f" .yaml)"
   if python3 "$ROOT/scripts/check-netpol.py" "$f" wslvault >"$OUT/$r.np" 2>&1; then

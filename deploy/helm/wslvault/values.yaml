@@ -868,7 +868,8 @@ postgresql:
     # -- Off: templates/networkpolicies.yaml has its own wslvault-postgresql
     # policy (port 5432 from this release's pods only). The subchart's has the
     # same name and lets any source in, so the two overwrote each other on
-    # every deploy.
+    # every deploy. Pods the subchart adds (metrics, backup, read replicas;
+    # all off) lack part-of: wslvault and need a lane there first.
     networkPolicy:
       enabled: false
     resources:

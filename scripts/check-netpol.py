@@ -3,13 +3,19 @@
 
 usage: check-netpol.py RENDERED.yaml RELEASE
 
-A call is any env value naming a release Service (http(s)://, grpc://, host:port
-or a postgres URL). Kubernetes needs both the caller's egress and the callee's
-ingress to allow it, so both are checked. Exits 1 if a call is blocked.
+A call is an env value of a Deployment, StatefulSet, DaemonSet, Job or CronJob
+(init containers included) that names a release Service with a port: a URL,
+host:port, or a *HOST variable with its *PORT sibling (PGHOST + PGPORT).
+Kubernetes needs both the caller's egress and the callee's ingress to allow
+it, so both are checked. Exits 1 if a call is blocked, names a Service that
+does not exist or selects no pod, or if there is nothing to check.
 
-Only the same-namespace podSelector rules this chart uses are modelled: an
-ipBlock or a combined namespace+pod selector reads as "not allowed", so the
-check can report a lane blocked that is open, never the reverse.
+Only what can be decided from the render counts as allowed: a same-namespace
+podSelector, or a namespaceSelector of {} (every namespace). An ipBlock or any
+other namespaceSelector reads as "not allowed", so the check can report a
+lane blocked that is open, never the reverse. Not seen: calls configured
+outside env values (args, ConfigMaps, secrets, defaults compiled into the
+binaries) and traffic to or from outside the release.
 """
 import re
 import sys
@@ -18,41 +24,49 @@ import yaml
 
 docs = [d for d in yaml.safe_load_all(open(sys.argv[1])) if d]
 release = sys.argv[2]
-kinds = lambda k: [d for d in docs if d.get("kind") == k]
+of_kind = lambda k: [d for d in docs if d.get("kind") == k]
+namespaces = {d["metadata"].get("namespace") for d in of_kind("NetworkPolicy")} - {None}
+namespace = namespaces.pop() if len(namespaces) == 1 else None
 
-workloads = {}  # name -> pod labels, env, containers
-for d in kinds("Deployment") + kinds("StatefulSet"):
-    tpl = d["spec"]["template"]
-    labels = tpl["metadata"].get("labels", {})
-    env = []
-    for c in tpl["spec"].get("containers", []) + tpl["spec"].get("initContainers", []):
-        for e in c.get("env", []) or []:
-            if "value" in e:
-                env.append((e["name"], str(e["value"])))
-    cports = {}
-    for c in tpl["spec"].get("containers", []):
-        for cp in c.get("ports", []) or []:
+# Lanes configured but closed on purpose: (caller, env var) -> why.
+KNOWN_CLOSED = {
+    (f"{release}-secret-engine", "LEASE_MANAGER_ENDPOINT"):
+        "secret-engine builds a lease client but never calls it; lease gRPC takes no tenant id",
+    (f"{release}-mcp-server", "VAULT_AUDIT_SERVICE_ADDR"):
+        "mcp-server POSTs events to audit-service's HTTP API, which serves only GET; "
+        "they never land either way (ingest is gRPC EmitEvent)",
+}
+
+workloads = {}  # name -> pod labels, env, named container ports
+for d in docs:
+    kind = d.get("kind")
+    if kind not in ("Deployment", "StatefulSet", "DaemonSet", "Job", "CronJob"):
+        continue
+    spec = d["spec"]["jobTemplate"]["spec"] if kind == "CronJob" else d["spec"]
+    tpl = spec["template"]
+    containers = tpl["spec"].get("containers", []) + tpl["spec"].get("initContainers", [])
+    env, ports = [], {}
+    for c in containers:
+        # Per container: a PORT sibling belongs to the HOST beside it.
+        env.append({e["name"]: str(e["value"]) for e in c.get("env") or [] if "value" in e})
+        for cp in c.get("ports") or []:
             if "name" in cp:
-                cports[cp["name"]] = cp["containerPort"]
-    workloads[d["metadata"]["name"]] = {"labels": labels, "env": env, "ports": cports}
+                ports[cp["name"]] = cp["containerPort"]
+    workloads[d["metadata"]["name"]] = {
+        "labels": tpl["metadata"].get("labels", {}), "env": env, "ports": ports}
 
-services = {}  # service name -> (selector, {port: targetPort})
-for s in kinds("Service"):
-    ports = {}
-    for p in s["spec"].get("ports", []):
-        ports[p["port"]] = p.get("targetPort", p["port"])
+services = {}  # name -> (selector, {port: targetPort})
+for s in of_kind("Service"):
+    ports = {p["port"]: p.get("targetPort", p["port"]) for p in s["spec"].get("ports", [])}
     services[s["metadata"]["name"]] = (s["spec"].get("selector", {}), ports)
 
 
 def matches(selector, labels):
-    if selector is None:
-        return False
     for k, v in (selector.get("matchLabels") or {}).items():
         if labels.get(k) != v:
             return False
     for e in selector.get("matchExpressions") or []:
-        val = labels.get(e["key"])
-        op = e["operator"]
+        val, op = labels.get(e["key"]), e["operator"]
         if op == "In" and val not in e["values"]:
             return False
         if op == "NotIn" and val in e["values"]:
@@ -61,82 +75,124 @@ def matches(selector, labels):
             return False
         if op == "DoesNotExist" and e["key"] in labels:
             return False
+        if op not in ("In", "NotIn", "Exists", "DoesNotExist"):
+            return False
     return True
 
 
 def peer_ok(peer, labels):
-    # Same namespace only: a bare podSelector selects in the policy's namespace.
     if "ipBlock" in peer:
         return False
-    if "namespaceSelector" in peer and "podSelector" not in peer:
-        return True  # any pod in the selected namespaces (ours included if {} )
+    if "namespaceSelector" in peer and peer["namespaceSelector"] != {}:
+        return False  # which namespaces it selects is not in the render
     if "podSelector" in peer:
         return matches(peer["podSelector"], labels)
-    return False
+    return "namespaceSelector" in peer  # {}: every pod in every namespace
 
 
 def port_ok(rule_ports, port, named):
     if not rule_ports:
         return True
     for p in rule_ports:
-        if p.get("port") in (port, named) or p.get("port") is None:
+        if p.get("protocol", "TCP") != "TCP":
+            continue
+        want = p.get("port")
+        if want is None or want == named:
+            return True
+        if isinstance(want, int) and want <= port <= p.get("endPort", want):
             return True
     return False
 
 
 def allowed(direction, pod_labels, other_labels, port, named):
-    pols = [p for p in kinds("NetworkPolicy") if matches(p["spec"]["podSelector"], pod_labels) or p["spec"]["podSelector"] == {}]
-    pols = [p for p in pols if direction.capitalize() in p["spec"].get("policyTypes", ["Ingress"])]
+    """(allowed, policy names): direction is "ingress" or "egress" for pod_labels."""
+    pols = []
+    for p in of_kind("NetworkPolicy"):
+        spec = p["spec"]
+        types = spec.get("policyTypes") or (["Ingress"] + (["Egress"] if "egress" in spec else []))
+        if direction.capitalize() in types and matches(spec["podSelector"], pod_labels):
+            pols.append(p)
     if not pols:
         return True, "no policy"
-    key = "egress" if direction == "egress" else "ingress"
     side = "to" if direction == "egress" else "from"
     for p in pols:
-        for rule in p["spec"].get(key, []) or []:
+        for rule in p["spec"].get(direction) or []:
             peers = rule.get(side)
-            if (peers is None or any(peer_ok(x, other_labels) for x in peers)) and port_ok(rule.get("ports"), port, named):
+            if (peers is None or any(peer_ok(x, other_labels) for x in peers)) \
+                    and port_ok(rule.get("ports"), port, named):
                 return True, p["metadata"]["name"]
     return False, ",".join(p["metadata"]["name"] for p in pols)
 
 
-url = re.compile(r"(?:https?://|grpc://|postgres(?:ql)?://[^@/]*@)?(" + re.escape(release) + r"-[a-z0-9-]+)(?:\.[a-z0-9.-]+)?:(\d+)")
-# Lanes configured but closed on purpose: (caller, env var) -> why.
-KNOWN_CLOSED = {
-    (f"{release}-secret-engine", "LEASE_MANAGER_ENDPOINT"):
-        "secret-engine builds a lease client but never calls it; lease gRPC takes no tenant id",
-}
+name = re.escape(release) + r"-[a-z0-9-]+"
+url = re.compile(
+    r"(?:[a-z]+://(?:[^@/\s]*@)?)?\b(" + name + r")((?:\.[a-z0-9-]+)*):(\d+)")
+host = re.compile(r"(" + name + r")((?:\.[a-z0-9-]+)*)$")
+
+
+def in_release(domain):
+    """A host's domain suffix names this namespace (or none)."""
+    labels = [x for x in domain.split(".") if x]
+    return not labels or namespace is None or labels[0] == namespace
+
+
+def calls(env):
+    """(env var, service, port) for every call a container's env configures."""
+    for var, val in env.items():
+        for m in url.finditer(val):
+            if in_release(m.group(2)):
+                yield var, m.group(1), int(m.group(3))
+        m = host.fullmatch(val)
+        if "HOST" in var and m and in_release(m.group(2)):
+            port = env.get(var.replace("HOST", "PORT"), "5432" if var == "PGHOST" else None)
+            if port and port.isdigit():
+                yield var, m.group(1), int(port)
+            else:
+                yield var, m.group(1), None
+
+
+if not workloads or not of_kind("NetworkPolicy"):
+    sys.exit(f"nothing to check in {sys.argv[1]}: no workloads or no NetworkPolicies")
 
 problems = 0
 for wname, w in sorted(workloads.items()):
-    for ename, val in w["env"]:
-        for m in url.finditer(val):
-            svc, port = m.group(1), int(m.group(2))
+    for env in w["env"]:
+        for var, svc, port in calls(env):
+            def problem(msg):
+                global problems
+                problems += 1
+                print(f"!!      {wname}: {var}: {msg}")
             if svc not in services:
-                print(f"?? {wname}: {ename} names unknown service {svc}")
+                problem(f"names {svc}, which is not a Service of the release")
+                continue
+            if port is None:
+                problem(f"names {svc} without a port this check can read")
                 continue
             sel, ports = services[svc]
             target = ports.get(port)
             if target is None:
-                print(f"!! {wname}: {ename} uses {svc}:{port}, which the Service does not expose")
-                problems += 1
+                problem(f"uses {svc}:{port}, which the Service does not expose")
                 continue
-            callees = [n for n, x in workloads.items() if matches({"matchLabels": sel}, x["labels"])]
+            callees = [n for n, x in workloads.items() if sel and matches({"matchLabels": sel}, x["labels"])]
+            if not callees:
+                problem(f"{svc} selects no pod of the release")
+                continue
             for callee in callees:
                 named = target if isinstance(target, str) else None
-                num = workloads[callee]["ports"].get(target, target) if named else target
-                if named and not isinstance(num, int):
-                    print(f"!! {callee} has no container port named {named}")
-                    problems += 1
+                num = workloads[callee]["ports"].get(target) if named else target
+                if not isinstance(num, int):
+                    problem(f"{callee} has no container port named {named}")
                     continue
                 eg, egp = allowed("egress", w["labels"], workloads[callee]["labels"], num, named)
                 ing, ingp = allowed("ingress", workloads[callee]["labels"], w["labels"], num, named)
                 status = "ok" if eg and ing else "BLOCKED"
-                why = KNOWN_CLOSED.get((wname, ename))
+                why = KNOWN_CLOSED.get((wname, var))
                 if why and status == "BLOCKED":
                     status = "closed"
-                elif not (eg and ing):
+                elif status == "BLOCKED":
                     problems += 1
-                print(f"{status:7} {wname} -> {callee}:{num} ({ename}) egress={egp if eg else 'DENIED'} ingress={ingp if ing else 'DENIED'}")
+                print(f"{status:7} {wname} -> {callee}:{num} ({var}) "
+                      f"egress={egp if eg else 'DENIED'} ingress={ingp if ing else 'DENIED'}")
                 if status == "closed":
                     print(f"        ({why})")
 print(f"{problems} problem(s)")

@@ -20,8 +20,9 @@ Traffic topology (allowed ingress paths):
   audit-service     <- all services (fire-and-forget audit events)
   transit-engine    <- gateway, mcp-server (transit tools)
   mcp-server        <- gateway (MCP HTTP sessions); egress to secret-engine,
-                       transit-engine, audit-service (event queries),
-                       lease-manager and identity-service, all HTTP
+                       transit-engine, lease-manager and identity-service.
+                       Not audit-service: mcp-server POSTs its events to the
+                       HTTP API, which serves only GET (ingest is gRPC)
   agent-proxy       <- agent sandboxes (agentProxy.agentNamespaceSelector);
                        egress to secret-engine, identity-service, audit-service
                        and public 443 only (templates/agent-proxy/networkpolicy.yaml)
@@ -667,7 +668,7 @@ spec:
 {{/*
 ────────────────────────────────────────────────────────────────────────────
 mcp-server: accept HTTP from gateway; call secret-engine, transit-engine,
-audit-service, lease-manager and identity-service
+lease-manager and identity-service
 ────────────────────────────────────────────────────────────────────────────
 */}}
 {{- if .Values.mcpServer.enabled }}
@@ -719,8 +720,7 @@ spec:
       ports:
         - port: {{ .Values.leaseManager.httpPort }}
           protocol: TCP
-    # The transit tools (VAULT_TRANSIT_ENGINE_ADDR) and the audit event query
-    # (VAULT_AUDIT_SERVICE_ADDR), both over HTTP.
+    # The transit tools (VAULT_TRANSIT_ENGINE_ADDR), over HTTP.
     - to:
         - podSelector:
             matchLabels:
@@ -728,13 +728,10 @@ spec:
       ports:
         - port: {{ .Values.transitEngine.httpPort }}
           protocol: TCP
-    - to:
-        - podSelector:
-            matchLabels:
-              {{- include "wslvault.componentSelectorLabels" (dict "component" "audit-service" "context" $) | nindent 14 }}
-      ports:
-        - port: {{ .Values.auditService.httpPort }}
-          protocol: TCP
+    # No audit-service: mcp-server POSTs each tool call's event to
+    # VAULT_AUDIT_SERVICE_ADDR/v1/audit/events, which serves only GET; events
+    # are taken over gRPC EmitEvent. A lane would turn a dropped connection
+    # into a 405, and record nothing either way.
 {{- end }}
 
 {{/*
