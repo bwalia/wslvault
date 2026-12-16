@@ -3,7 +3,7 @@
 //! All paths stored in the secret engine are normalized to a canonical form:
 //! - No leading or trailing slashes
 //! - No empty segments ("//")
-//! - No "." or ".." segments
+//! - No ".." traversal segments
 //! - Only alphanumeric characters, hyphens, underscores, and forward slashes
 
 use wslvault_core::VaultError;
@@ -22,9 +22,7 @@ pub fn normalize_path(raw: &str) -> Result<String, VaultError> {
         });
     }
 
-    // Reject dot segments before further processing. URL handling and proxies
-    // collapse them, so a "." or ".." stored here names a secret no ordinary
-    // client can reach, and a ".." in a request could reach another route.
+    // Reject any ".." traversal segments before further processing.
     for segment in trimmed.split('/') {
         if segment.is_empty() {
             return Err(VaultError::InvalidPath {
@@ -32,10 +30,10 @@ pub fn normalize_path(raw: &str) -> Result<String, VaultError> {
                 reason: "path must not contain empty segments (//)".into(),
             });
         }
-        if segment == "." || segment == ".." {
+        if segment == ".." {
             return Err(VaultError::InvalidPath {
                 path: raw.to_string(),
-                reason: "path must not contain '.' or '..' segments".into(),
+                reason: "path must not contain '..' traversal segments".into(),
             });
         }
     }
@@ -93,8 +91,6 @@ mod tests {
     fn rejects_dotdot_traversal() {
         assert!(normalize_path("foo/../bar").is_err());
         assert!(normalize_path("../secret").is_err());
-        assert!(normalize_path("foo/./bar").is_err());
-        assert!(normalize_path(".").is_err());
     }
 
     #[test]

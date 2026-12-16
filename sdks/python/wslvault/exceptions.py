@@ -62,5 +62,5 @@ class VaultInvalidPathError(VaultError, ValueError):
     """A path or name contains a "." or ".." segment; nothing was sent."""
 
     def __init__(self, path: str) -> None:
-        super().__init__(f"{path!r} must not contain '.' or '..' segments")
+        super().__init__(f"{path!r} must not contain empty, '.' or '..' segments")
         self.path = path

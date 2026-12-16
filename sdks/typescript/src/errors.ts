@@ -80,6 +80,6 @@ export class VaultConnectionError extends VaultError {
  */
 export class VaultInvalidPathError extends VaultError {
   constructor(public readonly path: string) {
-    super(`${JSON.stringify(path)} must not contain '.' or '..' segments`);
+    super(`${JSON.stringify(path)} must not contain empty, '.' or '..' segments`);
   }
 }

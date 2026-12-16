@@ -146,7 +146,7 @@ type VaultInvalidPathError struct {
 }
 
 func (e *VaultInvalidPathError) Error() string {
-	return fmt.Sprintf("wslvault: %q must not contain '.' or '..' segments", e.Path)
+	return fmt.Sprintf("wslvault: %q must not contain empty, '.' or '..' segments", e.Path)
 }
 
 func (e *VaultInvalidPathError) isVaultError() {}
