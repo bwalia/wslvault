@@ -56,6 +56,8 @@ spec:
               containerPort: {{ .Values.regionHealth.httpPort }}
               protocol: TCP
           env:
+            # Shared token on internal gRPC calls: the promote audit record.
+            {{- include "wslvault.internalTokenEnv" . | nindent 12 }}
             - name: DB_PASSWORD
               valueFrom:
                 secretKeyRef:
@@ -79,6 +81,11 @@ spec:
               value: {{ . | quote }}
             {{- end }}
             {{- include "wslvault.regionEnv" . | nindent 12 }}
+            # Each region promote is recorded through gRPC EmitEvent.
+            - name: AUDIT_SERVICE_ENDPOINT
+              value: {{ printf "http://%s:%s"
+                          (include "wslvault.componentFullname" (dict "component" "audit-service" "context" $))
+                          (.Values.auditService.grpcPort | toString) }}
             - name: REGION_HEALTH_LISTEN_ADDR
               value: {{ printf "0.0.0.0:%d" (int .Values.regionHealth.httpPort) | quote }}
             {{- with .Values.regionHealth.extraEnv }}

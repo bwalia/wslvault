@@ -200,7 +200,7 @@ impl PolicyClient {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::policy_proto::policy_service_server::{PolicyService, PolicyServiceServer};
     use super::policy_proto::*;
     use super::*;
@@ -209,7 +209,7 @@ mod tests {
     use tonic::{Request, Response, Status};
 
     #[derive(Clone, Copy)]
-    enum Answer {
+    pub(crate) enum Answer {
         Allow,
         Deny,
         Unauthenticated,
@@ -264,7 +264,7 @@ mod tests {
     }
 
     /// Serve `answer` on a fresh port; returns the endpoint and a call counter.
-    async fn serve(
+    pub(crate) async fn serve(
         answer: Answer,
         age: Option<Duration>,
     ) -> (String, Arc<std::sync::atomic::AtomicUsize>) {

@@ -30,7 +30,15 @@
 //! Either way the token is the caller's only identity: no tenant, principal or
 //! policy header is ever sent to a backend, so a tool argument or an inbound
 //! header cannot choose the tenant.
+//!
+//! ## Audit
+//!
+//! Every tool call is recorded through audit-service's gRPC `EmitEvent` at
+//! `AUDIT_SERVICE_ENDPOINT` (default `http://audit-service:50056`), under the
+//! tenant and principal of the caller's token. This server verifies the token
+//! for that alone (`VAULT_JWKS_URL`); the backends still decide what it may do.
 
+mod audit;
 mod health;
 mod jsonrpc;
 mod tools;
@@ -60,8 +68,8 @@ pub struct AppState {
     pub secret_engine_url: String,
     /// Endpoint for the transit-engine HTTP API.
     pub transit_engine_url: String,
-    /// Endpoint for the audit-service HTTP API.
-    pub audit_engine_url: String,
+    /// Records every tool call (see [`audit`]).
+    pub audit: audit::AuditClient,
     /// Endpoint for the lease-manager HTTP API.
     pub lease_manager_url: String,
     /// The one client every backend call goes through. See [`http_client`].
@@ -321,8 +329,11 @@ async fn main() -> anyhow::Result<()> {
             .unwrap_or_else(|_| "http://secret-engine:8081".into()),
         transit_engine_url: std::env::var("VAULT_TRANSIT_ENGINE_ADDR")
             .unwrap_or_else(|_| "http://transit-engine:8086".into()),
-        audit_engine_url: std::env::var("VAULT_AUDIT_SERVICE_ADDR")
-            .unwrap_or_else(|_| "http://audit-service:8085".into()),
+        // gRPC, like every other service's AUDIT_SERVICE_ENDPOINT.
+        audit: audit::AuditClient::new(
+            &std::env::var("AUDIT_SERVICE_ENDPOINT")
+                .unwrap_or_else(|_| "http://audit-service:50056".into()),
+        )?,
         lease_manager_url: std::env::var("VAULT_LEASE_MANAGER_ADDR")
             .unwrap_or_else(|_| "http://lease-manager:8084".into()),
         http: http_client(REQUEST_TIMEOUT)?,
