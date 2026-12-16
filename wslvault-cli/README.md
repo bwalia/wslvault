@@ -111,7 +111,7 @@ wslvault mcp get-secret prod/database/password
 wslvault mcp encrypt my-key "plaintext"
 
 # Call any MCP tool directly
-wslvault mcp call read_secret --args '{"path":"prod/db","tenant_id":"t1"}'
+wslvault mcp call read_secret --args '{"path":"prod/db"}'
 ```
 
 ### Identity & Leases

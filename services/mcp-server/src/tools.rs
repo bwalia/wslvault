@@ -498,10 +498,15 @@ async fn handle_list_secrets(
         .await
         .map_err(|e| format!("request failed: {}", e))?;
 
+    let status = resp.status();
     let body = resp
         .text()
         .await
         .map_err(|e| format!("failed to read response: {}", e))?;
+
+    if !status.is_success() {
+        return Err(format!("secret-engine returned {}: {}", status, body));
+    }
 
     Ok(body)
 }
@@ -530,10 +535,15 @@ async fn handle_encrypt(
         .await
         .map_err(|e| format!("request failed: {}", e))?;
 
+    let status = resp.status();
     let body = resp
         .text()
         .await
         .map_err(|e| format!("failed to read response: {}", e))?;
+
+    if !status.is_success() {
+        return Err(format!("transit-engine returned {}: {}", status, body));
+    }
 
     Ok(body)
 }
@@ -562,10 +572,15 @@ async fn handle_decrypt(
         .await
         .map_err(|e| format!("request failed: {}", e))?;
 
+    let status = resp.status();
     let body = resp
         .text()
         .await
         .map_err(|e| format!("failed to read response: {}", e))?;
+
+    if !status.is_success() {
+        return Err(format!("transit-engine returned {}: {}", status, body));
+    }
 
     Ok(body)
 }
@@ -610,18 +625,23 @@ async fn handle_delete_secret(
         return Err(format!("secret-engine returned {}: {}", status, body));
     }
 
-    // `{"count": N}`: how many versions were actually deleted. Zero means the
-    // request matched nothing live, which is not a successful delete.
-    let count = serde_json::from_str::<Value>(&body)
+    versions_changed(&body, path, "deleted")
+}
+
+/// Read the `{"count": N}` secret-engine answers a delete or destroy with:
+/// how many versions it changed. Zero means the request matched nothing,
+/// which is not a success, and neither is a body without a count.
+fn versions_changed(body: &str, path: &str, verb: &str) -> Result<String, String> {
+    let count = serde_json::from_str::<Value>(body)
         .ok()
         .and_then(|v| v["count"].as_u64())
         .ok_or_else(|| format!("unexpected secret-engine response: {body}"))?;
     if count == 0 {
         return Err(format!(
-            "nothing deleted: no live version of '{path}' matched"
+            "nothing {verb}: the version(s) of '{path}' asked for do not exist or are already {verb}"
         ));
     }
-    Ok(format!("{count} version(s) of '{path}' deleted"))
+    Ok(format!("{count} version(s) of '{path}' {verb}"))
 }
 
 /// POST `/v1/secret/destroy/{path}` with `{"versions":[N]}` — permanently
@@ -658,11 +678,7 @@ async fn handle_destroy_secret_version(
         return Err(format!("secret-engine returned {}: {}", status, body));
     }
 
-    Ok(if body.is_empty() {
-        format!("version {} destroyed", version)
-    } else {
-        body
-    })
+    versions_changed(&body, path, "destroyed")
 }
 
 /// POST `/v1/transit/keys/{key_name}/rotate` — advances the key to a new
@@ -875,16 +891,57 @@ mod tests {
         assert_eq!(body(1), serde_json::json!({ "versions": [] }));
     }
 
-    /// A refusal, or a 200 that deleted nothing, must not read as a delete.
+    /// A refusal, a 200 that changed nothing, or a 200 without a count must
+    /// not read as a delete or destroy.
     #[tokio::test]
-    async fn delete_secret_reports_a_refusal_or_a_no_op_as_an_error() {
-        for (status, body) in [(404, r#"{"error":"not found"}"#), (200, r#"{"count":0}"#)] {
+    async fn delete_and_destroy_report_a_refusal_or_a_no_op_as_an_error() {
+        let cases = [
+            (404, r#"{"error":"not found"}"#),
+            (200, r#"{"count":0}"#),
+            (200, "ok"),
+        ];
+        for (status, body) in cases {
             let (url, _) = recording_backend(status, body).await;
             let state = state_for(&url, REQUEST_TIMEOUT);
-            let args = serde_json::json!({ "path": "app/db" });
-            let res = dispatch_tool(&state, "delete_secret", args, Default::default()).await;
-            assert_eq!(res.is_error, Some(true), "{status} {body} read as success");
+            for tool in ["delete_secret", "destroy_secret_version"] {
+                let args = serde_json::json!({ "path": "app/db", "version": 1 });
+                let res = dispatch_tool(&state, tool, args, Default::default()).await;
+                assert_eq!(
+                    res.is_error,
+                    Some(true),
+                    "{tool}: {status} {body} read as success"
+                );
+            }
         }
+    }
+
+    /// A backend's refusal must come back as a tool error from every tool,
+    /// not as a result that happens to contain an error body.
+    #[tokio::test]
+    async fn every_tool_reports_a_backend_refusal_as_an_error() {
+        let (url, log) = recording_backend(403, r#"{"error":"forbidden"}"#).await;
+        let state = state_for(&url, REQUEST_TIMEOUT);
+        let tools = all_tool_definitions();
+        for tool in &tools {
+            let res = dispatch_tool(
+                &state,
+                &tool.name,
+                args_for_every_tool(),
+                Default::default(),
+            )
+            .await;
+            assert_eq!(
+                res.is_error,
+                Some(true),
+                "{}: a 403 read as success",
+                tool.name
+            );
+        }
+        assert_eq!(
+            log.lock().unwrap().len(),
+            tools.len(),
+            "every tool must reach the backend"
+        );
     }
 
     /// Services take identity headers over the token when

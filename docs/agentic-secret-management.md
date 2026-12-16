@@ -19,7 +19,7 @@ client, no SDK.
 |---|---|
 | JSON-RPC (spec) | `POST /v1/mcp` |
 | REST (legacy) | `GET /v1/mcp/tools`, `POST /v1/mcp/tools/call` |
-| stdio | local/dev only |
+| stdio | local/dev only; the token comes from `VAULT_MCP_TOKEN` alone. `VAULT_TOKEN` and `WSLVAULT_TOKEN` are deliberately ignored: they usually hold your own credential, not one minted for the agent |
 
 ### Tools
 
@@ -101,7 +101,10 @@ flowchart TB
 4. **Expiry** — the session token lives one hour. A transcript leaked tomorrow
    contains a dead credential.
 
-Plus an audit event per tool call, tagged with tenant, principal and outcome.
+secret-engine and transit-engine also audit the operations an agent's calls
+perform, under the token's tenant and principal. `mcp-server`'s own
+per-tool-call event is not recorded yet: it is posted to `/v1/audit/events`,
+which audit-service serves only for GET.
 
 ---
 

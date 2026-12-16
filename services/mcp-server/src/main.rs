@@ -21,9 +21,11 @@
 //! endpoint is always unauthenticated.
 //!
 //! **stdio transport:** Authentication is not enforced at the protocol level.
-//! The vault token is read from `VAULT_MCP_TOKEN`, `VAULT_TOKEN` or
-//! `WSLVAULT_TOKEN` (first set wins) and forwarded as `X-Vault-Token` on every
-//! outbound backend request.
+//! The vault token is read from `VAULT_MCP_TOKEN` and forwarded as
+//! `X-Vault-Token` on every outbound backend request. `VAULT_TOKEN` and
+//! `WSLVAULT_TOKEN` are deliberately not used: they usually hold the
+//! developer's own (often admin) credential, which must not pass to an agent
+//! unless someone chose to give it one.
 //!
 //! Either way the token is the caller's only identity: no tenant, principal or
 //! policy header is ever sent to a backend, so a tool argument or an inbound
@@ -48,7 +50,7 @@ use axum::{
     Router,
 };
 use serde::Serialize;
-use tracing::{debug, error, info};
+use tracing::{debug, error, info, warn};
 use tracing_subscriber::{fmt, prelude::*, EnvFilter};
 
 /// Shared application state for all MCP tool handlers.
@@ -332,13 +334,21 @@ async fn main() -> anyhow::Result<()> {
             // In stdio mode the vault token is read from the environment and
             // forwarded as X-Vault-Token by the tool handlers. No
             // transport-level auth middleware is applied.
-            let token = ["VAULT_MCP_TOKEN", "VAULT_TOKEN", "WSLVAULT_TOKEN"]
-                .iter()
-                .find_map(|k| std::env::var(k).ok().filter(|s| !s.is_empty()));
+            let token = std::env::var("VAULT_MCP_TOKEN")
+                .ok()
+                .filter(|s| !s.is_empty());
             if token.is_none() {
-                error!(
-                    "VAULT_MCP_TOKEN / VAULT_TOKEN / WSLVAULT_TOKEN not set — backend calls will lack credentials"
-                );
+                error!("VAULT_MCP_TOKEN not set — backend calls will lack credentials");
+                // These usually hold the developer's own credential: say why
+                // they were skipped rather than leave it a mystery.
+                for k in ["VAULT_TOKEN", "WSLVAULT_TOKEN"] {
+                    if std::env::var(k).is_ok_and(|s| !s.is_empty()) {
+                        warn!(
+                            "{k} is set but deliberately not used: give the agent its own \
+                             token in VAULT_MCP_TOKEN"
+                        );
+                    }
+                }
             } else {
                 info!("stdio transport: vault token loaded from environment");
             }
