@@ -138,60 +138,6 @@ fn describe(status: &tonic::Status) -> CryptoError {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Sealed and unreachable are "try later" (503 at issuance); a refusal of
-    /// the request itself is not.
-    #[test]
-    fn only_unavailability_is_unavailable() {
-        let sealed = describe(&tonic::Status::unavailable("vault is sealed"));
-        assert!(sealed.unavailable);
-        assert!(sealed.to_string().contains("unseal"));
-        assert!(describe(&tonic::Status::unavailable("tcp connect error")).unavailable);
-        assert!(describe(&tonic::Status::deadline_exceeded("deadline exceeded")).unavailable);
-        for refused in [
-            tonic::Status::internal("decryption operation failed"),
-            tonic::Status::not_found("key not found"),
-            tonic::Status::unauthenticated("internal service credential required"),
-        ] {
-            assert!(!describe(&refused).unavailable, "{refused:?}");
-        }
-    }
-
-    /// A crypto-service that accepts the connection and never answers fails
-    /// the call as unavailable (503) within [`CALL_TIMEOUT`], rather than
-    /// stalling the login.
-    #[tokio::test]
-    async fn a_hung_crypto_service_is_unavailable_within_the_call_timeout() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let endpoint = format!("http://{}", listener.local_addr().unwrap());
-        tokio::spawn(async move {
-            let mut held = Vec::new();
-            while let Ok((socket, _)) = listener.accept().await {
-                held.push(socket);
-            }
-        });
-
-        let client = CryptoClient::new(&endpoint);
-        let bound = CALL_TIMEOUT + Duration::from_secs(2);
-        let started = std::time::Instant::now();
-        let (unwrap, wrap) = tokio::join!(
-            tokio::time::timeout(bound, client.unwrap("t".into(), "d:AA==", vec![])),
-            tokio::time::timeout(bound, client.wrap("t".into(), b"k", vec![])),
-        );
-        let unwrap = unwrap.expect("unwrap must give up within the call timeout");
-        assert!(unwrap.unwrap_err().unavailable);
-        let wrap = wrap.expect("wrap must give up within the call timeout");
-        assert!(wrap.unwrap_err().unavailable);
-        assert!(
-            started.elapsed() >= CALL_TIMEOUT,
-            "it waited for the timeout"
-        );
-    }
-}
-
 /// A crypto-service for tests, on a local port. Its "ciphertext" carries the
 /// tenant and the AAD, and decrypt refuses any other, as AES-GCM would.
 #[cfg(test)]
@@ -270,4 +216,58 @@ pub(crate) async fn fake() -> CryptoClient {
             .serve_with_incoming(incoming),
     );
     CryptoClient::new(&format!("http://{addr}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Sealed and unreachable are "try later" (503 at issuance); a refusal of
+    /// the request itself is not.
+    #[test]
+    fn only_unavailability_is_unavailable() {
+        let sealed = describe(&tonic::Status::unavailable("vault is sealed"));
+        assert!(sealed.unavailable);
+        assert!(sealed.to_string().contains("unseal"));
+        assert!(describe(&tonic::Status::unavailable("tcp connect error")).unavailable);
+        assert!(describe(&tonic::Status::deadline_exceeded("deadline exceeded")).unavailable);
+        for refused in [
+            tonic::Status::internal("decryption operation failed"),
+            tonic::Status::not_found("key not found"),
+            tonic::Status::unauthenticated("internal service credential required"),
+        ] {
+            assert!(!describe(&refused).unavailable, "{refused:?}");
+        }
+    }
+
+    /// A crypto-service that accepts the connection and never answers fails
+    /// the call as unavailable (503) within [`CALL_TIMEOUT`], rather than
+    /// stalling the login.
+    #[tokio::test]
+    async fn a_hung_crypto_service_is_unavailable_within_the_call_timeout() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((socket, _)) = listener.accept().await {
+                held.push(socket);
+            }
+        });
+
+        let client = CryptoClient::new(&endpoint);
+        let bound = CALL_TIMEOUT + Duration::from_secs(2);
+        let started = std::time::Instant::now();
+        let (unwrap, wrap) = tokio::join!(
+            tokio::time::timeout(bound, client.unwrap("t".into(), "d:AA==", vec![])),
+            tokio::time::timeout(bound, client.wrap("t".into(), b"k", vec![])),
+        );
+        let unwrap = unwrap.expect("unwrap must give up within the call timeout");
+        assert!(unwrap.unwrap_err().unavailable);
+        let wrap = wrap.expect("wrap must give up within the call timeout");
+        assert!(wrap.unwrap_err().unavailable);
+        assert!(
+            started.elapsed() >= CALL_TIMEOUT,
+            "it waited for the timeout"
+        );
+    }
 }
