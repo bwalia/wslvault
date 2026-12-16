@@ -398,7 +398,7 @@ async fn read(
         .into_response()
 }
 
-/// `POST /v1/kv/data/*path` — KV v2 write.
+/// `POST|PUT /v1/kv/data/*path` — KV v2 write.
 #[instrument(skip(state, headers, body), fields(path, tenant_id))]
 async fn write(
     State(state): State<AppState>,
@@ -670,7 +670,12 @@ async fn sys_health() -> Response {
 /// Router for the Vault-compatible surface, merged into the main app router.
 pub fn routes() -> Router<AppState> {
     Router::new()
-        .route("/v1/kv/data/*path", get(read).post(write))
+        // Vault's KV v2 writes with POST or PUT, and the HashiCorp Go client's
+        // `Logical().Write("kv/data/…")` sends PUT. That alone does not make
+        // `vault kv put` or ESO's PushSecret work: the CLI probes
+        // `sys/internal/ui/mounts/kv` and, on 404, falls back to KV v1 paths;
+        // PushSecret writes `kv/metadata/…` first. Neither is served.
+        .route("/v1/kv/data/*path", get(read).post(write).put(write))
         .route("/v1/auth/token/lookup-self", get(lookup_self))
         // Vault accepts POST and PUT here; the HashiCorp Go client — and so
         // the External Secrets Operator — sends PUT (`RevokeSelfWithContext`).

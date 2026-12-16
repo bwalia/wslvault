@@ -658,6 +658,7 @@ async fn main() -> Result<(), anyhow::Error> {
         Ok(json) if !json.is_empty() => {
             match serde_json::from_str::<auth_methods::kubernetes::KubernetesConfig>(&json) {
                 Ok(k8s_config) => {
+                    let roles = k8s_config.roles.len();
                     match auth_methods::kubernetes::KubernetesManager::new(k8s_config) {
                         Ok(manager) => {
                             let state = auth_methods::kubernetes::KubernetesState {
@@ -665,7 +666,12 @@ async fn main() -> Result<(), anyhow::Error> {
                                 token_manager: token_manager_for_auth_methods.clone(),
                                 signing_keys: signing_keys.clone(),
                             };
-                            info!("Kubernetes service-account authentication enabled");
+                            if roles == 0 {
+                                // Each skipped role was logged when it was loaded.
+                                error!("VAULT_K8S_CONFIG holds no valid role; every Kubernetes login is refused");
+                            } else {
+                                info!(roles, "Kubernetes service-account authentication enabled");
+                            }
                             Some(auth_methods::kubernetes::router(state))
                         }
                         Err(e) => {
