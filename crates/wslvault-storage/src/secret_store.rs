@@ -747,9 +747,9 @@ mod tests {
             url,
             ..Default::default()
         };
-        let Ok(pool) = crate::pool::DbPool::connect(&config).await else {
-            return;
-        };
+        let pool = crate::pool::DbPool::connect(&config)
+            .await
+            .expect("connect to DATABASE_URL");
         let tenant = Uuid::now_v7();
         sqlx::query(
             "INSERT INTO system.tenants
