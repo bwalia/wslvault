@@ -155,10 +155,10 @@ impl PgSecretBackend {
 /// The version stubs `get_metadata` returns, in ascending order:
 /// `current_version_number()` scans in reverse and takes the first live hit.
 ///
-/// A pending version is a rotation's candidate, not a version of the secret
-/// (an expired one is kept, deleted). Listed, it became `current_version`, and
-/// a CAS write sending that number was refused for as long as the rotation
-/// lasted, and after: the CAS check runs before an expired rotation is settled.
+/// A pending version is a rotation's candidate, not a version of the secret.
+/// Listed, it became `current_version`, and a CAS write sending that number was
+/// refused for as long as the rotation lasted, and after: the CAS check runs
+/// before an expired rotation is settled.
 fn metadata_stubs(history: Vec<wslvault_core::types::secret::VersionMeta>) -> Vec<VersionEntry> {
     let mut versions: Vec<VersionEntry> = history
         .into_iter()

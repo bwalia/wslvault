@@ -217,14 +217,9 @@ fn vault_err_to_response(err: VaultError) -> Response {
         code: err.code(),
         message: err.to_string(),
     });
-    // So a client can confirm the rotation, or retry once it expires.
-    if let VaultError::RotationPending {
-        rotation_id,
-        expires_at,
-        ..
-    } = &err
-    {
-        body["rotation_id"] = rotation_id.as_str().into();
+    // When a blocked writer can retry. Not the rotation's id: confirm needs
+    // only that and write access.
+    if let VaultError::RotationPending { expires_at, .. } = &err {
         body["expires_at"] = expires_at.to_rfc3339().into();
     }
     (status, Json(body)).into_response()
@@ -689,7 +684,7 @@ pub async fn get_secret(
         (status = 200, description = "Secret version written", body = PutSecretResponseBody),
         (status = 400, description = "Missing or invalid header, or invalid base64 data"),
         (status = 403, description = "Authorization denied by policy-engine"),
-        (status = 409, description = "CAS version mismatch, or a rotation of the secret is pending (`rotation_id` and `expires_at` in the body)"),
+        (status = 409, description = "CAS version mismatch, or a rotation of the secret is pending (`expires_at` in the body)"),
         (status = 503, description = "Crypto-service or policy-engine unavailable"),
     ),
     tag = "secrets"
@@ -2430,7 +2425,7 @@ mod label_tests {
     }
 
     #[tokio::test]
-    async fn a_pending_rotation_is_named_in_the_409() {
+    async fn a_pending_rotation_s_expiry_is_in_the_409() {
         async fn body(err: super::VaultError) -> (u16, serde_json::Value) {
             let resp = super::vault_err_to_response(err);
             let status = resp.status().as_u16();
@@ -2444,15 +2439,14 @@ mod label_tests {
             .with_timezone(&chrono::Utc);
         let (status, json) = body(super::VaultError::RotationPending {
             path: "app/db".into(),
-            rotation_id: "r-1".into(),
             expires_at,
         })
         .await;
         assert_eq!(status, 409);
         assert_eq!(json["code"], "conflict");
-        assert_eq!(json["rotation_id"], "r-1");
         assert_eq!(json["expires_at"], "2026-12-17T10:00:00+00:00");
-        assert!(json["message"].as_str().unwrap().contains("r-1"), "{json}");
+        let keys: Vec<_> = json.as_object().unwrap().keys().cloned().collect();
+        assert_eq!(keys, ["code", "expires_at", "message"]);
 
         // Every other error keeps exactly the shape clients parse.
         let (_, json) = body(super::VaultError::CasConflict {

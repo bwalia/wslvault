@@ -52,14 +52,14 @@ pub enum VaultError {
 
     /// A write, rollback or new rotation of a secret while a rotation of it is
     /// still pending: confirm that one, or wait for it to expire.
+    /// Carries no rotation id: confirm needs only that id and write access.
     #[error(
-        "conflict: rotation {rotation_id} of secret {path} is pending until {}: \
+        "conflict: a rotation of secret {path} is pending until {}: \
          confirm it or wait for it to expire",
         expires_at.to_rfc3339()
     )]
     RotationPending {
         path: String,
-        rotation_id: String,
         expires_at: chrono::DateTime<chrono::Utc>,
     },
 

@@ -137,8 +137,9 @@ pub async fn get_secret_metadata(
 /// pending. Returns 0 when no live version remains.
 ///
 /// Pending is a rotation's unconfirmed value (version `current_version + 1`):
-/// a plain read must not serve it before the rotation is confirmed, and 047
-/// removes it if the rotation expires. A read naming its version still gets it.
+/// a plain read must not serve it before the rotation is confirmed. A read
+/// naming its version still gets it until the rotation expires, when 047
+/// discards it.
 ///
 /// This exists because `shared.secrets.current_version` is a *write* pointer:
 /// `vault_upsert_secret` advances it, but `vault_soft_delete_versions` does not
@@ -582,14 +583,13 @@ pub async fn rollback_secret(
 }
 
 /// The write, rollback or new rotation was refused because a rotation of the
-/// secret is still pending: SQLSTATE 55000 with a DETAIL of `{"rotation_id",
-/// "expires_at"}`, raised by `shared.vault_settle_rotations` (migration 047).
+/// secret is still pending: SQLSTATE 55000 with a DETAIL of `{"expires_at"}`,
+/// raised by `shared.vault_settle_rotations` (migration 047).
 /// A write used to fail as a duplicate-key database error. Anything else is
 /// left to the caller's mapping.
 fn rotation_pending(e: &sqlx::Error, path: &str) -> Option<VaultError> {
     #[derive(serde::Deserialize)]
     struct Detail {
-        rotation_id: String,
         expires_at: String,
     }
     let db = e
@@ -601,7 +601,6 @@ fn rotation_pending(e: &sqlx::Error, path: &str) -> Option<VaultError> {
     let detail: Detail = serde_json::from_str(db.detail()?).ok()?;
     Some(VaultError::RotationPending {
         path: path.to_string(),
-        rotation_id: detail.rotation_id,
         expires_at: chrono::DateTime::parse_from_rfc3339(&detail.expires_at)
             .ok()?
             .with_timezone(&chrono::Utc),
@@ -754,10 +753,11 @@ mod tests {
 
     /// A rotation nobody confirms blocks the secret only until it expires
     /// (migration 047): while it is live a write, rollback or new rotation is a
-    /// 409 naming it, not a duplicate-key error; once it has expired the next
-    /// write settles it, keeps its value as a deleted version and lands past
-    /// it, and a new rotation can start. A write also keeps the secret's grace
-    /// period.
+    /// 409 saying when it expires, not a duplicate-key error; once it has
+    /// expired the next write settles it, discards its candidate and takes its
+    /// number, and a new rotation can start. Rotations a hand fix left behind
+    /// are expired, never confirmed, and settling never removes a version that
+    /// is not pending. A write also keeps the secret's grace period.
     #[tokio::test]
     async fn an_unconfirmed_rotation_blocks_writes_only_until_it_expires() {
         let Ok(url) = std::env::var("DATABASE_URL") else {
@@ -876,22 +876,16 @@ mod tests {
         assert_eq!(sql(&pool, &tid, grace).await, "120");
 
         // A live rotation refuses writes, rollbacks and a second rotation,
-        // naming itself and when it expires. A plain read still serves the
-        // confirmed value; naming the pending version reads it.
-        let (rotation, pending) = rotate(&pool, &tid, None).await.unwrap();
-        assert_eq!(pending, 3);
+        // saying when it expires (not its id, which with write access is
+        // enough to confirm it). A plain read still serves the confirmed
+        // value; naming the pending version reads it.
+        assert_eq!(rotate(&pool, &tid, None).await.unwrap().1, 3);
         assert_eq!(read(&pool, &tid, None).await, (2, "ciphertext".into()));
         assert_eq!(read(&pool, &tid, Some(3)).await, (3, "next".into()));
         let refused_by_it = |err: &VaultError| match err {
-            VaultError::RotationPending {
-                rotation_id,
-                expires_at,
-                ..
-            } => {
+            VaultError::RotationPending { expires_at, .. } => {
                 let left = *expires_at - chrono::Utc::now();
-                rotation_id == &rotation
-                    && left > chrono::Duration::hours(23)
-                    && left <= chrono::Duration::hours(24)
+                left > chrono::Duration::hours(23) && left <= chrono::Duration::hours(24)
             }
             _ => false,
         };
@@ -907,27 +901,17 @@ mod tests {
         let err = rotate(&pool, &tid, None).await.unwrap_err();
         assert!(refused_by_it(&err), "{err:?}");
 
-        // Expired: the next write settles it. The candidate is kept, deleted,
-        // under its number, and the write is numbered past it.
+        // Expired: the next write settles it, discards its candidate and takes
+        // the version it held, as every peer numbers it.
         assert_eq!(sql(&pool, &tid, expire).await, "x");
-        assert_eq!(write(&pool, &tid).await.unwrap(), 4);
+        assert_eq!(write(&pool, &tid).await.unwrap(), 3);
         let state = "SELECT r.status || '/' || s.rotation_status || '/' ||
                             (SELECT count(*) FROM shared.secret_versions v
-                             WHERE v.secret_id = s.id AND v.status = 'pending'
-                               AND v.deleted_at IS NOT NULL)
+                             WHERE v.secret_id = s.id AND v.status = 'pending')
                      FROM shared.secret_rotations r JOIN shared.secrets s ON s.id = r.secret_id
                      WHERE r.tenant_id = $1 ORDER BY r.created_at DESC LIMIT 1";
-        assert_eq!(sql(&pool, &tid, state).await, "expired/none/1");
-        assert_eq!(read(&pool, &tid, None).await, (4, "ciphertext".into()));
-        assert_eq!(read(&pool, &tid, Some(3)).await, (3, "next".into()));
-        // A rollback to it makes it current.
-        let mut scope = pool.begin_tenant(&tid).await.unwrap();
-        let restored = rollback_secret(scope.conn(), &tid, path, 3, "test")
-            .await
-            .unwrap();
-        scope.commit().await.unwrap();
-        assert_eq!(restored, 5);
-        assert_eq!(read(&pool, &tid, None).await, (5, "next".into()));
+        assert_eq!(sql(&pool, &tid, state).await, "expired/none/0");
+        assert_eq!(read(&pool, &tid, None).await, (3, "ciphertext".into()));
 
         // A rotation can start again after one expired, settle on its own
         // expiry, and still be confirmed normally. Its window is clamped to a
@@ -935,20 +919,109 @@ mod tests {
         let window = "SELECT round(extract(epoch FROM expires_at - created_at))::text
                       FROM shared.secret_rotations
                       WHERE tenant_id = $1 AND status = 'pending_activation'";
-        assert_eq!(rotate(&pool, &tid, Some(1)).await.unwrap().1, 6);
+        assert_eq!(rotate(&pool, &tid, Some(1)).await.unwrap().1, 4);
         assert_eq!(sql(&pool, &tid, window).await, "60");
         assert_eq!(sql(&pool, &tid, expire).await, "x");
         let (rotation, pending) = rotate(&pool, &tid, Some(i32::MAX)).await.unwrap();
-        assert_eq!(pending, 7);
+        assert_eq!(pending, 4);
         assert_eq!(sql(&pool, &tid, window).await, "604800");
-        let mut scope = pool.begin_tenant(&tid).await.unwrap();
-        let (old, new, _) = confirm_rotation(scope.conn(), &tid, path, &rotation, "test")
+        let confirm = |rotation: String| {
+            let pool = pool.clone();
+            let tid = tid.clone();
+            async move {
+                let mut scope = pool.begin_tenant(&tid).await.unwrap();
+                let r =
+                    confirm_rotation(scope.conn(), &tid, "app/rotated", &rotation, "test").await?;
+                scope.commit().await.unwrap();
+                Ok::<_, VaultError>(r)
+            }
+        };
+        let (old, new, _) = confirm(rotation).await.unwrap();
+        assert_eq!((old, new), (3, 4));
+        assert_eq!(read(&pool, &tid, None).await, (4, "next".into()));
+        assert_eq!(write(&pool, &tid).await.unwrap(), 5);
+        assert_eq!(sql(&pool, &tid, grace).await, "120");
+
+        // A hand fix on 046 removed a rotation's candidate and let writes
+        // through: version 6 is now a real value and 7 is current, but the
+        // rotation is still pending. Confirming it would move current_version
+        // back to 6, so it is refused, and the next write expires it.
+        let (stale, pending) = rotate(&pool, &tid, None).await.unwrap();
+        assert_eq!(pending, 6);
+        let hand_fix = "WITH s AS (SELECT id FROM shared.secrets WHERE tenant_id = $1),
+                 six AS (UPDATE shared.secret_versions v SET status = 'active', ciphertext = 'six'
+                         FROM s WHERE v.secret_id = s.id AND v.version = 6
+                         RETURNING v.secret_id),
+                 seven AS (INSERT INTO shared.secret_versions
+                               (secret_id, version, ciphertext, dek_id, status)
+                           SELECT secret_id, 7, 'seven', 'dek', 'active' FROM six
+                           RETURNING secret_id)
+             UPDATE shared.secrets SET current_version = 7 FROM seven
+             WHERE shared.secrets.id = seven.secret_id RETURNING 'x'";
+        assert_eq!(sql(&pool, &tid, hand_fix).await, "x");
+        let refused = confirm(stale).await;
+        assert!(refused.is_err(), "{refused:?}");
+        assert_eq!(write(&pool, &tid).await.unwrap(), 8);
+        assert_eq!(sql(&pool, &tid, state).await, "expired/none/0");
+        assert_eq!(read(&pool, &tid, Some(6)).await, (6, "six".into()));
+
+        // A hand fix that activated the candidate but left current_version
+        // below it: settling expires the rotation but never removes a version
+        // that is not pending. The write fails on the duplicate, for a human,
+        // rather than delete a value someone meant to keep.
+        assert_eq!(rotate(&pool, &tid, None).await.unwrap().1, 9);
+        let activate = "UPDATE shared.secret_versions v SET status = 'active', ciphertext = 'nine'
+                        FROM shared.secrets s
+                        WHERE s.tenant_id = $1 AND v.secret_id = s.id AND v.version = 9
+                        RETURNING 'x'";
+        assert_eq!(sql(&pool, &tid, activate).await, "x");
+        let err = write(&pool, &tid).await.unwrap_err();
+        assert!(matches!(err, VaultError::Database { .. }), "{err:?}");
+        assert_eq!(read(&pool, &tid, Some(9)).await, (9, "nine".into()));
+        let finish = "UPDATE shared.secrets SET current_version = 9 WHERE tenant_id = $1
+                      RETURNING 'x'";
+        assert_eq!(sql(&pool, &tid, finish).await, "x");
+        assert_eq!(write(&pool, &tid).await.unwrap(), 10);
+        assert_eq!(read(&pool, &tid, Some(9)).await, (9, "nine".into()));
+
+        // Settling skips a rotation that another transaction holds, as confirm
+        // does, rather than wait on it: confirm locks the rotation before the
+        // secret, so waiting could deadlock. It counts as pending meanwhile.
+        assert_eq!(rotate(&pool, &tid, None).await.unwrap().1, 11);
+        assert_eq!(sql(&pool, &tid, expire).await, "x");
+        let mut confirming = pool.begin_tenant(&tid).await.unwrap();
+        sqlx::query(
+            "SELECT 1 FROM shared.secret_rotations
+             WHERE tenant_id = $1 AND status = 'pending_activation' FOR UPDATE",
+        )
+        .bind(tenant)
+        .execute(confirming.conn())
+        .await
+        .unwrap();
+        let mut writing = pool.begin_tenant(&tid).await.unwrap();
+        sqlx::query("SET LOCAL lock_timeout = '3s'")
+            .execute(writing.conn())
             .await
             .unwrap();
-        scope.commit().await.unwrap();
-        assert_eq!((old, new), (5, 7));
-        assert_eq!(read(&pool, &tid, None).await, (7, "next".into()));
-        assert_eq!(write(&pool, &tid).await.unwrap(), 8);
-        assert_eq!(sql(&pool, &tid, grace).await, "120");
+        let err = upsert_secret_version(
+            writing.conn(),
+            &tid,
+            path,
+            &SecretEngine::KvV2,
+            "ciphertext",
+            "dek",
+            None,
+            10,
+            false,
+            &HashMap::new(),
+            None,
+            None,
+        )
+        .await
+        .unwrap_err();
+        drop(writing);
+        drop(confirming);
+        assert!(matches!(err, VaultError::RotationPending { .. }), "{err:?}");
+        assert_eq!(write(&pool, &tid).await.unwrap(), 11);
     }
 }
