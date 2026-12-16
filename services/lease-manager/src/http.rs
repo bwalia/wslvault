@@ -320,7 +320,7 @@ pub fn router(store: Arc<dyn LeaseStoreBackend>, identity: Option<IdentityClient
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::LeaseState;
+    use crate::store::{Down, LeaseState};
     use wslvault_core::types::lease::LeaseTarget;
 
     fn identity(principal: &str, policies: &[&str], superuser: bool) -> Identity {
@@ -444,7 +444,11 @@ mod tests {
             path: "db/creds".into(),
             role: "ro".into(),
         });
-        for r in [&mine, &mine_revoked, &theirs, &dynamic] {
+        // Alice's name in another tenant: principal ids are unique only
+        // within a tenant (a Kubernetes subject is "namespace:sa").
+        let mut other_tenant = lease(token("alice"));
+        other_tenant.tenant_id = "u".into();
+        for r in [&mine, &mine_revoked, &theirs, &dynamic, &other_tenant] {
             store.insert_lease(r.clone()).await.unwrap();
         }
         let router = router(store, None);
@@ -509,37 +513,18 @@ mod tests {
             as_(ops, "POST", revoke(&dynamic)).await.0,
             StatusCode::NO_CONTENT
         );
-    }
 
-    /// A store that is down.
-    struct Down;
-
-    #[async_trait::async_trait]
-    impl LeaseStoreBackend for Down {
-        async fn insert_lease(&self, _: LeaseRecord) -> Result<LeaseId, StoreError> {
-            Err(StoreError::Unavailable("down".into()))
-        }
-        async fn get_lease(&self, _: &LeaseId) -> Result<Option<LeaseRecord>, StoreError> {
-            Err(StoreError::Unavailable("down".into()))
-        }
-        async fn renew_lease(&self, _: &LeaseId, _: i64) -> Result<LeaseRecord, StoreError> {
-            Err(StoreError::Unavailable("down".into()))
-        }
-        async fn revoke_lease(&self, _: &LeaseId) -> Result<(), StoreError> {
-            Err(StoreError::Unavailable("down".into()))
-        }
-        async fn list_leases(
-            &self,
-            _: &str,
-            _: Option<&str>,
-        ) -> Result<Vec<LeaseRecord>, StoreError> {
-            Err(StoreError::Unavailable("down".into()))
-        }
-        async fn list_stale_active_leases(&self) -> Result<Vec<LeaseRecord>, StoreError> {
-            Err(StoreError::Unavailable("down".into()))
-        }
-        async fn mark_expired(&self, _: &LeaseId) -> Result<(), StoreError> {
-            Err(StoreError::Unavailable("down".into()))
+        // Another tenant's lease is 404 to every caller here, administrators too.
+        for who in [alice, ops] {
+            for (method, suffix) in [("GET", ""), ("POST", "/renew"), ("POST", "/revoke")] {
+                let uri = format!("/v1/leases/{}{suffix}", other_tenant.id);
+                assert_eq!(
+                    as_(who, method, uri).await.0,
+                    StatusCode::NOT_FOUND,
+                    "{} {method} {suffix}",
+                    who.0
+                );
+            }
         }
     }
 
@@ -547,7 +532,7 @@ mod tests {
     /// revoke as "already gone".
     #[tokio::test]
     async fn an_outage_is_503() {
-        let router = router(Arc::new(Down), None);
+        let down = router(Arc::new(Down(None)), None);
         let id = LeaseId::new();
         for (method, uri) in [
             ("GET", "/v1/leases".to_string()),
@@ -555,8 +540,24 @@ mod tests {
             ("POST", format!("/v1/leases/{id}/renew")),
             ("POST", format!("/v1/leases/{id}/revoke")),
         ] {
-            let (status, _) = call(&router, method, &uri, "alice", "default").await;
+            let (status, _) = call(&down, method, &uri, "alice", "default").await;
             assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{method} {uri}");
+        }
+
+        // The read succeeds and the write fails: still 503, not "already gone".
+        let dynamic = lease(LeaseTarget::DynamicSecret {
+            path: "db/creds".into(),
+            role: "ro".into(),
+        });
+        let id = dynamic.id.to_string();
+        let half_down = router(Arc::new(Down(Some(dynamic))), None);
+        let admin = auth::admin_policy_name();
+        for uri in [
+            format!("/v1/leases/{id}/renew"),
+            format!("/v1/leases/{id}/revoke"),
+        ] {
+            let (status, _) = call(&half_down, "POST", &uri, "ops", &admin).await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{uri}");
         }
     }
 }

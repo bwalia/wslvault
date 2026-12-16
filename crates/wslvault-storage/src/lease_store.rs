@@ -64,14 +64,17 @@ pub async fn create_lease(pool: &DbPool, lease: &Lease) -> Result<(), VaultError
 
 /// A failed query. Only what a retry can fix is an outage (`Database`): the
 /// connection, the pool, or a server-side error of a class that passes
-/// (connection, serialization or deadlock, resources, shutdown, I/O). Anything
-/// else, a constraint above all, fails the same way again (`Internal`).
+/// (connection, serialization or deadlock, resources, shutdown, I/O), or a
+/// write refused by a read-only server (25006: a standby or demoted primary
+/// mid-failover). Anything else, a constraint above all, fails the same way
+/// again (`Internal`).
 fn query_err(e: sqlx::Error) -> VaultError {
     let retry_may_pass = match &e {
         sqlx::Error::Database(db) => db.code().is_some_and(|c| {
-            ["08", "40", "53", "57", "58"]
-                .iter()
-                .any(|k| c.starts_with(k))
+            c == "25006"
+                || ["08", "40", "53", "57", "58"]
+                    .iter()
+                    .any(|k| c.starts_with(k))
         }),
         sqlx::Error::Io(_)
         | sqlx::Error::Tls(_)
@@ -256,6 +259,35 @@ mod tests {
         assert!(
             matches!(err, VaultError::LeaseNotFound { .. }),
             "got {err:?}"
+        );
+    }
+
+    /// A write refused by a read-only server (a standby mid-failover) is an
+    /// outage a retry can pass, not an internal error.
+    #[tokio::test]
+    async fn a_read_only_server_is_an_outage() {
+        let Ok(url) = std::env::var("DATABASE_URL") else {
+            return;
+        };
+        let config = wslvault_core::config::DatabaseConfig {
+            url,
+            ..Default::default()
+        };
+        let pool = crate::pool::DbPool::connect(&config)
+            .await
+            .expect("connect to DATABASE_URL");
+        let mut tx = pool.inner().begin().await.unwrap();
+        sqlx::query("SET TRANSACTION READ ONLY")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let err = sqlx::query("CREATE TEMP TABLE read_only_probe (x int)")
+            .execute(&mut *tx)
+            .await
+            .expect_err("a read-only transaction refuses writes");
+        assert!(
+            matches!(query_err(err), VaultError::Database { .. }),
+            "25006 must be retryable"
         );
     }
 }

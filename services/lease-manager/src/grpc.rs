@@ -472,6 +472,38 @@ mod tests {
         assert_eq!(err.code(), tonic::Code::NotFound);
     }
 
+    /// The read succeeds and the write fails: UNAVAILABLE, not "already gone".
+    #[tokio::test]
+    async fn a_failed_revoke_write_is_unavailable() {
+        let now = chrono::Utc::now();
+        let lease = LeaseRecord {
+            id: LeaseId::new(),
+            tenant_id: "t".into(),
+            target_type: "dynamic_secret".into(),
+            target_data: serde_json::to_string(
+                &wslvault_core::types::lease::LeaseTarget::DynamicSecret {
+                    path: "db/creds".into(),
+                    role: "ro".into(),
+                },
+            )
+            .unwrap(),
+            state: LeaseState::Active,
+            ttl_seconds: 60,
+            max_ttl_seconds: 60,
+            renewable: true,
+            issued_at: now,
+            expires_at: now + chrono::Duration::seconds(60),
+            revoked_at: None,
+        };
+        let id = lease.id.to_string();
+        let svc = LeaseServiceImpl::new(Arc::new(crate::store::Down(Some(lease))), None);
+        let err = svc
+            .revoke_lease(Request::new(RevokeLeaseRequest { lease_id: id }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Unavailable);
+    }
+
     /// Only a real miss is NOT_FOUND; a caller reads it as "already gone".
     #[test]
     fn store_errors_keep_their_meaning_over_grpc() {

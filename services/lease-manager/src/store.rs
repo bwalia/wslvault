@@ -371,6 +371,40 @@ impl LeaseStoreBackend for InMemoryLeaseStore {
 }
 
 #[cfg(test)]
+/// A store that is down for writes, and for reads too unless it holds a
+/// lease: `Down(Some(lease))` reads that lease, then fails the write.
+pub(crate) struct Down(pub(crate) Option<LeaseRecord>);
+
+#[cfg(test)]
+#[async_trait]
+impl LeaseStoreBackend for Down {
+    async fn insert_lease(&self, _: LeaseRecord) -> Result<LeaseId, StoreError> {
+        Err(StoreError::Unavailable("down".into()))
+    }
+    async fn get_lease(&self, _: &LeaseId) -> Result<Option<LeaseRecord>, StoreError> {
+        match &self.0 {
+            Some(lease) => Ok(Some(lease.clone())),
+            None => Err(StoreError::Unavailable("down".into())),
+        }
+    }
+    async fn renew_lease(&self, _: &LeaseId, _: i64) -> Result<LeaseRecord, StoreError> {
+        Err(StoreError::Unavailable("down".into()))
+    }
+    async fn revoke_lease(&self, _: &LeaseId) -> Result<(), StoreError> {
+        Err(StoreError::Unavailable("down".into()))
+    }
+    async fn list_leases(&self, _: &str, _: Option<&str>) -> Result<Vec<LeaseRecord>, StoreError> {
+        Err(StoreError::Unavailable("down".into()))
+    }
+    async fn list_stale_active_leases(&self) -> Result<Vec<LeaseRecord>, StoreError> {
+        Err(StoreError::Unavailable("down".into()))
+    }
+    async fn mark_expired(&self, _: &LeaseId) -> Result<(), StoreError> {
+        Err(StoreError::Unavailable("down".into()))
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
