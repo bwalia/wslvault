@@ -466,7 +466,7 @@ newest: a file numbered below one already applied (two branches that took
 {{- $files = append $files (base $path) }}
 {{- end }}
 {{- if not $files }}
-{{- fail "migrations.enabled is true but the chart has no files/migrations/*.sql" }}
+{{- fail "migrations.enabled is true but the chart has no files/migrations/[0-9]*.sql" }}
 {{- end }}
 initContainers:
   - name: wait-for-migrations
@@ -481,6 +481,7 @@ initContainers:
           # Errors and server warnings land in $out too, so the answer is
           # matched as a whole line: a warning on connect must not hide it.
           out=$(psql --no-psqlrc -tAc "SELECT 'missing ' || count(*)
+              || coalesce(': ' || string_agg(name, ' ' ORDER BY name), '')
             FROM unnest(string_to_array('$MIGRATIONS', ' ')) AS f(name)
             WHERE name NOT IN (SELECT filename FROM system.schema_migrations)" 2>&1)
           printf '%s\n' "$out" | grep -qx 'missing 0' && break

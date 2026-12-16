@@ -47,13 +47,13 @@ Consequences worth knowing:
     the deploy and stops promotion to region-b, although the rollout still
     finishes in the cluster.
   - A failed Job (6 retries) holds the rollout, and redeploying the same tag
-    does not re-run it: the Job keeps its name until its SQL changes. Fix the
-    cause, delete the Job, then redeploy:
-    `kubectl -n wslvault delete job -l app.kubernetes.io/name=migrations`.
+    does not re-run it: the Job keeps its name until its SQL or the region
+    roster changes. Fix the cause, delete the Job, then redeploy:
+    `kubectl -n <namespace> delete job -l app.kubernetes.io/name=migrations,app.kubernetes.io/instance=wslvault`.
   - After restoring the database to a point before the newest migration, a
     pod that restarts waits in the same way: delete the Job and redeploy.
-  - `kubectl -n wslvault logs <pod> -c wait-for-migrations` says what it is
-    waiting for.
+  - `kubectl -n <namespace> logs <pod> -c wait-for-migrations` says what it
+    is waiting for, such as the migrations still missing.
 
 Check what is running:
 
