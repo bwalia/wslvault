@@ -25,15 +25,22 @@ use crate::store::PolicyStoreBackend;
 use wslvault_core::error::VaultError;
 
 /// A store failure as a gRPC status. Never "not found": a missing row is
-/// `Ok(None)`, so an error here means the store could not answer.
+/// `Ok(None)`. UNAVAILABLE (retry) only for an outage; anything else is a bug
+/// or bad data a retry cannot fix, so INTERNAL.
 fn store_status(err: VaultError) -> Status {
     match err {
         VaultError::ValidationError { field, reason } => {
             Status::invalid_argument(format!("{field}: {reason}"))
         }
+        outage @ (VaultError::Database { .. }
+        | VaultError::Storage { .. }
+        | VaultError::ServiceUnavailable { .. }) => {
+            tracing::error!(error = %outage, "policy store error");
+            Status::unavailable("policy store unavailable")
+        }
         other => {
             tracing::error!(error = %other, "policy store error");
-            Status::unavailable("policy store unavailable")
+            Status::internal("policy store error")
         }
     }
 }
@@ -399,6 +406,28 @@ mod tests {
             Some(std::time::Instant::now() + std::time::Duration::from_secs(60));
         let decision = svc.authorize(ask()).await.unwrap().into_inner();
         assert!(!decision.allowed);
+    }
+
+    /// Only an outage is UNAVAILABLE: callers retry that, never a permanent error.
+    #[test]
+    fn only_an_outage_is_unavailable() {
+        let r = || "x".to_string();
+        assert_eq!(
+            store_status(VaultError::Database { reason: r() }).code(),
+            Code::Unavailable
+        );
+        assert_eq!(
+            store_status(VaultError::Internal { reason: r() }).code(),
+            Code::Internal
+        );
+        assert_eq!(
+            store_status(VaultError::ValidationError {
+                field: r(),
+                reason: r()
+            })
+            .code(),
+            Code::InvalidArgument
+        );
     }
 
     /// A read of an undecodable policy says so; a write never takes the flag.

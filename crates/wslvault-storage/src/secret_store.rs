@@ -555,8 +555,8 @@ pub async fn confirm_rotation(
     match owner {
         Some((owner_tenant,)) if owner_tenant == *tenant_id.as_uuid() => {}
         _ => {
-            return Err(VaultError::InvalidOperation {
-                reason: format!("rotation {rotation_id} not found or expired"),
+            return Err(VaultError::RotationNotFound {
+                rotation_id: rotation_id.to_string(),
             })
         }
     }
@@ -572,8 +572,8 @@ pub async fn confirm_rotation(
     .map_err(|e| {
         let msg = e.to_string();
         if msg.contains("not found or expired") {
-            VaultError::InvalidOperation {
-                reason: format!("rotation {rotation_id} not found or expired"),
+            VaultError::RotationNotFound {
+                rotation_id: rotation_id.to_string(),
             }
         } else {
             VaultError::Database { reason: msg }
@@ -1001,8 +1001,17 @@ mod tests {
              UPDATE shared.secrets SET current_version = 7 FROM seven
              WHERE shared.secrets.id = seven.secret_id RETURNING 'x'";
         assert_eq!(sql(&pool, &tid, hand_fix).await, "x");
-        let refused = confirm(stale).await;
-        assert!(refused.is_err(), "{refused:?}");
+        let refused = confirm(stale).await.unwrap_err();
+        assert!(
+            matches!(refused, VaultError::RotationNotFound { .. }),
+            "{refused:?}"
+        );
+        assert_eq!(refused.http_status(), 404);
+        // So is an id nobody holds; a malformed one is the caller's mistake.
+        let unknown = confirm(uuid::Uuid::now_v7().to_string()).await.unwrap_err();
+        assert_eq!(unknown.http_status(), 404, "{unknown:?}");
+        let malformed = confirm("not-a-uuid".into()).await.unwrap_err();
+        assert_eq!(malformed.http_status(), 400, "{malformed:?}");
         assert_eq!(write(&pool, &tid).await.unwrap(), 8);
         assert_eq!(sql(&pool, &tid, state).await, "expired/none/0");
         assert_eq!(read(&pool, &tid, Some(6)).await, (6, "six".into()));
