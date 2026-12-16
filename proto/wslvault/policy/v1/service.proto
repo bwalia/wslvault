@@ -26,6 +26,9 @@ message AuthorizeResponse {
 message PolicyDocument {
   string name = 1;
   repeated PolicyRule rules = 2;
+  // Set on reads when the stored document can't be decoded: rules then hold
+  // the deny-all enforced in its place, not what is stored. Ignored on writes.
+  bool unreadable = 3;
 }
 
 message PolicyRule {

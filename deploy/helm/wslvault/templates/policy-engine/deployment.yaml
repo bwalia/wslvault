@@ -93,9 +93,12 @@ spec:
             initialDelaySeconds: 10
             periodSeconds: 15
             failureThreshold: 3
+          # Not ready while the policy snapshot is stale (store unreadable for
+          # 6 compile intervals) or never compiled. Liveness stays on /health
+          # so a database outage does not restart the pods.
           readinessProbe:
             httpGet:
-              path: /health
+              path: /ready
               port: http
             initialDelaySeconds: 5
             periodSeconds: 10
