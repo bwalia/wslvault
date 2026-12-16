@@ -256,8 +256,9 @@ async fn audit(
     detail: &str,
     headers: &HeaderMap,
 ) {
+    // Set by `build_router`'s client-address layer, not by the caller.
     let client_ip = headers
-        .get("x-client-ip")
+        .get(wslvault_core::client_ip::CLIENT_IP_HEADER)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
 

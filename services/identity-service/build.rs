@@ -13,6 +13,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 // under the root KEK, and therefore under the seal.
                 "../../proto/wslvault/crypto/v1/service.proto",
                 "../../proto/wslvault/lease/v1/service.proto",
+                // Tenant erasure is recorded before it commits.
+                "../../proto/wslvault/audit/v1/service.proto",
             ],
             &["../../proto"],
         )?;

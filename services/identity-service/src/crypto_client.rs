@@ -10,6 +10,9 @@
 //! vault cannot unwrap a signing key, so it cannot mint tokens. That is correct
 //! behaviour, and it comes for free rather than needing a check of its own.
 
+use std::time::Duration;
+
+use tonic::Request;
 use tracing::warn;
 
 pub mod crypto_proto {
@@ -17,6 +20,11 @@ pub mod crypto_proto {
 }
 
 use crypto_proto::crypto_service_client::CryptoServiceClient;
+
+/// Longest a single call may take, as in transit-engine. The channel's connect
+/// timeout is 3 s; a crypto-service that accepted the connection and then hung
+/// would otherwise stall every login that needs it.
+const CALL_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Thin client over a shared, lazily-connected channel.
 #[derive(Clone)]
@@ -42,15 +50,17 @@ impl CryptoClient {
         tenant_id: String,
         plaintext: &[u8],
         aad: Vec<u8>,
-    ) -> Result<String, String> {
+    ) -> Result<String, CryptoError> {
         let mut client =
             CryptoServiceClient::new(wslvault_core::grpc_auth::authed(self.channel.clone()));
+        let mut req = Request::new(crypto_proto::EncryptRequest {
+            tenant_id,
+            plaintext: plaintext.to_vec(),
+            aad,
+        });
+        req.set_timeout(CALL_TIMEOUT);
         let resp = client
-            .encrypt(crypto_proto::EncryptRequest {
-                tenant_id,
-                plaintext: plaintext.to_vec(),
-                aad,
-            })
+            .encrypt(req)
             .await
             .map_err(|e| {
                 warn!(error = %e, "crypto-service wrap failed");
@@ -67,15 +77,17 @@ impl CryptoClient {
         tenant_id: String,
         wrapped: &str,
         aad: Vec<u8>,
-    ) -> Result<Vec<u8>, String> {
+    ) -> Result<Vec<u8>, CryptoError> {
         let mut client =
             CryptoServiceClient::new(wslvault_core::grpc_auth::authed(self.channel.clone()));
+        let mut req = Request::new(crypto_proto::DecryptRequest {
+            tenant_id,
+            ciphertext_b64: wrapped.to_string(),
+            aad,
+        });
+        req.set_timeout(CALL_TIMEOUT);
         let resp = client
-            .decrypt(crypto_proto::DecryptRequest {
-                tenant_id,
-                ciphertext_b64: wrapped.to_string(),
-                aad,
-            })
+            .decrypt(req)
             .await
             .map_err(|e| {
                 warn!(error = %e, "crypto-service unwrap failed");
@@ -87,15 +99,97 @@ impl CryptoClient {
     }
 }
 
+/// A failed call to the crypto-service.
+#[derive(Debug, thiserror::Error)]
+#[error("{message}")]
+pub struct CryptoError {
+    /// Sealed, unreachable or too slow (gRPC UNAVAILABLE, DEADLINE_EXCEEDED,
+    /// or [`CALL_TIMEOUT`] expiring here): the request was fine, and the same
+    /// call can succeed later.
+    pub unavailable: bool,
+    message: String,
+}
+
+impl From<CryptoError> for String {
+    fn from(e: CryptoError) -> Self {
+        e.message
+    }
+}
+
 /// Turn a transport failure into something an operator can act on.
 ///
 /// A sealed vault is the expected case here, not an error to bury: it means
 /// somebody needs to run `sys/unseal`, and saying so beats "transport error".
-fn describe(status: &tonic::Status) -> String {
-    if status.code() == tonic::Code::Unavailable && status.message().contains("sealed") {
-        return "vault is sealed: unseal it before issuing tokens".to_string();
+fn describe(status: &tonic::Status) -> CryptoError {
+    // tonic reports its own expiry of `CALL_TIMEOUT` as CANCELLED.
+    let unavailable = matches!(
+        status.code(),
+        tonic::Code::Unavailable | tonic::Code::DeadlineExceeded | tonic::Code::Cancelled
+    );
+    let message =
+        if status.code() == tonic::Code::Unavailable && status.message().contains("sealed") {
+            "vault is sealed: unseal it before issuing tokens".to_string()
+        } else {
+            format!("crypto-service: {}", status.message())
+        };
+    CryptoError {
+        unavailable,
+        message,
     }
-    format!("crypto-service: {}", status.message())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Sealed and unreachable are "try later" (503 at issuance); a refusal of
+    /// the request itself is not.
+    #[test]
+    fn only_unavailability_is_unavailable() {
+        let sealed = describe(&tonic::Status::unavailable("vault is sealed"));
+        assert!(sealed.unavailable);
+        assert!(sealed.to_string().contains("unseal"));
+        assert!(describe(&tonic::Status::unavailable("tcp connect error")).unavailable);
+        assert!(describe(&tonic::Status::deadline_exceeded("deadline exceeded")).unavailable);
+        for refused in [
+            tonic::Status::internal("decryption operation failed"),
+            tonic::Status::not_found("key not found"),
+            tonic::Status::unauthenticated("internal service credential required"),
+        ] {
+            assert!(!describe(&refused).unavailable, "{refused:?}");
+        }
+    }
+
+    /// A crypto-service that accepts the connection and never answers fails
+    /// the call as unavailable (503) within [`CALL_TIMEOUT`], rather than
+    /// stalling the login.
+    #[tokio::test]
+    async fn a_hung_crypto_service_is_unavailable_within_the_call_timeout() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((socket, _)) = listener.accept().await {
+                held.push(socket);
+            }
+        });
+
+        let client = CryptoClient::new(&endpoint);
+        let bound = CALL_TIMEOUT + Duration::from_secs(2);
+        let started = std::time::Instant::now();
+        let (unwrap, wrap) = tokio::join!(
+            tokio::time::timeout(bound, client.unwrap("t".into(), "d:AA==", vec![])),
+            tokio::time::timeout(bound, client.wrap("t".into(), b"k", vec![])),
+        );
+        let unwrap = unwrap.expect("unwrap must give up within the call timeout");
+        assert!(unwrap.unwrap_err().unavailable);
+        let wrap = wrap.expect("wrap must give up within the call timeout");
+        assert!(wrap.unwrap_err().unavailable);
+        assert!(
+            started.elapsed() >= CALL_TIMEOUT,
+            "it waited for the timeout"
+        );
+    }
 }
 
 /// A crypto-service for tests, on a local port. Its "ciphertext" carries the

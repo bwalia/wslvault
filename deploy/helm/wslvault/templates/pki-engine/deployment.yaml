@@ -79,6 +79,10 @@ spec:
                   optional: false
             - name: VAULT_JWKS_URL
               value: "http://{{ include "wslvault.componentFullname" (dict "component" "identity-service" "context" $) }}:8082/v1/identity/.well-known/jwks.json"
+            {{- with $.Values.identityService.adminPolicy }}
+            - name: VAULT_ADMIN_POLICY
+              value: {{ . | quote }}
+            {{- end }}
             # Every request is authorized here before it touches a CA.
             - name: POLICY_ENGINE_ENDPOINT
               value: {{ printf "http://%s:%s"

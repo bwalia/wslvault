@@ -108,14 +108,18 @@ services:
     environment:
       VAULT_INTERNAL_TOKEN: "dev-internal-token-change-in-production"
       DATABASE_URL: "postgres://wslvault:devpassword@postgres:5432/wslvault"
-      # Wraps transit key material in PostgreSQL; the PG backend refuses to start
-      # without it. Same dev-only value as crypto-service, as in Helm.
+      # crypto-service wraps transit key material; required with DATABASE_URL.
+      CRYPTO_SERVICE_ENDPOINT: "http://crypto-service:50051"
+      # Legacy (before migration 052): reads keys wrapped under the root key and
+      # moves them to crypto-service. Same dev-only value as crypto-service.
       VAULT_ROOT_KEY: "d3NsdmF1bHQtZGV2LXJvb3QtMzItYnl0ZXMta2V5ISE="  # base64("wslvault-dev-root-32-bytes-key!!" = 32 bytes)
       VAULT_LISTEN_ADDR: "0.0.0.0:8086"
       RUST_LOG: "info,transit_engine=debug"
     ports:
       - "127.0.0.1:18086:8086"
     depends_on:
+      crypto-service:
+        condition: service_started
       postgres:
         condition: service_healthy
 
@@ -175,6 +179,8 @@ services:
       context: .
       dockerfile: deploy/docker/mcp-server/Dockerfile
     environment:
+      # Its tool-call audit records go to audit-service over gRPC.
+      VAULT_INTERNAL_TOKEN: "dev-internal-token-change-in-production"
       VAULT_SECRET_ENGINE_ADDR: "http://secret-engine:8081"
       VAULT_LISTEN_ADDR: "0.0.0.0:8087"
       RUST_LOG: "info,mcp_server=debug"
@@ -237,6 +243,8 @@ services:
       context: .
       dockerfile: deploy/docker/region-health/Dockerfile
     environment:
+      # Its promote audit records go to audit-service over gRPC.
+      VAULT_INTERNAL_TOKEN: "dev-internal-token-change-in-production"
       DATABASE_URL: "postgres://wslvault:devpassword@postgres:5432/wslvault"
       REGION_ID: "local"
       REGION_HEALTH_LISTEN_ADDR: "0.0.0.0:8092"

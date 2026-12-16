@@ -23,7 +23,7 @@ Facts and line numbers are as of 2026-12-15. Check a line before acting on it.
   - `pool.rs`: `DbPool`.
 - `crates/wslvault-cluster`, `crates/wslvault-connectors`: replication and region support; sync connectors.
 - `proto/wslvault/<svc>/*.proto`: gRPC contracts.
-- `storage/postgres/init/NNN_*.sql`: migrations 001–050. **Mirror** in `deploy/helm/wslvault/files/migrations/`, and keep both identical. The only intended difference is `019_rls_enforce.sql.disabled`.
+- `storage/postgres/init/NNN_*.sql`: migrations 001–052. **Mirror** in `deploy/helm/wslvault/files/migrations/`, and keep both identical. The only intended difference is `019_rls_enforce.sql.disabled`.
 - `ui/apps/vault-ui`: Next 15, Tailwind v4, SWR.
 - `gateway/`: OpenResty (compose only).
 - `deploy/helm/wslvault`: the real deploy.
@@ -40,7 +40,7 @@ Facts and line numbers are as of 2026-12-15. Check a line before acting on it.
 | policy-engine | 8083 | 50053 | policy CRUD and `Authorize` |
 | lease-manager | 8084 | 50055 | leases, rotation sweep, version cleanup |
 | audit-service | 8085 | 50056 | HMAC-chained audit log; env var is `AUDIT_SIGNING_KEY` |
-| transit-engine | 8086 | – | encryption as a service; uses `VAULT_ROOT_KEY` directly |
+| transit-engine | 8086 | – | encryption as a service; crypto-service wraps its keys (052), so `CRYPTO_SERVICE_ENDPOINT` is required with a DB; `/ready` waits for crypto-service |
 | mcp-server | 8087 | – | |
 | pki-engine | 8088 | – | per-tenant CA; uses `PKI_ROOT_KEY`; every route asks policy-engine (`pki/ca`, `pki/roles/<name>`, `pki/issue/<role>`, `pki/sign/<role>`, `pki/revoke`, `pki/crl`) |
 | replication-agent | 8091 | – | |
@@ -119,6 +119,8 @@ Helm's `HTTP_PORT`/`GRPC_PORT` env vars are **ignored** by the binaries. Each bi
    - `validate_aud=false`.
    - Then the revocation list (`system.revoked_tokens`, SHA-256 of the token) is checked, fail-closed, **but only if** the service called `revocation_store::install_auth_revocation_checker`. Every service with a database installs it (region-health once its pool connects); a new service must too.
 
+**Audit client address** (secret-engine, transit-engine): `wslvault_core::client_ip::set_client_ip` overwrites `X-Client-Ip` with the TCP peer, or, when the peer is in `VAULT_TRUSTED_PROXIES` (addresses/CIDRs), with the right-most `X-Forwarded-For` entry that isn't. Serve with `into_make_service_with_connect_info::<SocketAddr>()` or the address is blank. Helm renders the var from `global.trustedProxyCidrs`, empty by default (trusts no proxy).
+
 ### Internal gRPC (`crates/wslvault-core/src/grpc_auth.rs`)
 
 - Every gRPC server wraps its service with `with_interceptor(.., grpc_auth::check)`. Every client wraps its channel with `grpc_auth::authed(channel)` (or uses `grpc_auth::connect`).
@@ -136,7 +138,7 @@ Helm's `HTTP_PORT`/`GRPC_PORT` env vars are **ignored** by the binaries. Each bi
   - JWT admins are pinned to their own tenant for key management.
 - **Superuser**:
   - Granted only by the signed `superuser` claim, which comes from the `is_superuser` column. A DB CHECK forces MFA on such keys.
-  - Only a superuser can mint a superuser key.
+  - Only a superuser can mint, rotate or revoke a superuser key.
   - It crosses tenants with the `X-Vault-Act-Tenant` header (`act_as_tenant`). The crossing is meant to be audited; secret-engine only `warn!`s it.
 - `GatewayAuth` (header `x-gateway-auth` vs `VAULT_GATEWAY_SECRET`) **does nothing when the env var is unset**, and it is unset in Helm. Do not count it as a security layer.
 
@@ -151,13 +153,14 @@ Helm's `HTTP_PORT`/`GRPC_PORT` env vars are **ignored** by the binaries. Each bi
 - `tenant_kind`: `project` or `production`.
 - `allowed_environments` ⊆ INT/TEST/ACC/PROD. Production tenants are PROD-only.
 - `default_environment`, `tags`.
-- Soft delete via `deleted_at`.
+- Soft delete via `deleted_at`; erasure via `erased_at`/`erased_by` (051), which keeps the row as a tombstone (id and slug, so the slug stays taken; `display_name` = slug, `tags` and `root_key_id` emptied).
 
 A new tenant gets a seeded `default` policy: `secret/**` read/write/list/delete and `transit/**` read/write/list. It does not grant `pki/**`: certificate issuance is granted deliberately.
 
 **Routes** (`services/identity-service/src/tenant_handlers.rs`, `invitations.rs`):
 - `POST/GET /v1/tenants` and `DELETE /v1/tenants/:id`: admin.
 - `GET /v1/tenants/:id`: admin, or a member for their own tenant.
+- `POST /v1/tenants/:id/erase` `{confirm: <slug>}`: a superuser by the signed claim on a Bearer token only (`X-Admin-Token` gets 401), on a soft-deleted tenant (409 otherwise, 422 on a wrong slug). One `begin_tenant` transaction, with a 5 s `lock_timeout` (503 `busy` with `Retry-After` when another transaction holds the tenant's rows), runs `system.erase_tenant`: it deletes every row the tenant owns in `system.erasable_tables()` (plus secret versions, SCIM, its dedicated schema), redacts its outbox events to `{tenant_id, redacted}`, drops its parked events, and emits one `tenant_erase`. Audit and revoked tokens are kept. The audit record (outcome `authorized`, with counts, in the tenant's own chain) is stored through audit-service before the commit; if that fails, nothing is erased (503). Re-running is idempotent and records again. A trigger on every erasable table refuses rows for an erased tenant. crypto-service drops an erased tenant's cached keys within 10 s. A new table holding tenant rows goes in `system.erasable_tables()` (a test fails until it does).
 - Invitations:
   - `POST/GET/DELETE /v1/tenants/:tid/invitations[/:id]`: admin.
   - `GET /v1/invitations/:token` and `POST /v1/invitations/:token/accept`: public.
@@ -205,9 +208,10 @@ Everything else uses the raw pool.
 - rotation sweep (×2)
 - version cleanup
 - `sys/init`'s check for any existing wrapped key
+- transit's startup sweep of keys wrapped only under `VAULT_ROOT_KEY` (`list_legacy_only_named_keys`)
 
 Also:
-- The `pki.*` schema has no RLS and no `wslvault_app` grants.
+- The `pki.*` schema has no RLS. `wslvault_app` has only SELECT, DELETE on it (051, for erasure).
 - Migration 029's grants never ran on existing installs.
 - Test harness: `.github/workflows/gitops-validate.yml`. It covers `shared.secrets` only.
 
@@ -226,7 +230,7 @@ Where the root key comes from:
 - Sealing drops the root key and every cached KEK and DEK. A sealed crypto-service answers gRPC with UNAVAILABLE.
 - `aws-kms` is behind a Cargo feature.
 
-transit and pki keep their own keys outside the seal.
+transit keys are wrapped by crypto-service (AAD `wslvault:transit-key:{tenant}:{name}:v{version}`, column `crypto_wrapped_key`). They are not fully under the seal yet: while transit still has `VAULT_ROOT_KEY` it also keeps and reads a legacy copy under the root key (see Known issues). pki keeps its own keys outside the seal.
 
 ## Rules for changes
 
@@ -300,7 +304,7 @@ CI builds 15 amd64 images to `ghcr.io/bwalia/wslvault-*` on `main`. Deploy and p
 
 | Stack | What it runs | Notes |
 |---|---|---|
-| `docker-compose.yml` | the full stack | Host ports: postgres 5433, crypto 18080, identity 18082 (gRPC 15054), lease 18084/15055, audit 18085/15056, transit 18086, pki 18088, replication 18091, region-health 18092, sync 18093, gateway 8088, prometheus 9090, grafana 3000. **Broken parts:** audit (wrong env name), transit (no `VAULT_ROOT_KEY`), identity and policy (no DB, no admin token). |
+| `docker-compose.yml` | the full stack | Host ports: postgres 5433, crypto 18080, identity 18082 (gRPC 15054), lease 18084/15055, audit 18085/15056, transit 18086, pki 18088, replication 18091, region-health 18092, sync 18093, gateway 8088, prometheus 9090, grafana 3000. **Broken parts:** audit (wrong env name), identity and policy (no DB, no admin token), transit (no `VAULT_JWKS_URL` or `VAULT_JWT_SECRET`, and identity without a DB issues only HS256 tokens, so transit rejects every token). |
 | `start.sh` | `wv-*` containers per `docs/operations/local-testing.md` | Postgres on 55432, UI on 3012. |
 | `start-dev.sh` | compose plus the host UI | UI on 3011. |
 
@@ -323,10 +327,11 @@ Ports 8088, 3011 and 6379 are often held by the user's **other** projects' conta
 
 - **Internal gRPC is open until `VAULT_INTERNAL_TOKEN` is set and enforced** (the runbook is in `deploy/gitops/README.md`). With it unset, crypto `Encrypt`/`Decrypt`, audit `EmitEvent` and lease `Get`/`Renew`/`Revoke` trust whoever can reach the port. NetworkPolicy exists only in Helm.
 - **lease gRPC `Get`/`Renew`/`Revoke` take no tenant id.** Any authenticated internal caller can act on any lease. Fixing it needs a proto change.
-- **MCP tool calls are not audited by mcp-server.** It POSTs each call's event to audit-service's HTTP `/v1/audit/events`, which serves only GET (events are taken over gRPC `EmitEvent`), so nothing lands; the Helm NetworkPolicy doesn't open that lane either. Calls that reach secret-engine or transit-engine are audited there; lease calls (`list_leases`, `revoke_lease`) leave no record.
 - **API key `path_prefixes` and `rate_limit_per_minute`** are stored but never enforced. There is no rate limiting outside the compose gateway, except the MFA lockout.
 - **HS256 is still accepted** (never for superuser or the platform-admin policy) under a secret every service holds. Retiring it is a deployment change: drop `VAULT_JWT_SECRET` from every service except identity once per-tenant signing keys are on.
 - **Helm boots crypto from `VAULT_ROOT_KEY`**, not the Shamir seal.
+- **transit-engine still gets `VAULT_ROOT_KEY`** (C11 residual). Its keys are wrapped by crypto-service since 052, but while the variable is set transit reads the legacy copies in `wrapped_key` and keeps writing them, so a compromised transit pod still yields the root key. Removing it is a separate, later change in which transit verifies each version (unwraps both copies, compares) before blanking its legacy copy, row by row. **Never blank `wrapped_key` by hand**: a crypto-service copy can exist and still not unwrap. 052's header has a progress query (versions still lacking a crypto-service copy); an empty result is not enough to blank anything.
+- **crypto `Decrypt` is an oracle for any holder of `VAULT_INTERNAL_TOKEN`.** It takes the tenant from the request, so any internal caller can unwrap any tenant's DEK-wrapped data, transit keys and signing keys included, given the blob and its AAD. Only the token and NetworkPolicy stand in front of it.
 - **`GatewayAuth` does nothing while `VAULT_GATEWAY_SECRET` is unset**, and it is unset in Helm.
 - **Audit**: truncating the tail of the chain is undetectable.
 - **Replication**:
@@ -334,6 +339,7 @@ Ports 8088, 3011 and 6379 are often held by the user's **other** projects' conta
   - Positions follow transaction start, not commit, so an event can arrive before one it depends on. An event that fails to apply is parked in `system.replication_parked`, together with every later event for the same entity (secret, policy, key, tenant, DEK), so one entity's events always apply in order. The first is retried with backoff (30 s × attempts, at most an hour). `vault_replication_parked_events` counts them. To give up on an event, delete its row.
   - A peer checks that it still holds the last event we read from it. If it doesn't (its database was restored, or it failed over and lost commits), replication from it halts: `halted_reason` is set in `system.region_sequences` and `vault_replication_peer_halted` is 1. To replay its outbox, delete its rows in `system.replication_parked`, then set `sequence` to 0 and `cursor_txid`, `cursor_seq`, `cursor_event_id` and `halted_reason` to NULL. After a logical restore (pg_dump), first run `UPDATE system.replication_events SET txid = '1'` on the restored database: its events keep the old cluster's transaction ids, and until then its producer refuses to serve (503).
   - One agent at a time works a peer's stream, under an advisory lock.
+  - Tenant erasure (051): a `tenant_erase` erases the tenant at the peer too (creating a tombstone if it never had it, named `<slug>-<its id>` if another tenant here holds the slug), without re-announcing it. It waits at most 5 s for a lock, then parks and is retried. After it, and for any redacted event, the applier skips the tenant's events. An agent from before 051 would skip a `tenant_erase` it does not know, so the producer holds its stream at the first one (400 "holding replication to peer X at a tenant erasure", `vault_replication_peer_held` 1) until it is rolled forward. Don't erase a tenant until every region runs 051. After any replication-agent was rolled back below 051 and forward again, run `SELECT system.reannounce_erasures()` in every region: the old agent drops a parked `tenant_erase` as applied, and an old origin serves one to old peers, which skip it. Re-applying is harmless. Parked erasures: `SELECT peer_region, event_id FROM system.replication_parked WHERE event->>'event_type' = 'tenant_erase'`. Restoring a backup taken before an erasure brings the tenant back: erase it again. An erasure reaches backups and WAL archives only when they expire.
   - Rolling back: a peer rolled back to before 044 replays from the frozen offset, through this agent's ordered applier. An agent rolled back to before 044 replicates nothing (once positions are in use, `sequence` holds `-(offset + 1)`, which the old agent is served nothing from) until it is rolled forward, which resumes from its position. Its old applier would otherwise replay every event since the upgrade and undo newer API key edits. Meanwhile the rolled-back agent logs "returned status 400 Bad Request" for an upgraded peer, which logs "this peer's agent predates 044 … roll it forward".
   - Secrets, policies and tenants are last-write-wins on `updated_at`, ordered by the time each event's payload carries: when the write took the row's lock at its origin (046), never earlier than the row's previous time. A replicated row keeps that time (`system.update_updated_at()` leaves rows alone when `app.replication_agent` is set). A secret's `updated_at` moves only when its current version changes, so rotation bookkeeping doesn't shadow a peer's write. secret-engine builds its events from the written row in the write's own transaction, including rollbacks and confirmed rotations. A re-delivered `secret_upsert` (same time and origin) is skipped rather than adding a version. A tenant deletion is never undone by a peer.
   - Tenants (048): every `tenant_update` carries `tenant_kind`, `allowed_environments`, `default_environment` and `tags`, last-write-wins with the row. An event without them (a peer before 048) leaves them alone. A set the table refuses is left out, logged, and the rest of the event applies. Copies made before 048 hold the defaults (a project tenant with INT/TEST/ACC), so a production tenant refuses PROD writes there, and a secret created there takes INT for good. So, as part of the rollout, as soon as every region runs 048, run `SELECT system.reannounce_tenants()` in each region; run it again after rolling an agent forward from before 048 (an old applier drops the fields). It writes live tenants whose settings are not the defaults again, unchanged, so they are sent with a new `updated_at` (a copy a peer applied before 046 can be newer than the original). Then check that `SELECT id, tenant_kind, allowed_environments, default_environment, tags FROM system.tenants WHERE deleted_at IS NULL ORDER BY id` gives the same rows in every region. Until it runs, an edit of such a copy (deleting the tenant) sends the defaults to the peer.

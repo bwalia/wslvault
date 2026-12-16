@@ -51,6 +51,16 @@ lazy_static::lazy_static! {
         &["peer_region"]
     ).expect("valid metric definition");
 
+    /// 1 while this region holds a peer's stream at a tenant erasure, because
+    /// that peer's agent predates 051 and would skip it.
+    pub static ref PEER_HELD: GaugeVec = GaugeVec::new(
+        Opts::new(
+            "vault_replication_peer_held",
+            "1 while a peer's stream is held at a tenant erasure until its agent is rolled forward"
+        ),
+        &["peer_region"]
+    ).expect("valid metric definition");
+
     /// How long the oldest committed outbox event has been held back from
     /// peers by an older transaction still running in this Postgres cluster.
     /// Peers see such a hold as "caught up", so this is where it shows.
@@ -66,7 +76,7 @@ lazy_static::lazy_static! {
 /// twice) are logged rather than panicking the service, so a metrics setup
 /// mistake never brings down the data path.
 pub fn register_metrics() {
-    let collectors: [(&str, Box<dyn prometheus::core::Collector>); 7] = [
+    let collectors: [(&str, Box<dyn prometheus::core::Collector>); 8] = [
         (
             "vault_replication_lag_ms",
             Box::new(REPLICATION_LAG_MS.clone()),
@@ -95,6 +105,7 @@ pub fn register_metrics() {
             "vault_replication_outbox_held_seconds",
             Box::new(OUTBOX_HELD_SECONDS.clone()),
         ),
+        ("vault_replication_peer_held", Box::new(PEER_HELD.clone())),
     ];
     for (name, collector) in collectors {
         if let Err(e) = REGISTRY.register(collector) {
@@ -149,6 +160,7 @@ mod tests {
             .inc();
         PARKED_EVENTS.with_label_values(&["region-b"]).set(1.0);
         PEER_HALTED.with_label_values(&["region-b"]).set(0.0);
+        PEER_HELD.with_label_values(&["region-b"]).set(0.0);
         OUTBOX_HELD_SECONDS.set(3.0);
 
         let mut buf = Vec::new();
@@ -165,6 +177,7 @@ mod tests {
             "vault_replication_parked_events",
             "vault_replication_peer_halted",
             "vault_replication_outbox_held_seconds",
+            "vault_replication_peer_held",
         ] {
             assert!(out.contains(name), "{name} missing from /metrics output");
         }

@@ -102,9 +102,11 @@ flowchart TB
    contains a dead credential.
 
 secret-engine and transit-engine also audit the operations an agent's calls
-perform, under the token's tenant and principal. `mcp-server`'s own
-per-tool-call event is not recorded yet: it is posted to `/v1/audit/events`,
-which audit-service serves only for GET.
+perform, under the token's tenant and principal. `mcp-server` records each
+tool call as well (`mcp.tool_call`, resource `mcp/<tool>`), through
+audit-service's gRPC `EmitEvent`: the same tenant and principal, the path, key
+or lease it named, and whether it succeeded. Secret values, plaintext and
+ciphertext stay out of the record.
 
 ---
 
