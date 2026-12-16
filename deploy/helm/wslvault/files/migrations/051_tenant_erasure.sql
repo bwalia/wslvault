@@ -32,7 +32,8 @@
 --     and a missing one halts it (044). tenant_erase events are kept whole.
 --     Tenant ids are matched in every spelling Uuid::parse_str accepts
 --     (hyphenated, simple, braced, urn:uuid:, any case): early emitters
---     (secret-engine's events, crypto-service's first dek_upsert) checked
+--     (secret-engine's events, crypto-service's first dek_upsert and its
+--     rotated DEKs' dek_upsert until 173d73a) checked
 --     the caller's string with it and then wrote it as given. Only a spelling
 --     of this tenant's id matches;
 --   - deletes the tenant's events parked here, matched the same way;

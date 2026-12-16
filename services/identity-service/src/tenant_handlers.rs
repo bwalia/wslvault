@@ -1718,6 +1718,10 @@ mod tests {
         let down = erase_router(store.clone(), admin.clone(), audit_down());
         let (status, json) = post_erase(&down, &gone.to_string(), &su, &confirm(gone)).await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{json}");
+        assert_eq!(
+            json["code"], "audit_unavailable",
+            "not `busy`: no retry hint"
+        );
         assert_eq!(secrets(gone).await, 1, "erased without an audit record");
 
         let audit = FakeAudit::default();
