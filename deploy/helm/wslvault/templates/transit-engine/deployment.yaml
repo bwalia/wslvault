@@ -78,11 +78,20 @@ spec:
                           .Values.postgresql.auth.database }}
             # gRPC endpoints the transit-engine depends on. The binary reads the
             # *_ENDPOINT names (services/transit-engine/src/main.rs) and needs the
-            # http:// scheme; the prior *_ADDR names were ignored. (Crypto is
-            # performed in-process, so no crypto endpoint is required here.)
-            # Wraps transit key material before it reaches PostgreSQL. Shared
-            # with crypto-service on purpose — a fourth independent root secret
-            # would make key custody harder, not safer.
+            # http:// scheme; the prior *_ADDR names were ignored.
+            # crypto-service wraps every transit key before it reaches
+            # PostgreSQL (migration 052). Required whenever DATABASE_URL is set;
+            # the pod stays unready until crypto-service answers.
+            - name: CRYPTO_SERVICE_ENDPOINT
+              value: {{ printf "http://%s:%s"
+                          (include "wslvault.componentFullname" (dict "component" "crypto-service" "context" $))
+                          (.Values.cryptoService.grpcPort | toString) }}
+            # Legacy: transit keys written before 052 are wrapped under the root
+            # key directly. While it is set, transit still reads those copies,
+            # moves them to crypto-service, and keeps writing a root-key copy so
+            # older pods can read new versions. Do not remove it: that comes
+            # with the later change in which transit verifies every crypto-service
+            # copy before dropping the legacy one (see 052's header).
             - name: VAULT_ROOT_KEY
               valueFrom:
                 secretKeyRef:
@@ -107,6 +116,13 @@ spec:
               value: {{ printf "http://%s:%s"
                           (include "wslvault.componentFullname" (dict "component" "audit-service" "context" $))
                           (.Values.auditService.grpcPort | toString) }}
+            # Proxies whose X-Forwarded-For names the client in audit records.
+            # Unset trusts none: every peer is recorded as itself, whatever it
+            # forwards. See global.trustedProxyCidrs before setting it.
+            {{- with .Values.global.trustedProxyCidrs }}
+            - name: VAULT_TRUSTED_PROXIES
+              value: {{ join "," . | quote }}
+            {{- end }}
             {{- with .Values.transitEngine.extraEnv }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
@@ -117,9 +133,11 @@ spec:
             initialDelaySeconds: 10
             periodSeconds: 15
             failureThreshold: 3
+          # /ready answers 503 until transit has reached crypto-service once
+          # (reachable, internal token accepted, unsealed); the log says why.
           readinessProbe:
             httpGet:
-              path: /health
+              path: /ready
               port: http
             initialDelaySeconds: 5
             periodSeconds: 10

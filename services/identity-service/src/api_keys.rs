@@ -52,7 +52,7 @@ use uuid::Uuid;
 use wslvault_core::types::tenant::TenantId;
 use wslvault_storage::{api_key_store, pool::DbPool};
 
-use crate::token::TokenManager;
+use crate::token::{TokenClaims, TokenManager};
 
 // ---------------------------------------------------------------------------
 // Key generation constants
@@ -842,6 +842,45 @@ impl ApiKeyManager {
         }
     }
 
+    /// Whether `key_id`, revoked or not, is a superuser key of `tenant_id`.
+    /// `KeyNotFound` if the tenant has no such key.
+    pub async fn is_superuser_key(
+        &self,
+        key_id: Uuid,
+        tenant_id: &str,
+    ) -> Result<bool, ApiKeyError> {
+        match &self.backend {
+            Backend::Database(pool) => {
+                let tenant_uuid = api_key_store::resolve_tenant_id(pool, tenant_id)
+                    .await
+                    .map_err(store_err)?;
+                let mut scope = pool
+                    .begin_tenant(&TenantId(tenant_uuid))
+                    .await
+                    .map_err(store_err)?;
+                let found = api_key_store::find_by_id(scope.conn(), key_id, tenant_uuid)
+                    .await
+                    .map_err(store_err)?;
+                scope.commit().await.map_err(store_err)?;
+                found
+                    .map(|row| row.is_superuser)
+                    .ok_or(ApiKeyError::KeyNotFound)
+            }
+
+            Backend::Memory {
+                by_hash,
+                id_to_hash,
+            } => {
+                let hash = id_to_hash.read().await.get(&key_id).cloned();
+                let by_hash = by_hash.read().await;
+                hash.and_then(|hash| by_hash.get(&hash))
+                    .filter(|record| record.tenant_id == tenant_id)
+                    .map(|record| record.is_superuser)
+                    .ok_or(ApiKeyError::KeyNotFound)
+            }
+        }
+    }
+
     /// Lists all active (non-revoked, non-expired) API keys for a tenant.
     ///
     /// The returned records never carry the raw key or its hash; only metadata
@@ -1078,7 +1117,7 @@ pub struct AdminIdentity {
     /// its own claims; `None` for the bootstrap token, which is not tenant
     /// scoped and must therefore name its tenant explicitly on each request.
     pub tenant_id: Option<String>,
-    /// Whether this caller may mint *superuser* keys.
+    /// Whether this caller may mint, rotate or revoke *superuser* keys.
     ///
     /// True only for an existing superuser (from the signed claim) and for the
     /// bootstrap token, which is how the first superuser comes into existence.
@@ -1201,47 +1240,7 @@ impl AdminAuth {
         }
 
         // 2. Bearer JWT carrying the administrator policy.
-        let bearer = headers
-            .get(axum::http::header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.strip_prefix("Bearer "))
-            .map(str::trim)
-            .filter(|t| !t.is_empty())
-            .ok_or(AdminRejection::Unauthenticated)?;
-
-        // Try the per-tenant EdDSA path first, then the legacy shared HS256.
-        //
-        // This used to be HS256 only, which broke every Bearer-authorised admin
-        // operation the moment issuance moved to per-tenant keys: the token was
-        // valid, the policy was right, and it could not be decoded. Found by
-        // logging into the UI and watching API-key management fail.
-        let claims =
-            crate::signing_keys::verify(&self.token_manager, self.signing_keys.as_ref(), bearer)
-                .await
-                .map_err(|_| AdminRejection::Unauthenticated)?;
-
-        // Revocation, and the deletion of the token's tenant, are checked
-        // before the claims grant anything, so a revoked token cannot mint
-        // keys. This gate verifies tokens itself rather than going through
-        // `resolve_identity`, so it does not inherit that function's
-        // revocation check and had none of its own: a revoked administrator
-        // token could call POST /v1/api-keys, receive a working key, and
-        // exchange it for clean tokens.
-        //
-        // Fails closed. An unreachable revocation list denies the request,
-        // because answering "not revoked" when the answer is unknown is exactly
-        // how a revoked credential keeps working.
-        match wslvault_core::auth::is_token_revoked(bearer, &claims.tenant_id).await {
-            Ok(false) => {}
-            Ok(true) => {
-                warn!("a revoked token, or one of a deleted tenant, was presented to api key management");
-                return Err(AdminRejection::Unauthenticated);
-            }
-            Err(e) => {
-                error!(error = %e.0, "revocation lookup failed — denying");
-                return Err(AdminRejection::Unauthenticated);
-            }
-        }
+        let claims = self.bearer_claims(headers).await?;
 
         // A superuser is an administrator by definition: the claim already
         // grants cross-tenant access, so requiring a separate policy on top
@@ -1278,6 +1277,67 @@ impl AdminAuth {
             // reads across them. Escalating between the two must be deliberate.
             superuser: false,
         })
+    }
+
+    /// The caller's claims, if it is a superuser by its token's signed
+    /// `superuser` claim. The bootstrap `X-Admin-Token` is not accepted: it
+    /// names no one, and it sits in an environment variable.
+    pub async fn superuser(&self, headers: &HeaderMap) -> Result<TokenClaims, AdminRejection> {
+        let claims = self.bearer_claims(headers).await?;
+        if !claims.superuser {
+            warn!(principal = %claims.sub, "a superuser-only operation was refused");
+            return Err(AdminRejection::Forbidden);
+        }
+        Ok(claims)
+    }
+
+    /// The verified claims of the request's Bearer token.
+    async fn bearer_claims(&self, headers: &HeaderMap) -> Result<TokenClaims, AdminRejection> {
+        let bearer = headers
+            .get(axum::http::header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .ok_or(AdminRejection::Unauthenticated)?;
+
+        // Try the per-tenant EdDSA path first, then the legacy shared HS256.
+        //
+        // This used to be HS256 only, which broke every Bearer-authorised admin
+        // operation the moment issuance moved to per-tenant keys: the token was
+        // valid, the policy was right, and it could not be decoded. Found by
+        // logging into the UI and watching API-key management fail.
+        let claims =
+            crate::signing_keys::verify(&self.token_manager, self.signing_keys.as_ref(), bearer)
+                .await
+                .map_err(|_| AdminRejection::Unauthenticated)?;
+
+        // Revocation, and the deletion of the token's tenant, are checked
+        // before the claims grant anything, so a revoked token cannot mint
+        // keys. This gate verifies tokens itself rather than going through
+        // `resolve_identity`, so it does not inherit that function's
+        // revocation check and had none of its own: a revoked administrator
+        // token could call POST /v1/api-keys, receive a working key, and
+        // exchange it for clean tokens. Every Bearer path of this gate comes
+        // through here. After the verify: the tenant is a claim.
+        //
+        // Fails closed. An unreachable revocation list denies the request,
+        // because answering "not revoked" when the answer is unknown is exactly
+        // how a revoked credential keeps working.
+        match wslvault_core::auth::is_token_revoked(bearer, &claims.tenant_id).await {
+            Ok(false) => Ok(claims),
+            Ok(true) => {
+                warn!(
+                    "a revoked token, or one of a deleted tenant, was presented to api key \
+                     management"
+                );
+                Err(AdminRejection::Unauthenticated)
+            }
+            Err(e) => {
+                error!(error = %e.0, "revocation lookup failed — denying");
+                Err(AdminRejection::Unauthenticated)
+            }
+        }
     }
 }
 
@@ -1465,14 +1525,7 @@ pub async fn handle_create_api_key(
             principal = %identity.principal_id,
             "refused an attempt to mint a superuser key without superuser authority"
         );
-        return (
-            StatusCode::FORBIDDEN,
-            Json(serde_json::json!({
-                "code": "superuser_grant_denied",
-                "message": "only a superuser can create a superuser key",
-            })),
-        )
-            .into_response();
+        return superuser_denied("only a superuser can create a superuser key");
     }
 
     // A JWT caller mints only inside its own tenant, whatever the body says.
@@ -1491,6 +1544,92 @@ pub async fn handle_create_api_key(
             warn!(error = %err, "failed to create api key");
             err.into_response()
         }
+    }
+}
+
+fn superuser_denied(message: &str) -> axum::response::Response {
+    (
+        StatusCode::FORBIDDEN,
+        Json(serde_json::json!({
+            "code": "superuser_grant_denied",
+            "message": message,
+        })),
+    )
+        .into_response()
+}
+
+/// Only a superuser rotates or revokes a superuser key, as only one creates
+/// one. Rotation hands the caller the new raw key, and the enrolment routes
+/// are authorised by that key alone: a platform administrator in the key's
+/// tenant could rotate a superuser key, enrol an authenticator of their own on
+/// the replacement and sign in as a superuser. Revoking is gated too, so a
+/// tenant administrator cannot revoke the platform's superuser keys one by one.
+/// It does not stop a platform administrator deleting the whole tenant
+/// (`DELETE /v1/tenants/:id`), which disables its keys; #150 refuses that
+/// while the tenant holds a live superuser key.
+///
+/// Fails closed: a failed lookup refuses the request. Returns whether the key
+/// is a superuser key, for the caller's log line.
+async fn superuser_key_gate(
+    state: &ApiKeyState,
+    identity: &AdminIdentity,
+    key_id: Uuid,
+    tenant_id: &str,
+    action: &str,
+) -> Result<bool, axum::response::Response> {
+    let superuser_key = match state.manager.is_superuser_key(key_id, tenant_id).await {
+        Ok(found) => found,
+        Err(ApiKeyError::KeyNotFound) => return Err(ApiKeyError::KeyNotFound.into_response()),
+        Err(err) => {
+            error!(
+                error = %err,
+                key_id = %key_id,
+                "could not tell whether the key is a superuser key; refusing to {action} it"
+            );
+            return Err(err.into_response());
+        }
+    };
+    if superuser_key && !identity.superuser {
+        warn!(
+            principal = %identity.principal_id,
+            key_id = %key_id,
+            "refused an attempt to {action} a superuser key without superuser authority"
+        );
+        return Err(superuser_denied(&format!(
+            "only a superuser can {action} a superuser key"
+        )));
+    }
+    Ok(superuser_key)
+}
+
+/// Records who changed a key. Nothing else does: identity-service emits no
+/// audit events, and a rotated key keeps its predecessor's `created_by`.
+fn log_key_change(
+    identity: &AdminIdentity,
+    action: &str,
+    key_id: Uuid,
+    new_key_id: Option<Uuid>,
+    tenant_id: &str,
+    superuser_key: bool,
+) {
+    if superuser_key {
+        warn!(
+            principal = %identity.principal_id,
+            principal_tenant = ?identity.tenant_id,
+            key_id = %key_id,
+            new_key_id = ?new_key_id,
+            tenant_id = %tenant_id,
+            "superuser api key {action}"
+        );
+    } else {
+        info!(
+            principal = %identity.principal_id,
+            principal_tenant = ?identity.tenant_id,
+            key_id = %key_id,
+            new_key_id = ?new_key_id,
+            tenant_id = %tenant_id,
+            "api key {action}"
+        );
     }
 }
 
@@ -1547,6 +1686,7 @@ pub async fn handle_list_api_keys(
         (status = 204, description = "API key revoked (idempotent)"),
         (status = 400, description = "Invalid UUID or missing X-Tenant-Id header"),
         (status = 401, description = "Missing or insufficient administrator credential"),
+        (status = 403, description = "A superuser key, and the caller is not a superuser"),
         (status = 404, description = "API key not found"),
     ),
     tag = "api-keys"
@@ -1576,8 +1716,24 @@ pub async fn handle_revoke_api_key(
         Err(err) => return err.into_response(),
     };
 
+    let superuser_key =
+        match superuser_key_gate(&state, &identity, key_id, &tenant_id, "revoke").await {
+            Ok(superuser_key) => superuser_key,
+            Err(refused) => return refused,
+        };
+
     match state.manager.revoke_key(key_id, &tenant_id).await {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Ok(()) => {
+            log_key_change(
+                &identity,
+                "revoked",
+                key_id,
+                None,
+                &tenant_id,
+                superuser_key,
+            );
+            StatusCode::NO_CONTENT.into_response()
+        }
         Err(err) => {
             warn!(error = %err, key_id = %key_id, "failed to revoke api key");
             err.into_response()
@@ -1600,6 +1756,7 @@ pub async fn handle_revoke_api_key(
         (status = 200, description = "Old key revoked and new key issued; raw key shown once", body = ApiKeyCreateResponse),
         (status = 400, description = "Invalid UUID or missing X-Tenant-Id header"),
         (status = 401, description = "Missing or insufficient administrator credential"),
+        (status = 403, description = "A superuser key, and the caller is not a superuser"),
         (status = 404, description = "API key not found"),
     ),
     tag = "api-keys"
@@ -1629,8 +1786,24 @@ pub async fn handle_rotate_api_key(
         Err(err) => return err.into_response(),
     };
 
+    let superuser_key =
+        match superuser_key_gate(&state, &identity, key_id, &tenant_id, "rotate").await {
+            Ok(superuser_key) => superuser_key,
+            Err(refused) => return refused,
+        };
+
     match state.manager.rotate_key(key_id, &tenant_id).await {
-        Ok(response) => (StatusCode::OK, Json(response)).into_response(),
+        Ok(response) => {
+            log_key_change(
+                &identity,
+                "rotated",
+                key_id,
+                Some(response.id),
+                &tenant_id,
+                superuser_key,
+            );
+            (StatusCode::OK, Json(response)).into_response()
+        }
         Err(err) => {
             warn!(error = %err, key_id = %key_id, "failed to rotate api key");
             err.into_response()
@@ -3454,6 +3627,205 @@ mod tests {
         );
     }
 
+    /// A platform administrator in a superuser key's tenant used to be able to
+    /// rotate it, receive the new raw key, enrol their own authenticator on it
+    /// and sign in as a superuser. Now only a superuser rotates or revokes one.
+    #[tokio::test]
+    async fn only_a_superuser_rotates_or_revokes_a_superuser_key() {
+        let state = make_state();
+        let key = |name: &str, superuser: bool| ApiKeyCreateRequest {
+            name: name.into(),
+            tenant_id: "tenant-x".into(),
+            policies: Some(vec!["read".into()]),
+            path_prefixes: None,
+            expires_in_seconds: None,
+            rate_limit_per_minute: None,
+            is_superuser: superuser,
+            mfa_required: superuser,
+        };
+        let root = state
+            .manager
+            .create_key(key("root", true), "op")
+            .await
+            .unwrap();
+        let plain = state
+            .manager
+            .create_key(key("plain", false), "op")
+            .await
+            .unwrap();
+        let app = router(state.clone(), make_admin_auth());
+        let (admin, _) = make_token_manager()
+            .issue_token("admin-1", "tenant-x", vec!["admin".to_string()], 3600)
+            .unwrap();
+        let call = |method: &str, uri: String| {
+            let app = app.clone();
+            let req = Request::builder()
+                .method(method)
+                .uri(uri)
+                .header("authorization", format!("Bearer {admin}"))
+                .body(Body::empty())
+                .unwrap();
+            async move { app.oneshot(req).await.unwrap() }
+        };
+
+        // A platform administrator is refused both, and the key still works.
+        for (method, uri) in [
+            ("POST", format!("/v1/api-keys/{}/rotate", root.id)),
+            ("DELETE", format!("/v1/api-keys/{}", root.id)),
+        ] {
+            let resp = call(method, uri).await;
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{method}");
+            let body = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+                .await
+                .unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(body["code"], "superuser_grant_denied");
+        }
+        assert!(state.manager.validate_key(&root.key).await.is_ok());
+
+        // It still rotates and revokes an ordinary key.
+        let resp = call("POST", format!("/v1/api-keys/{}/rotate", plain.id)).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let rotated: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let resp = call(
+            "DELETE",
+            format!("/v1/api-keys/{}", rotated["id"].as_str().unwrap()),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+
+        // A superuser rotates one. (A superuser's JWT is EdDSA only, so the
+        // identity the gate would resolve from it is passed directly.)
+        let superuser = AdminIdentity {
+            principal_id: "root-1".into(),
+            tenant_id: Some("tenant-x".into()),
+            superuser: true,
+        };
+        let resp = handle_rotate_api_key(
+            State(state.clone()),
+            Extension(superuser),
+            Path(root.id.to_string()),
+            HeaderMap::new(),
+        )
+        .await
+        .into_response();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let rotated: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let new_root = state
+            .manager
+            .validate_key(rotated["key"].as_str().unwrap())
+            .await
+            .unwrap();
+        assert!(new_root.is_superuser);
+
+        // So does the bootstrap token, which creates superusers too.
+        let req = Request::builder()
+            .method("DELETE")
+            .uri(format!("/v1/api-keys/{}", rotated["id"].as_str().unwrap()))
+            .header(ADMIN_TOKEN_HEADER, TEST_ADMIN_TOKEN)
+            .header("x-tenant-id", "tenant-x")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    }
+
+    /// A lookup that fails refuses the request: the gate fails closed.
+    #[tokio::test]
+    async fn the_superuser_gate_fails_closed() {
+        let unreachable = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(std::time::Duration::from_secs(2))
+            .connect_lazy("postgres://nobody:nothing@127.0.0.1:1/none")
+            .unwrap();
+        let mut state = make_state();
+        state.manager = ApiKeyManager::with_pool(DbPool::from_pool(unreachable));
+        let admin = AdminIdentity {
+            principal_id: "admin-1".into(),
+            tenant_id: None,
+            superuser: false,
+        };
+        let tenant = Uuid::now_v7().to_string();
+        let refused = superuser_key_gate(&state, &admin, Uuid::now_v7(), &tenant, "rotate")
+            .await
+            .expect_err("a failed lookup refuses");
+        assert_eq!(refused.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    /// The gate's lookup against Postgres. A revoked superuser key still
+    /// counts: rotating it would mint a live one. Needs DATABASE_URL.
+    #[tokio::test]
+    async fn the_gate_finds_superuser_keys_in_postgres() {
+        let Ok(url) = std::env::var("DATABASE_URL") else {
+            return;
+        };
+        let config = wslvault_core::config::DatabaseConfig {
+            url,
+            ..Default::default()
+        };
+        let pool = DbPool::connect(&config).await.expect("connect");
+        let (tenant, other) = (Uuid::now_v7(), Uuid::now_v7());
+        let mut setup = pool.begin_cross_tenant("test setup").await.unwrap();
+        for id in [tenant, other] {
+            sqlx::query(
+                "INSERT INTO system.tenants (id, slug, display_name, tier, root_key_id)
+                 VALUES ($1, $2, 'gate test', 'shared', 'test')",
+            )
+            .bind(id)
+            .bind(format!("gate-{id}"))
+            .execute(setup.conn())
+            .await
+            .unwrap();
+        }
+        setup.commit().await.unwrap();
+
+        let mgr = ApiKeyManager::with_pool(pool.clone());
+        let key = |name: &str, superuser: bool| ApiKeyCreateRequest {
+            name: name.into(),
+            tenant_id: tenant.to_string(),
+            policies: None,
+            path_prefixes: None,
+            expires_in_seconds: None,
+            rate_limit_per_minute: None,
+            is_superuser: superuser,
+            mfa_required: superuser,
+        };
+        let root = mgr.create_key(key("root", true), "op").await.unwrap();
+        let plain = mgr.create_key(key("plain", false), "op").await.unwrap();
+        mgr.revoke_key(root.id, &tenant.to_string()).await.unwrap();
+
+        assert!(mgr
+            .is_superuser_key(root.id, &tenant.to_string())
+            .await
+            .unwrap());
+        assert!(!mgr
+            .is_superuser_key(plain.id, &tenant.to_string())
+            .await
+            .unwrap());
+        assert!(matches!(
+            mgr.is_superuser_key(root.id, &other.to_string()).await,
+            Err(ApiKeyError::KeyNotFound)
+        ));
+
+        let mut cleanup = pool.begin_cross_tenant("test cleanup").await.unwrap();
+        for sql in [
+            "DELETE FROM shared.api_keys WHERE tenant_id = ANY($1)",
+            "DELETE FROM system.tenants WHERE id = ANY($1)",
+        ] {
+            sqlx::query(sql)
+                .bind(vec![tenant, other])
+                .execute(cleanup.conn())
+                .await
+                .unwrap();
+        }
+        cleanup.commit().await.unwrap();
+    }
+
     #[tokio::test]
     async fn create_without_any_credential_is_rejected() {
         let app = make_app();
@@ -3822,27 +4194,18 @@ mod tests {
 
     /// The gate asks the revocation checker about the token's own tenant, so
     /// a deleted tenant's administrator cannot mint keys with a token it still
-    /// holds. The checker here refuses one tenant only, so installing it
-    /// process-wide changes no other test.
+    /// holds.
     #[tokio::test]
     async fn the_gate_refuses_a_deleted_tenants_token() {
-        struct RefuseOneTenant;
-        #[async_trait::async_trait]
-        impl wslvault_core::auth::TokenRevocation for RefuseOneTenant {
-            async fn is_revoked(
-                &self,
-                _token: &str,
-                tenant_id: &str,
-            ) -> Result<bool, wslvault_core::auth::AuthFailure> {
-                Ok(tenant_id == "deleted-tenant")
-            }
-        }
-        wslvault_core::auth::set_token_revocation(Arc::new(RefuseOneTenant));
+        crate::api_keys::test_revocation::install();
 
         let tm = TokenManager::new(b"test-secret-that-is-at-least-32-bytes!!");
         let auth = AdminAuth::new(tm.clone(), None, "ops:admin");
         let mut outcomes = Vec::new();
-        for tenant in ["deleted-tenant", "live-tenant"] {
+        for tenant in [
+            crate::api_keys::test_revocation::DELETED_TENANT,
+            "live-tenant",
+        ] {
             // One subject for both: a checker asked about it refuses both.
             let (token, _) = tm
                 .issue_token("deleted-tenant", tenant, vec!["ops:admin".into()], 3600)
@@ -3857,6 +4220,33 @@ mod tests {
 
         assert!(matches!(outcomes[0], Err(AdminRejection::Unauthenticated)));
         assert!(outcomes[1].is_ok());
+    }
+}
+
+/// The process-wide revocation checker for this crate's tests. It can be
+/// installed only once per process, so every test that needs one installs
+/// this one, whichever runs first. It refuses tokens in [`REVOKED`] and every
+/// token of [`DELETED_TENANT`], and nothing else, so no other test notices it.
+#[cfg(test)]
+pub(crate) mod test_revocation {
+    pub(crate) static REVOKED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    pub(crate) const DELETED_TENANT: &str = "deleted-tenant";
+
+    struct Checker;
+
+    #[async_trait::async_trait]
+    impl wslvault_core::auth::TokenRevocation for Checker {
+        async fn is_revoked(
+            &self,
+            token: &str,
+            tenant_id: &str,
+        ) -> Result<bool, wslvault_core::auth::AuthFailure> {
+            Ok(tenant_id == DELETED_TENANT || REVOKED.lock().unwrap().iter().any(|t| t == token))
+        }
+    }
+
+    pub(crate) fn install() {
+        wslvault_core::auth::set_token_revocation(std::sync::Arc::new(Checker));
     }
 }
 

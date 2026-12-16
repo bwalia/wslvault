@@ -125,6 +125,9 @@ fn entity(event: &ReplicationEvent) -> String {
         }
         "api_key_upsert" => format!("api_key:{}", field("id")),
         "tenant_update" => format!("tenant:{}", field("id")),
+        // Not behind the tenant's parked updates: an erasure supersedes them
+        // (and deletes them), and creates the tenant's row if it is missing.
+        "tenant_erase" => format!("tenant_erase:{}", field("tenant_id")),
         "dek_upsert" => format!("dek:{}", field("key_id")),
         // Region and key events: one stream each.
         other => other.to_string(),
@@ -187,7 +190,8 @@ async fn poll_peer(
     let mut waiting = retry_parked(pool, peer, config).await?;
 
     let url = format!(
-        "{}/v1/replication/events?source_region={}&{}&limit={}",
+        // `applier=51`: this agent applies tenant erasures (producer.rs).
+        "{}/v1/replication/events?source_region={}&{}&limit={}&applier=51",
         peer.url,
         config.local_region,
         cursor.query(),
@@ -560,6 +564,24 @@ mod tests {
         }
     }
 
+    /// A tenant's erasure is its own stream: it never waits behind the
+    /// tenant's parked updates, nor behind another tenant's erasure.
+    #[test]
+    fn an_erasure_waits_behind_nothing() {
+        let with = |event_type: &str, payload| ReplicationEvent {
+            event_type: event_type.into(),
+            payload,
+            ..event(None)
+        };
+        let erase = |t: &str| entity(&with("tenant_erase", serde_json::json!({ "tenant_id": t })));
+        assert_eq!(erase("t1"), "tenant_erase:t1");
+        assert_ne!(erase("t1"), erase("t2"));
+        assert_ne!(
+            erase("t1"),
+            entity(&with("tenant_update", serde_json::json!({ "id": "t1" })))
+        );
+    }
+
     #[test]
     fn a_new_cursor_asks_the_peer_to_convert_its_offset() {
         let fresh = Cursor {
@@ -692,7 +714,10 @@ mod tests {
                 let hits = hits.clone();
                 move |uri: axum::http::Uri| async move {
                     hits.fetch_add(1, Ordering::SeqCst);
-                    if uri.query().unwrap_or("").contains("after_txid=100") {
+                    // Without it a peer holds this agent at a tenant erasure.
+                    if !uri.query().unwrap_or("").contains("applier=51") {
+                        Err((axum::http::StatusCode::BAD_REQUEST, "held".to_string()))
+                    } else if uri.query().unwrap_or("").contains("after_txid=100") {
                         Err((axum::http::StatusCode::CONFLICT, "restored".to_string()))
                     } else {
                         Ok(axum::Json(page))

@@ -115,6 +115,13 @@ spec:
               value: {{ printf "http://%s:%s"
                           (include "wslvault.componentFullname" (dict "component" "lease-manager" "context" $))
                           (.Values.leaseManager.grpcPort | toString) }}
+            # Proxies whose X-Forwarded-For names the client in audit records.
+            # Unset trusts none: every peer is recorded as itself, whatever it
+            # forwards. See global.trustedProxyCidrs before setting it.
+            {{- with .Values.global.trustedProxyCidrs }}
+            - name: VAULT_TRUSTED_PROXIES
+              value: {{ join "," . | quote }}
+            {{- end }}
             {{- with .Values.secretEngine.extraEnv }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
