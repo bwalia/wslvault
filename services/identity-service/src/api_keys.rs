@@ -2021,8 +2021,11 @@ fn mfa_locked_out(api_key_id: Uuid) -> axum::response::Response {
 enum Relocked {
     Ready,
     LockedOut,
-    /// Replaced, confirmed or removed since it was read: the secret unwrapped
-    /// from that read is not the one to check a code against.
+    /// The same enrolment, confirmed since it was read: a double-submitted
+    /// confirmation, whose other half won.
+    ConfirmedMeanwhile,
+    /// Replaced or removed since it was read: the secret unwrapped from that
+    /// read is not the one to check a code against.
     Changed,
 }
 
@@ -2039,13 +2042,25 @@ async fn relock(
     }
     let now = mfa_store::find(conn, read.api_key_id).await?;
     Ok(match now {
-        Some(n)
-            if n.wrapped_secret == read.wrapped_secret && n.confirmed_at == read.confirmed_at =>
-        {
-            Relocked::Ready
+        Some(n) if n.wrapped_secret == read.wrapped_secret => {
+            if n.confirmed_at == read.confirmed_at {
+                Relocked::Ready
+            } else if read.confirmed_at.is_none() {
+                Relocked::ConfirmedMeanwhile
+            } else {
+                Relocked::Changed
+            }
         }
         _ => Relocked::Changed,
     })
+}
+
+fn already_confirmed() -> axum::response::Response {
+    (
+        StatusCode::CONFLICT,
+        Json(serde_json::json!({ "message": "this key's authenticator is already confirmed" })),
+    )
+        .into_response()
 }
 
 fn enrolment_changed() -> axum::response::Response {
@@ -2401,11 +2416,7 @@ pub async fn handle_mfa_confirm(
     // A confirmed authenticator is not re-confirmed: it would rewind the replay
     // defence and turn this endpoint into a code checker for a live factor.
     if enrolment.is_active() {
-        return (
-            StatusCode::CONFLICT,
-            Json(serde_json::json!({ "message": "this key's authenticator is already confirmed" })),
-        )
-            .into_response();
+        return already_confirmed();
     }
     // Not held across the crypto call: a few slow unwraps took every
     // connection in identity's pool. Reopened below.
@@ -2449,6 +2460,7 @@ pub async fn handle_mfa_confirm(
     match relock(scope.conn(), &enrolment).await {
         Ok(Relocked::Ready) => {}
         Ok(Relocked::LockedOut) => return mfa_locked_out(validated.key_id),
+        Ok(Relocked::ConfirmedMeanwhile) => return already_confirmed(),
         Ok(Relocked::Changed) => return enrolment_changed(),
         Err(e) => {
             error!(error = %e, "could not read the MFA lockout");
@@ -2743,7 +2755,7 @@ pub async fn handle_mfa_recovery_codes(
     match relock(scope.conn(), &enrolment).await {
         Ok(Relocked::Ready) => {}
         Ok(Relocked::LockedOut) => return mfa_locked_out(validated.key_id),
-        Ok(Relocked::Changed) => return enrolment_changed(),
+        Ok(Relocked::ConfirmedMeanwhile | Relocked::Changed) => return enrolment_changed(),
         Err(e) => {
             error!(error = %e, "could not read the MFA lockout");
             return unavailable();
@@ -3866,14 +3878,14 @@ mod relock_tests {
             Relocked::Changed
         ));
 
-        // Confirmed in between.
+        // Confirmed in between: a double-submitted confirmation.
         let read = mfa_store::find(&mut conn, key).await.unwrap().unwrap();
         mfa_store::confirm(&mut conn, key, "dek:second", 1)
             .await
             .unwrap();
         assert!(matches!(
             relock(&mut conn, &read).await.unwrap(),
-            Relocked::Changed
+            Relocked::ConfirmedMeanwhile
         ));
 
         // Locked out wins over everything else.
