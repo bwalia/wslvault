@@ -223,7 +223,9 @@ jobs:
 
   sdk-python:
     name: Python SDK
-    runs-on: ubuntu-latest
+    # actions/setup-python has no 3.9 for Ubuntu 26.04 (ubuntu-latest), only for
+    # 22.04 and 24.04. Back to ubuntu-latest once the floor is 3.10 or above.
+    runs-on: ubuntu-24.04
     defaults:
       run:
         working-directory: sdks/python
