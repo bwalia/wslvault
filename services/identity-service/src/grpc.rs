@@ -46,6 +46,17 @@ const AZURE_WORKLOAD_REFUSED: &str = "Azure Workload Identity authentication fai
 /// The answer when STS could not decide an AWS IAM login.
 const AWS_STS_UNAVAILABLE: &str = "AWS STS unavailable";
 
+/// Whether `requested`, the tenant id a client sent, names `resolved`, the
+/// canonical id its login method mapped it to. Compared as UUIDs: a client
+/// may spell its tenant in upper case or braces, which matched while the
+/// maps kept ids as written. Anything that is not a UUID names no tenant.
+fn names_tenant(requested: &str, resolved: &str) -> bool {
+    matches!(
+        (Uuid::parse_str(requested), Uuid::parse_str(resolved)),
+        (Ok(requested), Ok(resolved)) if requested == resolved
+    )
+}
+
 /// At most the first 256 characters of `s`, for a log line: enough to
 /// diagnose a refusal, too little for a caller's value to flood the log.
 /// Log it with `?`, which also escapes control characters.
@@ -266,8 +277,10 @@ impl IdentityService for IdentityServiceImpl {
             Status::invalid_argument("authenticate request must include an auth method")
         })?;
 
-        // Resolve (principal_id, policies) from the supplied auth method.
-        let (principal_id, policies): (String, Vec<String>) = match method {
+        // Resolve (principal_id, policies, tenant) from the supplied auth
+        // method. The tenant is the one the method resolved, in its canonical
+        // spelling, so no other spelling reaches the token's claims.
+        let (principal_id, policies, tenant_id): (String, Vec<String>, String) = match method {
             Method::Token(_) => {
                 return Err(Status::unimplemented(
                     "token renewal is not supported: authenticate with the original credential",
@@ -327,7 +340,7 @@ impl IdentityService for IdentityServiceImpl {
                     Err(other) => return Err(vault_err_to_status(other)),
                 }
 
-                (principal_id, result.policies)
+                (principal_id, result.policies, result.tenant_id)
             }
             Method::AwsIam(aws_auth) => {
                 // Not retryable: it stays so until the service is reconfigured.
@@ -362,11 +375,11 @@ impl IdentityService for IdentityServiceImpl {
                     })?;
 
                 // Cross-check tenant.
-                if result.tenant_id != req.tenant_id {
+                if !names_tenant(&req.tenant_id, &result.tenant_id) {
                     warn!(
                         arn = %result.arn,
                         resolved_tenant = %result.tenant_id,
-                        request_tenant = %req.tenant_id,
+                        request_tenant = ?clip(&req.tenant_id),
                         "AWS IAM tenant does not match requested tenant"
                     );
                     return Err(Status::permission_denied(
@@ -402,7 +415,7 @@ impl IdentityService for IdentityServiceImpl {
                     "AWS IAM principal authenticated"
                 );
 
-                (principal_id, result.policies)
+                (principal_id, result.policies, result.tenant_id)
             }
             Method::AzureWorkload(azure_auth) => {
                 let manager = self.azure_workload_manager.as_ref().ok_or_else(|| {
@@ -439,11 +452,11 @@ impl IdentityService for IdentityServiceImpl {
                     })?;
 
                 // Cross-check tenant.
-                if result.tenant_id != req.tenant_id {
+                if !names_tenant(&req.tenant_id, &result.tenant_id) {
                     warn!(
                         object_id = %result.object_id,
                         resolved_tenant = %result.tenant_id,
-                        request_tenant = %req.tenant_id,
+                        request_tenant = ?clip(&req.tenant_id),
                         "Azure tenant does not match requested tenant"
                     );
                     return Err(Status::permission_denied(
@@ -479,7 +492,7 @@ impl IdentityService for IdentityServiceImpl {
                     "Azure Workload Identity principal authenticated"
                 );
 
-                (principal_id, result.policies)
+                (principal_id, result.policies, result.tenant_id)
             }
             Method::Mtls(mtls_auth) => {
                 // Require that the mTLS manager was configured at startup.
@@ -552,14 +565,14 @@ impl IdentityService for IdentityServiceImpl {
         let (new_token, expires_at) = self
             .issue(
                 &principal_id,
-                &req.tenant_id,
+                &tenant_id,
                 policies.clone(),
                 TOKEN_REISSUE_TTL_SECONDS,
             )
             .await?;
 
         let lease_id = crate::lease_client::try_create_token_lease(
-            &req.tenant_id,
+            &tenant_id,
             &principal_id,
             &new_token,
             TOKEN_REISSUE_TTL_SECONDS,
@@ -569,7 +582,7 @@ impl IdentityService for IdentityServiceImpl {
 
         info!(
             principal_id = %principal_id,
-            tenant_id = %req.tenant_id,
+            tenant_id = %tenant_id,
             expires_at = %expires_at,
             "principal authenticated; new token issued"
         );
@@ -577,7 +590,7 @@ impl IdentityService for IdentityServiceImpl {
         Ok(Response::new(AuthenticateResponse {
             token: new_token,
             principal_id,
-            tenant_id: req.tenant_id,
+            tenant_id,
             policies,
             expires_at: expires_at.timestamp(),
             lease_id,
@@ -1038,6 +1051,16 @@ mod tests {
                 ),
                 refused(AWS_IAM_REFUSED),
             ),
+            // A length the body does not have would leave STS waiting, and
+            // the timeout would read as an outage anyone could cause.
+            (
+                aws_with(
+                    "https://127.0.0.1:1/",
+                    get_caller_identity,
+                    r#"{"Content-Type":"application/x-www-form-urlencoded","Content-Length":"1000"}"#,
+                ),
+                refused(AWS_IAM_REFUSED),
+            ),
             // STS out of reach decided nothing: retryable, and not a refusal.
             (
                 aws("https://127.0.0.1:1/", get_caller_identity),
@@ -1070,6 +1093,64 @@ mod tests {
                 .unwrap_err();
             assert_eq!(err.code(), tonic::Code::FailedPrecondition, "{err:?}");
         }
+    }
+
+    /// The tenant a client asks for is compared as a UUID, so another spelling
+    /// of it still logs in, and the token carries the canonical one: the
+    /// tenant string is part of the secret engine's encryption AAD.
+    #[tokio::test]
+    async fn a_tenant_in_another_spelling_logs_in_as_the_canonical_one() {
+        use crate::azure_workload::tests::{
+            manager_and_stand_in, token, MAPPED_TID, WSLVAULT_TENANT,
+        };
+        let (manager, _) = manager_and_stand_in().await;
+        let jwt = token(&manager, serde_json::json!({}));
+        let svc = IdentityServiceImpl::new(
+            TokenManager::new(SECRET),
+            PrincipalStore::new(),
+            None,
+            None,
+            None,
+            Some(Arc::new(manager)),
+            None,
+        );
+        let login = |tenant_id: String| {
+            svc.authenticate(Request::new(AuthenticateRequest {
+                tenant_id,
+                method: Some(Method::AzureWorkload(crate::proto::AzureWorkloadAuth {
+                    jwt: jwt.clone(),
+                    azure_tenant_id: MAPPED_TID.into(),
+                    subscription_id: String::new(),
+                })),
+            }))
+        };
+
+        for requested in [
+            WSLVAULT_TENANT.to_string(),
+            WSLVAULT_TENANT.to_uppercase(),
+            format!("{{{WSLVAULT_TENANT}}}"),
+        ] {
+            let issued = login(requested.clone()).await.unwrap().into_inner();
+            assert_eq!(issued.tenant_id, WSLVAULT_TENANT, "{requested}");
+            let claims = TokenManager::new(SECRET)
+                .validate_token(&issued.token)
+                .unwrap();
+            assert_eq!(claims.tenant_id, WSLVAULT_TENANT, "{requested}");
+        }
+        for requested in ["0b6f2e1d-9a8c-4b7e-8d6f-5e4d3c2b1a09", "acme"] {
+            let err = login(requested.into()).await.unwrap_err();
+            assert_eq!(err.code(), tonic::Code::PermissionDenied, "{requested}");
+        }
+    }
+
+    /// Cut on a character boundary, never past 256 characters.
+    #[test]
+    fn clip_keeps_at_most_256_characters() {
+        assert_eq!(clip("short"), "short");
+        assert_eq!(clip(&"a".repeat(300)), "a".repeat(256));
+        let wide = "é".repeat(300);
+        assert_eq!(clip(&wide), "é".repeat(256));
+        assert_eq!(clip(&"a".repeat(256)), "a".repeat(256));
     }
 
     #[tokio::test]
