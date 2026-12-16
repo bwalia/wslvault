@@ -16,6 +16,10 @@
 //!    old versions whose grace period has expired.
 //!
 //! Both loops run only on the cluster leader when a `LeaderElector` is provided.
+//! A sweep can outlast a leadership change, so it asks again before each
+//! reminder and leaves the rest to the new leader. Reminders are still
+//! at-least-once: one already in flight is not recalled, and the elector's
+//! flag can lag a lost lock by up to one heartbeat.
 //!
 //! # Environment variables
 //!
@@ -200,19 +204,18 @@ fn spawn_rotation_sweep(
         };
 
         let mut interval = tokio::time::interval(Duration::from_secs(config.sweep_interval_secs));
+        // Only the leader sweeps, to avoid duplicate reminders.
+        let leading = || elector.as_ref().is_none_or(|e| e.is_leader());
 
         loop {
             interval.tick().await;
 
-            // Only the leader performs rotation sweeps to avoid duplicate work.
-            if let Some(ref elector) = elector {
-                if !elector.is_leader() {
-                    debug!("rotation sweep skipped: not the leader");
-                    continue;
-                }
+            if !leading() {
+                debug!("rotation sweep skipped: not the leader");
+                continue;
             }
 
-            run_rotation_sweep(&pool, &http_client, &config).await;
+            run_rotation_sweep(&pool, &http_client, &config, &leading).await;
         }
     })
 }
@@ -339,8 +342,13 @@ async fn record_reminder(
 }
 
 /// Execute one rotation sweep cycle: query due secrets and send their
-/// reminders, [`WEBHOOK_CONCURRENCY`] at a time.
-async fn run_rotation_sweep(pool: &PgPool, http_client: &reqwest::Client, config: &RotationConfig) {
+/// reminders, [`WEBHOOK_CONCURRENCY`] at a time, while `leading` holds.
+async fn run_rotation_sweep(
+    pool: &PgPool,
+    http_client: &reqwest::Client,
+    config: &RotationConfig,
+    leading: &(impl Fn() -> bool + Sync),
+) {
     let due_secrets = match fetch_due_secrets(pool, config).await {
         Ok(v) => v,
         Err(e) => {
@@ -364,20 +372,44 @@ async fn run_rotation_sweep(pool: &PgPool, http_client: &reqwest::Client, config
 
     // An unrecorded outcome repeats the reminder, or its failure's backoff,
     // on the next sweep: count the run as an error so it shows beyond the log.
-    let recorded = futures::stream::iter(due_secrets)
-        .map(|secret| remind(pool, http_client, secret))
-        .buffer_unordered(WEBHOOK_CONCURRENCY)
-        .fold(true, |all, ok| async move { all && ok })
-        .await;
+    let recorded = remind_all(pool, http_client, due_secrets, leading).await;
 
     ROTATION_SWEEP_RUNS_TOTAL
         .with_label_values(&[if recorded { "success" } else { "error" }])
         .inc();
 }
 
+/// Send `due`'s reminders, [`WEBHOOK_CONCURRENCY`] at a time. False if an
+/// outcome could not be recorded.
+async fn remind_all(
+    pool: &PgPool,
+    client: &reqwest::Client,
+    due: Vec<DueSecret>,
+    leading: &(impl Fn() -> bool + Sync),
+) -> bool {
+    futures::stream::iter(due)
+        .map(|secret| remind(pool, client, secret, leading))
+        .buffer_unordered(WEBHOOK_CONCURRENCY)
+        .fold(true, |all, ok| async move { all && ok })
+        .await
+}
+
 /// Send one secret's reminder and record how it went. False if that could
 /// not be recorded.
-async fn remind(pool: &PgPool, client: &reqwest::Client, secret: DueSecret) -> bool {
+///
+/// Leadership is asked again first: a sweep can take ⌈due / 16⌉ timeouts,
+/// longer than a heartbeat, and a new leader's sweep sends what this one has
+/// not recorded. The flag is in memory, so asking costs nothing.
+async fn remind(
+    pool: &PgPool,
+    client: &reqwest::Client,
+    secret: DueSecret,
+    leading: &(impl Fn() -> bool + Sync),
+) -> bool {
+    if !leading() {
+        debug!(secret_id = %secret.id, "no longer the leader: reminder left to the new one");
+        return true;
+    }
     let secret_type = secret.secret_type.as_str();
     let Some(url) = secret.webhook_url.as_deref() else {
         // No webhook — automatic internal rotation is not implemented for
@@ -483,7 +515,8 @@ fn only_public(name: &str, addrs: &[SocketAddr]) -> Result<(), String> {
 ///
 /// Logs name the secret, its tenant and the URL's host, never the URL: its
 /// path or query can be a credential (many webhook services work that way),
-/// and one set by hand can carry a password.
+/// and one set by hand can carry a password. A failure logs its causes (see
+/// [`causes`]).
 async fn dispatch_webhook(client: &reqwest::Client, secret: &DueSecret, url: &str) -> bool {
     let (secret_id, tenant_id) = (secret.id, secret.tenant_id);
     let host = reqwest::Url::parse(url)
@@ -515,11 +548,27 @@ async fn dispatch_webhook(client: &reqwest::Client, secret: &DueSecret, url: &st
             false
         }
         Err(e) => {
-            let error = e.without_url();
-            warn!(%secret_id, %tenant_id, host, %error, "rotation webhook not delivered");
+            let error = causes(e);
+            warn!(%secret_id, %tenant_id, host, error, "rotation webhook not delivered");
             false
         }
     }
+}
+
+/// A failed send's message and every cause under it, `: `-joined. reqwest's
+/// own message is only "error sending request": a refused name (a private
+/// address), a timeout and a TLS failure differ only in the causes. The URL is
+/// dropped; no cause carries its path or query (tested), only, at most, the
+/// host, which the log names anyway.
+fn causes(e: reqwest::Error) -> String {
+    let e = e.without_url();
+    let mut text = e.to_string();
+    let mut cause = std::error::Error::source(&e);
+    while let Some(c) = cause {
+        text = format!("{text}: {c}");
+        cause = c.source();
+    }
+    text
 }
 
 // ---------------------------------------------------------------------------
@@ -612,6 +661,7 @@ async fn run_version_cleanup(pool: &PgPool) {
 mod tests {
     use super::*;
     use chrono::Utc;
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 
     // -------------------------------------------------------------------------
     // 1. Which secrets the sweep reminds (migration 050)
@@ -942,8 +992,12 @@ mod tests {
                 due_after(3, 490).await,
                 due_after(40, 3590).await,
                 due_after(40, 3610).await,
+                // 2^failures overflows past about 1024: the clamp keeps the
+                // query working.
+                due_after(i32::MAX, 3590).await,
+                due_after(i32::MAX, 3610).await,
             ],
-            [false, true, false, true, false, true]
+            [false, true, false, true, false, true, false, true]
         );
         due_after(5, 0).await;
         record_reminder(&pool, id, true).await.unwrap();
@@ -960,7 +1014,8 @@ mod tests {
     }
 
     /// A sweep takes at most PER_TENANT_PER_SWEEP secrets of a tenant, and
-    /// every tenant's first before anyone's second.
+    /// every tenant's first before anyone's second. A tenant's secrets with a
+    /// webhook go first: one without sends nothing.
     #[tokio::test]
     async fn a_tenant_gets_a_bounded_share_of_each_sweep() {
         let Some(pool) = test_pool().await else {
@@ -983,6 +1038,13 @@ mod tests {
             .await;
         }
         new_secret(&pool, quiet, "late", req, "none", Some(-60.0), None, None).await;
+        let hooked = new_secret(&pool, busy, "hooked", req, "none", Some(-60.0), None, None).await;
+        on_secret(
+            &pool,
+            hooked,
+            "UPDATE shared.secrets SET webhook_url = 'https://hooks.example.com/r' WHERE id = $1",
+        )
+        .await;
 
         let due = fetch_due_secrets(&pool, &renotify(3600)).await.unwrap();
         let at = |tenant| -> Vec<usize> {
@@ -997,36 +1059,28 @@ mod tests {
             quiet_at[0] < busy_at[1],
             "the quiet tenant's only secret waits behind the busy one's second"
         );
-        // Soonest due first.
+        // The one with a webhook, though due last; then soonest due first.
+        assert_eq!(due[busy_at[0]].path, "hooked");
         assert_eq!(
-            due[busy_at[0]].path,
+            due[busy_at[1]].path,
             format!("s{:02}", PER_TENANT_PER_SWEEP + 1)
         );
     }
 
-    /// The sweep sends WEBHOOK_CONCURRENCY webhooks at once, and records each
-    /// failure. Its webhooks hang: a host that accepts and never answers.
-    #[tokio::test]
-    async fn the_sweep_sends_a_bounded_number_of_webhooks_at_once() {
-        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
-        let Some(pool) = test_pool().await else {
-            return;
-        };
+    /// A host that accepts connections and never answers. Returns its address
+    /// and two counters: the connections it has had, and the most it has held
+    /// open at once.
+    async fn hanging_host() -> (SocketAddr, Arc<AtomicUsize>, Arc<AtomicUsize>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let (open, most, total) = (
-            Arc::new(AtomicUsize::new(0)),
-            Arc::new(AtomicUsize::new(0)),
-            Arc::new(AtomicUsize::new(0)),
-        );
-        let counters = (open.clone(), most.clone(), total.clone());
+        let (total, most) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let (all, peak, open) = (total.clone(), most.clone(), Arc::new(AtomicUsize::new(0)));
         tokio::spawn(async move {
             loop {
                 let (mut sock, _) = listener.accept().await.unwrap();
-                let (open, most, total) =
-                    (counters.0.clone(), counters.1.clone(), counters.2.clone());
-                total.fetch_add(1, SeqCst);
-                most.fetch_max(open.fetch_add(1, SeqCst) + 1, SeqCst);
+                all.fetch_add(1, SeqCst);
+                peak.fetch_max(open.fetch_add(1, SeqCst) + 1, SeqCst);
+                let open = open.clone();
                 tokio::spawn(async move {
                     // Held until the client gives up and closes it.
                     let _ = tokio::io::copy(&mut sock, &mut tokio::io::sink()).await;
@@ -1034,57 +1088,120 @@ mod tests {
                 });
             }
         });
-        // A name only this run uses, pointed at the listener.
+        (addr, total, most)
+    }
+
+    /// `tenants` new tenants with `each` due secrets apiece, whose webhooks go
+    /// to `host`. Returns the tenants and their due secrets in sweep order:
+    /// only these, so that other tests' due rows, which a real sweep would
+    /// also send, take none of the test's webhook slots.
+    async fn hooked_tenants(
+        pool: &PgPool,
+        host: &str,
+        tenants: usize,
+        each: usize,
+    ) -> (Vec<uuid::Uuid>, Vec<DueSecret>) {
+        let mut made = Vec::new();
+        for _ in 0..tenants {
+            let tenant = new_tenant(pool).await;
+            for i in 0..each {
+                let req = "ROTATION_REQUIRED";
+                let path = format!("s{i}");
+                let id =
+                    new_secret(pool, tenant, &path, req, "none", Some(-60.0), None, None).await;
+                let hook = format!(
+                    "UPDATE shared.secrets SET webhook_url = 'https://{host}/{i}' WHERE id = $1"
+                );
+                on_secret(pool, id, &hook).await;
+            }
+            made.push(tenant);
+        }
+        let due = fetch_due_secrets(pool, &renotify(3600)).await.unwrap();
+        let due = due
+            .into_iter()
+            .filter(|s| made.contains(&s.tenant_id))
+            .collect();
+        (made, due)
+    }
+
+    /// The failure count of each of `ids`, read after `tenants` are marked
+    /// deleted: their rows are then out of every later sweep's way, even when
+    /// the caller's assertions fail.
+    async fn failures_and_retire(
+        pool: &PgPool,
+        ids: &[uuid::Uuid],
+        tenants: &[uuid::Uuid],
+    ) -> Vec<i32> {
+        let mut scope = ScopedTx::cross_tenant(pool, "test").await.unwrap();
+        sqlx::query("UPDATE system.tenants SET deleted_at = now() WHERE id = ANY($1)")
+            .bind(tenants)
+            .execute(scope.conn())
+            .await
+            .unwrap();
+        let failures = sqlx::query_scalar(
+            "SELECT rotation_failures FROM shared.secrets WHERE id = ANY($1) ORDER BY id",
+        )
+        .bind(ids)
+        .fetch_all(scope.conn())
+        .await
+        .unwrap();
+        scope.commit().await.unwrap();
+        failures
+    }
+
+    /// A sweep sends WEBHOOK_CONCURRENCY webhooks at once, and records each
+    /// failure. Its webhooks hang: a host that accepts and never answers.
+    #[tokio::test]
+    async fn the_sweep_sends_a_bounded_number_of_webhooks_at_once() {
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+        let (addr, total, most) = hanging_host().await;
+        // A name only this run uses, pointed at the listener. The URL names no
+        // port, so the connection takes the listener's.
         let host = format!("hang-{}.test", uuid::Uuid::now_v7());
         let client = webhook_client(Duration::from_millis(500))
             .resolve(&host, addr)
             .build()
             .unwrap();
+        let (tenants, due) = hooked_tenants(&pool, &host, 3, 8).await;
+        let ids: Vec<uuid::Uuid> = due.iter().map(|s| s.id).collect();
 
-        let mut tenants = Vec::new();
-        let mut ids = Vec::new();
-        for _ in 0..3 {
-            let tenant = new_tenant(&pool).await;
-            for i in 0..8 {
-                let id = new_secret(
-                    &pool,
-                    tenant,
-                    &format!("s{i}"),
-                    "ROTATION_REQUIRED",
-                    "none",
-                    Some(-60.0),
-                    None,
-                    None,
-                )
-                .await;
-                let hook = format!(
-                    "UPDATE shared.secrets SET webhook_url = 'https://{host}:{}/{i}' WHERE id = $1",
-                    addr.port()
-                );
-                on_secret(&pool, id, &hook).await;
-                ids.push(id);
-            }
-            tenants.push(tenant);
-        }
-        run_rotation_sweep(&pool, &client, &renotify(3600)).await;
+        let recorded = remind_all(&pool, &client, due, &|| true).await;
 
+        let failures = failures_and_retire(&pool, &ids, &tenants).await;
+        assert!(recorded);
+        assert_eq!(ids.len(), 24);
         assert_eq!(total.load(SeqCst), 24);
         assert_eq!(most.load(SeqCst), WEBHOOK_CONCURRENCY);
-        let mut scope = ScopedTx::cross_tenant(&pool, "test").await.unwrap();
-        let failures: Vec<i32> =
-            sqlx::query_scalar("SELECT rotation_failures FROM shared.secrets WHERE id = ANY($1)")
-                .bind(&ids)
-                .fetch_all(scope.conn())
-                .await
-                .unwrap();
-        // Out of the next sweeps' way.
-        sqlx::query("UPDATE system.tenants SET deleted_at = now() WHERE id = ANY($1)")
-            .bind(&tenants)
-            .execute(scope.conn())
-            .await
-            .unwrap();
-        scope.commit().await.unwrap();
         assert_eq!(failures, [1; 24]);
+    }
+
+    /// A sweep that stops being the leader sends nothing more and records
+    /// nothing for what it left: the new leader's sweep sends those. Here
+    /// leadership moves once the first WEBHOOK_CONCURRENCY are in flight.
+    #[tokio::test]
+    async fn a_sweep_stops_sending_when_leadership_moves() {
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+        let (addr, total, _) = hanging_host().await;
+        let host = format!("hang-{}.test", uuid::Uuid::now_v7());
+        let client = webhook_client(Duration::from_millis(300))
+            .resolve(&host, addr)
+            .build()
+            .unwrap();
+        let (tenants, due) = hooked_tenants(&pool, &host, 2, 10).await;
+        let ids: Vec<uuid::Uuid> = due.iter().map(|s| s.id).collect();
+        let leading = || total.load(SeqCst) < WEBHOOK_CONCURRENCY;
+
+        let recorded = remind_all(&pool, &client, due, &leading).await;
+
+        let mut failures = failures_and_retire(&pool, &ids, &tenants).await;
+        failures.sort();
+        assert!(recorded);
+        assert_eq!(total.load(SeqCst), WEBHOOK_CONCURRENCY);
+        assert_eq!(failures, [[0; 4].as_slice(), &[1; 16]].concat());
     }
 
     // -------------------------------------------------------------------------
@@ -1223,22 +1340,31 @@ mod tests {
 
     /// A webhook never reaches an address that is not public: not one named
     /// literally, nor a name that resolves to one (localhost), nor over plain
-    /// http. A server listening there gets no connection.
+    /// http. Nor a port but 443, the only one the cluster lets it out on:
+    /// `hooks.test` stands for a public name, resolved past the check. A
+    /// server listening there gets no connection.
     #[tokio::test]
     async fn a_webhook_reaches_only_public_addresses() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let client = webhook_client(Duration::from_secs(2)).build().unwrap();
+        let addr = listener.local_addr().unwrap();
+        let port = addr.port();
+        let client = webhook_client(Duration::from_secs(2))
+            .resolve("hooks.test", addr)
+            .build()
+            .unwrap();
         for url in [
             format!("https://127.0.0.1:{port}/hook"),
-            format!("https://localhost:{port}/hook"),
             format!("http://127.0.0.1:{port}/hook"),
+            format!("https://hooks.test:{port}/hook"),
         ] {
             assert!(
                 !dispatch_webhook(&client, &due_secret(&url), &url).await,
                 "{url}"
             );
         }
+        // Past the URL check, the client's own resolver refuses localhost.
+        let url = format!("https://localhost:{port}/hook");
+        assert!(client.post(&url).send().await.is_err());
         let connected = tokio::time::timeout(Duration::from_millis(200), listener.accept()).await;
         assert!(connected.is_err(), "a webhook connected to 127.0.0.1");
 
@@ -1250,6 +1376,77 @@ mod tests {
             refused.to_string().contains("not a public address"),
             "{refused}"
         );
+    }
+
+    /// A failed send logs its cause, which reqwest's own message ("error
+    /// sending request") leaves out: a name refused for a private address, a
+    /// TLS failure, a timeout and a refused connection each read differently.
+    /// The log names the host, never the URL's path or query.
+    #[tokio::test]
+    async fn a_failed_webhook_logs_its_cause_without_the_url() {
+        use tokio::io::AsyncWriteExt;
+        // Answers in plain HTTP, which no TLS handshake accepts, and hangs up.
+        let plain = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let plain_addr = plain.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let (mut sock, _) = plain.accept().await.unwrap();
+                let _ = sock.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n").await;
+            }
+        });
+        let (hang_addr, _, _) = hanging_host().await;
+        // Nothing listens on port 1 (tcpmux) on a test machine.
+        let closed: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let client = webhook_client(Duration::from_millis(500))
+            .resolve("plain.test", plain_addr)
+            .resolve("hang.test", hang_addr)
+            .resolve("closed.test", closed)
+            .build()
+            .unwrap();
+        // What is logged on the test's thread, where the runtime runs every
+        // future.
+        #[derive(Clone, Default)]
+        struct Logs(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Logs {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let logs = Logs::default();
+        let writer = logs.clone();
+        let _guard = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_writer(move || writer.clone())
+                .with_ansi(false)
+                .finish(),
+        );
+
+        let mut errors = Vec::new();
+        for (host, cause) in [
+            ("localhost", "which is not a public address"),
+            ("plain.test", "client error (Connect)"),
+            ("hang.test", "timed out"),
+            ("closed.test", "Connection refused"),
+        ] {
+            let url = format!("https://{host}/secret-path?token=hunter2");
+            assert!(!dispatch_webhook(&client, &due_secret(&url), &url).await);
+            let line = String::from_utf8(std::mem::take(&mut *logs.0.lock().unwrap())).unwrap();
+            assert!(line.contains("rotation webhook not delivered"), "{line}");
+            assert!(line.contains(&format!("host=\"{host}\"")), "{line}");
+            assert!(line.contains(cause), "{line}");
+            assert!(
+                !line.contains("secret-path") && !line.contains("hunter2"),
+                "{line}"
+            );
+            errors.push(line.split(" error=").nth(1).unwrap_or_default().to_owned());
+        }
+        errors.sort();
+        errors.dedup();
+        assert_eq!(errors.len(), 4, "{errors:?}");
     }
 
     /// One address that is not public refuses the name, whatever else it has.

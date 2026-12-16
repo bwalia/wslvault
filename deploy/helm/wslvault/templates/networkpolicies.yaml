@@ -977,9 +977,10 @@ lease-manager: egress to tenants' rotation webhooks.
 The rotation sweep POSTs a reminder to the https URL a tenant set on a
 secret's rotation schedule, which is outside the cluster: without this rule
 every reminder fails at connect. Same shape as the SMTP rule above, on 443
-only, and the private, link-local, CGNAT and loopback ranges are excluded.
-lease-manager also refuses any name that resolves to such an address before
-it connects; this rule is the second line.
+only (secret-engine refuses a webhook on any other port). The excepted ranges
+are exactly the IPv4 ones wslvault_core::webhook::is_public refuses: lease-manager
+refuses any name that resolves into one before it connects, and this rule is
+the second line. Keep the two in step.
 ────────────────────────────────────────────────────────────────────────────
 */}}
 {{- if and .Values.leaseManager.enabled .Values.leaseManager.webhookEgress.enabled }}
@@ -1002,12 +1003,20 @@ spec:
         - ipBlock:
             cidr: 0.0.0.0/0
             except:
-              - 10.0.0.0/8
-              - 172.16.0.0/12
-              - 192.168.0.0/16
-              - 169.254.0.0/16
-              - 100.64.0.0/10
-              - 127.0.0.0/8
+              - 0.0.0.0/8         # "this network"
+              - 10.0.0.0/8        # private
+              - 100.64.0.0/10     # shared address space (CGNAT)
+              - 127.0.0.0/8       # loopback
+              - 169.254.0.0/16    # link-local, the cloud metadata service
+              - 172.16.0.0/12     # private
+              - 192.0.0.0/24      # IETF protocol assignments
+              - 192.0.2.0/24      # documentation
+              - 192.168.0.0/16    # private
+              - 198.18.0.0/15     # benchmarking
+              - 198.51.100.0/24   # documentation
+              - 203.0.113.0/24    # documentation
+              - 224.0.0.0/4       # multicast
+              - 240.0.0.0/4       # reserved, broadcast
       ports:
         - port: 443
           protocol: TCP
