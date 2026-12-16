@@ -5,6 +5,8 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -1099,19 +1101,21 @@ func TestClient_PostRetriedOn429AfterRetryAfter(t *testing.T) {
 	}
 }
 
-// A Retry-After past the backoff cap is not waited out.
+// A Retry-After past the backoff cap, or too large to hold, is not waited out.
 func TestClient_429WithLongRetryAfterReturned(t *testing.T) {
-	client, calls := countingServer(t, 3, 5*time.Second, func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Retry-After", "60")
-		w.WriteHeader(http.StatusTooManyRequests)
-	})
-	_, err := client.Secrets.Get(context.Background(), "prod/db")
-	var apiErr *wslvault.VaultApiError
-	if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusTooManyRequests {
-		t.Fatalf("expected a 429 *VaultApiError, got %T: %v", err, err)
-	}
-	if n := calls.Load(); n != 1 {
-		t.Errorf("sent %d times, want 1", n)
+	for _, retryAfter := range []string{"60", strings.Repeat("9", 400)} {
+		client, calls := countingServer(t, 3, 5*time.Second, func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Retry-After", retryAfter)
+			w.WriteHeader(http.StatusTooManyRequests)
+		})
+		_, err := client.Secrets.Get(context.Background(), "prod/db")
+		var apiErr *wslvault.VaultApiError
+		if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusTooManyRequests {
+			t.Fatalf("Retry-After %.9s: expected a 429 *VaultApiError, got %T: %v", retryAfter, err, err)
+		}
+		if n := calls.Load(); n != 1 {
+			t.Errorf("Retry-After %.9s: sent %d times, want 1", retryAfter, n)
+		}
 	}
 }
 
@@ -1144,6 +1148,52 @@ func TestClient_PostRetriedWhenNeverSent(t *testing.T) {
 	}
 	if n := calls.Load(); n != 1 {
 		t.Errorf("server saw %d writes, want 1", n)
+	}
+}
+
+// hijack takes over the connection of a request whose body the server read
+// in full.
+func hijack(t *testing.T, w http.ResponseWriter, r *http.Request) *net.TCPConn {
+	io.ReadAll(r.Body) //nolint:errcheck
+	conn, _, err := w.(http.Hijacker).Hijack()
+	if err != nil {
+		t.Errorf("Hijack: %v", err)
+		return nil
+	}
+	return conn.(*net.TCPConn)
+}
+
+// A POST the server read may have been applied, however the connection failed
+// afterwards: it is not sent again.
+func TestClient_PostNotResentAfterConnectionReset(t *testing.T) {
+	client, calls := countingServer(t, 3, 5*time.Second, func(w http.ResponseWriter, r *http.Request) {
+		conn := hijack(t, w, r)
+		conn.SetLinger(0) //nolint:errcheck // Close sends a reset
+		conn.Close()
+	})
+	_, err := client.Secrets.Put(context.Background(), "prod/db", map[string]interface{}{"k": "v"})
+	var connErr *wslvault.VaultConnectionError
+	if !errors.As(err, &connErr) {
+		t.Fatalf("expected *VaultConnectionError, got %T: %v", err, err)
+	}
+	if n := calls.Load(); n != 1 {
+		t.Errorf("a POST the server read was sent %d times, want 1", n)
+	}
+}
+
+func TestClient_PostNotResentAfterTruncatedResponse(t *testing.T) {
+	client, calls := countingServer(t, 3, 5*time.Second, func(w http.ResponseWriter, r *http.Request) {
+		conn := hijack(t, w, r)
+		conn.Write([]byte("HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n")) //nolint:errcheck
+		conn.Close()
+	})
+	_, err := client.Secrets.Put(context.Background(), "prod/db", map[string]interface{}{"k": "v"})
+	var connErr *wslvault.VaultConnectionError
+	if !errors.As(err, &connErr) {
+		t.Fatalf("expected *VaultConnectionError, got %T: %v", err, err)
+	}
+	if n := calls.Load(); n != 1 {
+		t.Errorf("a POST answered with a truncated body was sent %d times, want 1", n)
 	}
 }
 
@@ -1180,8 +1230,10 @@ func TestLoginWithAPIKey_MFAChallengeThenLoginWithMFA(t *testing.T) {
 	if mfa.Challenge != "ch-1" || mfa.ExpiresInSeconds != 120 {
 		t.Errorf("got %+v", mfa)
 	}
-	if strings.Contains(err.Error(), "ch-1") {
-		t.Errorf("the error message carries the challenge: %q", err.Error())
+	for _, verb := range []string{"%v", "%+v", "%#v"} {
+		if s := fmt.Sprintf(verb, err); strings.Contains(s, "ch-1") {
+			t.Errorf("%s of the error carries the challenge: %s", verb, s)
+		}
 	}
 
 	resp, err := client.LoginWithMFA(context.Background(), mfa.Challenge, "123456")

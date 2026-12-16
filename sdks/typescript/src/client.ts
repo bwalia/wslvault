@@ -92,19 +92,8 @@ import type {
 const RETRYABLE_STATUSES = new Set([408, 429, 500, 502, 503, 504]);
 const IDEMPOTENT_METHODS = new Set(["GET", "DELETE"]);
 
-/**
- * Codes Node's fetch puts on its error's `cause` when the connection could not
- * be made, so no byte of the request was sent. A browser's fetch gives none,
- * so there a failed POST is not retried.
- */
-const NEVER_SENT_CODES = new Set([
-  "ECONNREFUSED",
-  "ENOTFOUND",
-  "EAI_AGAIN",
-  "EHOSTUNREACH",
-  "ENETUNREACH",
-  "UND_ERR_CONNECT_TIMEOUT",
-]);
+/** Codes Node's fetch gives when the name did not resolve or the connect timed out. */
+const NEVER_SENT_CODES = new Set(["ENOTFOUND", "EAI_AGAIN", "UND_ERR_CONNECT_TIMEOUT"]);
 
 const DEFAULT_TIMEOUT_MS = 30_000;
 const DEFAULT_MAX_RETRIES = 3;
@@ -119,9 +108,27 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+interface NodeCause {
+  code?: unknown;
+  syscall?: unknown;
+  errors?: unknown;
+}
+
+/**
+ * Whether Node's fetch failed before any byte of the request was sent: its
+ * `cause` is a failed `connect` (an AggregateError of them when every address
+ * of a name such as `localhost` refused), a name that did not resolve, or a
+ * connect timeout. The same codes from a socket `read` or `write`
+ * (EHOSTUNREACH, ECONNRESET) may come after the server got the request. A
+ * browser's fetch gives no cause, so there a failed POST is not retried.
+ */
 function neverSent(err: unknown): boolean {
-  const code = (err as { cause?: { code?: unknown } } | null)?.cause?.code;
-  return typeof code === "string" && NEVER_SENT_CODES.has(code);
+  const cause = (err as { cause?: NodeCause } | null)?.cause;
+  const connect = (e: unknown) => (e as NodeCause | null)?.syscall === "connect";
+  if (Array.isArray(cause?.errors)) {
+    return cause.errors.length > 0 && cause.errors.every(connect);
+  }
+  return connect(cause) || NEVER_SENT_CODES.has(String(cause?.code));
 }
 
 /**

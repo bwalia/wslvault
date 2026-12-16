@@ -2,6 +2,9 @@
  * Tests for WslVaultClient core behaviour: auth, error mapping, retries.
  */
 
+import net from "node:net";
+import { inspect } from "node:util";
+
 import { WslVaultClient } from "../src/client";
 import {
   VaultApiError,
@@ -156,12 +159,50 @@ const hang: Reply = (init) =>
     ),
   );
 
-/** How Node's fetch fails when the server's port is closed. */
-const refused: Reply = () => {
-  throw new TypeError("fetch failed", {
-    cause: Object.assign(new Error("connect ECONNREFUSED 127.0.0.1:8081"), { code: "ECONNREFUSED" }),
-  });
+/** How Node's fetch fails with `cause` (checked against Node 24). */
+const fetchFailed = (cause: unknown): Reply => () => {
+  throw new TypeError("fetch failed", { cause });
 };
+const sysErr = (code: string, syscall: string) =>
+  Object.assign(new Error(`${syscall} ${code}`), { code, syscall });
+/** The server's port is closed. */
+const refused = fetchFailed(sysErr("ECONNREFUSED", "connect"));
+/** `localhost`'s port is closed on both ::1 and 127.0.0.1. */
+const refusedEverywhere = fetchFailed(
+  Object.assign(
+    new AggregateError([sysErr("ECONNREFUSED", "connect"), sysErr("ECONNREFUSED", "connect")]),
+    { code: "ECONNREFUSED" },
+  ),
+);
+
+/**
+ * A server that reads each request in full, counts it, then resets (or
+ * closes) the connection without answering.
+ */
+async function readThenDrop(
+  mode: "reset" | "closed",
+): Promise<{ url: string; deliveries: () => number; close: () => void }> {
+  let deliveries = 0;
+  const server = net.createServer((sock) => {
+    let buf = "";
+    sock.on("data", (chunk) => {
+      buf += chunk;
+      const end = buf.indexOf("\r\n\r\n");
+      const length = Number(/content-length: *(\d+)/i.exec(buf)?.[1] ?? 0);
+      if (end < 0 || buf.length - end - 4 < length) return;
+      deliveries++;
+      if (mode === "reset") sock.resetAndDestroy();
+      else sock.end();
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address() as net.AddressInfo;
+  return {
+    url: `http://127.0.0.1:${port}`,
+    deliveries: () => deliveries,
+    close: () => void server.close(),
+  };
+}
 
 describe("retries", () => {
   let restore: () => void;
@@ -209,21 +250,46 @@ describe("retries", () => {
     expect(Date.now() - start).toBeGreaterThanOrEqual(1000);
   });
 
-  it("does not wait out a Retry-After past the backoff cap", async () => {
-    const seq = fetchSequence([json(429, {}, { "Retry-After": "60" })]);
+  it.each([
+    ["60", "60"],
+    ["a number too large to hold", "9".repeat(400)],
+  ])("does not wait out a Retry-After of %s, past the backoff cap", async (_, retryAfter) => {
+    const seq = fetchSequence([json(429, {}, { "Retry-After": retryAfter })]);
     restore = seq.restore;
     const client = new WslVaultClient({ endpoint: ENDPOINT, maxRetries: 3 });
     await expect(client.tenants.list()).rejects.toMatchObject({ statusCode: 429 });
     expect(seq.calls).toHaveLength(1);
   });
 
-  it("retries a POST that was never sent", async () => {
-    const seq = fetchSequence([refused, writeOk]);
+  it.each([
+    ["refused", refused],
+    ["refused on every address", refusedEverywhere],
+  ])("retries a POST that was never sent: %s", async (_, failure) => {
+    const seq = fetchSequence([failure, writeOk]);
     restore = seq.restore;
     const client = new WslVaultClient({ endpoint: ENDPOINT, maxRetries: 3 });
     await expect(client.secrets.put("prod/db", { k: "v" })).resolves.toMatchObject({ version: 2 });
     expect(seq.calls).toHaveLength(2);
   });
+
+  it("does not retry a POST whose connected socket failed, whatever the code", async () => {
+    const seq = fetchSequence([fetchFailed(sysErr("EHOSTUNREACH", "read")), writeOk]);
+    restore = seq.restore;
+    const client = new WslVaultClient({ endpoint: ENDPOINT, maxRetries: 3 });
+    await expect(client.secrets.put("prod/db", { k: "v" })).rejects.toThrow(VaultConnectionError);
+    expect(seq.calls).toHaveLength(1);
+  });
+
+  it.each(["reset", "closed"] as const)(
+    "does not resend a POST the server read before the connection was %s",
+    async (mode) => {
+      const server = await readThenDrop(mode);
+      restore = server.close;
+      const client = new WslVaultClient({ endpoint: server.url, maxRetries: 3 });
+      await expect(client.secrets.put("prod/db", { k: "v" })).rejects.toThrow(VaultConnectionError);
+      expect(server.deliveries()).toBe(1);
+    },
+  );
 });
 
 describe("MFA login", () => {
@@ -248,6 +314,8 @@ describe("MFA login", () => {
     expect(mfa.challenge).toBe("ch-1");
     expect(mfa.expiresInSeconds).toBe(120);
     expect(mfa.message).not.toContain("ch-1");
+    expect(inspect(mfa)).not.toContain("ch-1");
+    expect(JSON.stringify(mfa)).not.toContain("ch-1");
 
     const resp = await client.loginWithMfa(mfa.challenge, "123456");
     expect(resp.token).toBe("jwt-after-mfa");

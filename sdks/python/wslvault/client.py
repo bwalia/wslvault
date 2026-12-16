@@ -135,13 +135,12 @@ def _safe_path(path: str) -> bool:
 def _retry_after(value: Optional[str]) -> Optional[float]:
     """A ``Retry-After`` header given in seconds, else None (the backoff applies).
 
+    A number too large for a float is ``inf``: above the cap.
+
     ponytail: the HTTP-date form is ignored; no WSLVault service sends one.
     """
-    try:
-        secs = int(value or "")
-    except ValueError:
-        return None
-    return float(secs) if secs >= 0 else None
+    secs = (value or "").strip()
+    return float(secs) if secs.isascii() and secs.isdigit() else None
 
 
 class _BaseSection:

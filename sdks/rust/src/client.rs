@@ -337,8 +337,12 @@ fn is_retryable_status(status: u16) -> bool {
 // ponytail: the HTTP-date form is ignored; no WSLVault service sends one.
 fn retry_after(resp: &reqwest::Response) -> Option<Duration> {
     let value = resp.headers().get(reqwest::header::RETRY_AFTER)?;
-    let secs = value.to_str().ok()?.trim().parse().ok()?;
-    Some(Duration::from_secs(secs))
+    match value.to_str().ok()?.trim().parse::<u64>() {
+        Ok(secs) => Some(Duration::from_secs(secs)),
+        // Too large to hold: above the cap.
+        Err(e) if *e.kind() == std::num::IntErrorKind::PosOverflow => Some(Duration::MAX),
+        Err(_) => None,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -876,11 +880,19 @@ impl VaultClient {
                     if !again || attempt == max_attempts {
                         return Ok(resp);
                     }
-                    match retry_after(&resp).filter(|_| status == 429) {
+                    let wait = match retry_after(&resp).filter(|_| status == 429) {
                         Some(wait) if wait > MAX_BACKOFF => return Ok(resp),
                         Some(wait) => wait,
                         None => delay,
-                    }
+                    };
+                    tracing::warn!(
+                        attempt,
+                        max_attempts,
+                        %method,
+                        status,
+                        "transient API error, retrying"
+                    );
+                    wait
                 }
                 Err(e) => {
                     // Only a failed connect means nothing was sent. Any later
@@ -890,15 +902,16 @@ impl VaultClient {
                     if !again || attempt == max_attempts {
                         return Err(e.into());
                     }
+                    tracing::warn!(
+                        attempt,
+                        max_attempts,
+                        %method,
+                        error = %e,
+                        "network error, retrying"
+                    );
                     delay
                 }
             };
-            tracing::warn!(
-                attempt,
-                max_attempts,
-                %method,
-                "transient failure, retrying"
-            );
             tokio::time::sleep(wait).await;
             delay = (delay * 2).min(MAX_BACKOFF);
         }
@@ -1185,18 +1198,68 @@ mod tests {
         );
     }
 
-    /// A Retry-After past the backoff cap is not waited out.
+    /// A Retry-After past the backoff cap, or too large to hold, is not waited
+    /// out.
     #[tokio::test]
     async fn a_long_retry_after_is_not_waited_out() {
-        let app = Router::new()
-            .fallback(|| async { (StatusCode::TOO_MANY_REQUESTS, [("retry-after", "60")]) });
-        let (client, calls) = stub(app, 3).await;
-        let err = client.read_secret("prod/db").await.unwrap_err();
+        for retry_after in ["60".to_string(), "9".repeat(400)] {
+            let app = Router::new().fallback(move || {
+                let retry_after = retry_after.clone();
+                async move {
+                    (
+                        StatusCode::TOO_MANY_REQUESTS,
+                        [("retry-after", retry_after)],
+                    )
+                }
+            });
+            let (client, calls) = stub(app, 3).await;
+            let err = client.read_secret("prod/db").await.unwrap_err();
+            assert!(
+                matches!(err, VaultClientError::Api { status: 429, .. }),
+                "{err:?}"
+            );
+            assert_eq!(calls.load(SeqCst), 1);
+        }
+    }
+
+    /// A POST the server read may have been applied, however the connection
+    /// failed afterwards: it is not sent again.
+    #[tokio::test]
+    async fn a_post_the_server_read_is_not_resent() {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let deliveries = Arc::new(AtomicUsize::new(0));
+        let counter = deliveries.clone();
+        // Read each request in full, then close the connection unanswered.
+        tokio::spawn(async move {
+            loop {
+                let (sock, _) = listener.accept().await.unwrap();
+                let mut sock = tokio::io::BufReader::new(sock);
+                let (mut line, mut length) = (String::new(), 0);
+                while line != "\r\n" {
+                    line.clear();
+                    sock.read_line(&mut line).await.unwrap();
+                    if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = v.trim().parse().unwrap();
+                    }
+                }
+                sock.read_exact(&mut vec![0; length]).await.unwrap();
+                counter.fetch_add(1, SeqCst);
+            }
+        });
+        let client = VaultClient::builder()
+            .endpoint(&url)
+            .max_retries(3)
+            .build()
+            .unwrap();
+        let err = client.write_secret("prod/db", data()).await.unwrap_err();
         assert!(
-            matches!(err, VaultClientError::Api { status: 429, .. }),
+            matches!(&err, VaultClientError::Http(e) if !e.is_timeout()),
             "{err:?}"
         );
-        assert_eq!(calls.load(SeqCst), 1);
+        assert_eq!(deliveries.load(SeqCst), 1);
     }
 
     /// A POST that never left the client is safe to send again: the first
@@ -1266,6 +1329,7 @@ mod tests {
         };
         assert_eq!((challenge.as_str(), *expires_in_seconds), ("ch-1", 120));
         assert!(!err.to_string().contains("ch-1"), "{err}");
+        assert!(!format!("{err:?}").contains("ch-1"), "{err:?}");
 
         let resp = client.authenticate_mfa(challenge, "123456").await.unwrap();
         assert_eq!(resp.token, "jwt-after-mfa");

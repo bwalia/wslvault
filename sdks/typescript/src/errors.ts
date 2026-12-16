@@ -92,14 +92,20 @@ export class VaultInvalidPathError extends VaultError {
  * {@link expiresInSeconds}.
  */
 export class VaultMfaRequiredError extends VaultError {
+  /**
+   * Identifies the pending login. Single-use. Not enumerable, so
+   * `console.log` and `JSON.stringify` of the error leave it out.
+   */
+  declare readonly challenge: string;
+
   constructor(
-    /** Identifies the pending login. Single-use. */
-    public readonly challenge: string,
+    challenge: string,
     /** How long the challenge stays valid. */
     public readonly expiresInSeconds: number,
   ) {
     super(
       `this API key requires MFA; complete the login with an authenticator code within ${expiresInSeconds} s`,
     );
+    Object.defineProperty(this, "challenge", { value: challenge, enumerable: false });
   }
 }

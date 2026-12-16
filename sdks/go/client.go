@@ -442,6 +442,9 @@ func neverSent(err error) bool {
 // service sends one.
 func retryAfter(v string) (time.Duration, bool) {
 	secs, err := strconv.Atoi(strings.TrimSpace(v))
+	if errors.Is(err, strconv.ErrRange) && secs > 0 {
+		err = nil // too large to hold: Atoi gave the largest int, above the cap
+	}
 	if err != nil || secs < 0 {
 		return 0, false
 	}

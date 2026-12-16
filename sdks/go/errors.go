@@ -172,3 +172,8 @@ func (e *VaultMFARequiredError) Error() string {
 }
 
 func (e *VaultMFARequiredError) isVaultError() {}
+
+// GoString keeps the challenge out of %#v, as Error keeps it out of %v.
+func (e *VaultMFARequiredError) GoString() string {
+	return fmt.Sprintf("&wslvault.VaultMFARequiredError{Challenge:\"<redacted>\", ExpiresInSeconds:%d}", e.ExpiresInSeconds)
+}

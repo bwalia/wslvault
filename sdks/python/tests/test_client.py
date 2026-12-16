@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
+import socket
+import struct
 
 import httpx
 import pytest
@@ -13,6 +16,7 @@ from wslvault.client import WslVaultClient
 from wslvault.exceptions import (
     VaultApiError,
     VaultAuthError,
+    VaultConnectionError,
     VaultMfaRequiredError,
     VaultNotFoundError,
     VaultPermissionError,
@@ -246,8 +250,11 @@ async def test_post_retried_on_429_after_retry_after(mock_api: respx.MockRouter)
     assert elapsed >= 1.0
 
 
-async def test_long_retry_after_not_waited_out(mock_api: respx.MockRouter) -> None:
-    route = mock_api.get("/v1/tenants").respond(429, headers={"Retry-After": "60"})
+@pytest.mark.parametrize("retry_after", ["60", "9" * 400], ids=["60", "too-large-to-hold"])
+async def test_long_retry_after_not_waited_out(
+    mock_api: respx.MockRouter, retry_after: str
+) -> None:
+    route = mock_api.get("/v1/tenants").respond(429, headers={"Retry-After": retry_after})
     async with WslVaultClient(endpoint="https://vault.test", max_retries=3) as client:
         with pytest.raises(VaultApiError) as exc_info:
             await client.tenants.list()
@@ -264,6 +271,30 @@ async def test_post_retried_when_never_sent(mock_api: respx.MockRouter) -> None:
         resp = await client.secrets.put("prod/db", {"k": "v"})
     assert resp.version == 2
     assert route.call_count == 2
+
+
+@pytest.mark.parametrize("reset", [True, False], ids=["reset", "closed"])
+async def test_post_not_resent_after_the_server_read_it(reset: bool) -> None:
+    """A POST the server read may have been applied, however the connection
+    failed afterwards: it is not sent again."""
+    deliveries = 0
+
+    async def read_then_drop(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        nonlocal deliveries
+        head = await reader.readuntil(b"\r\n\r\n")
+        await reader.readexactly(int(re.findall(rb"content-length: *(\d+)", head, re.I)[0]))
+        deliveries += 1
+        if reset:
+            sock = writer.get_extra_info("socket")
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+        writer.close()
+
+    server = await asyncio.start_server(read_then_drop, "127.0.0.1", 0)
+    endpoint = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}"
+    async with server, WslVaultClient(endpoint=endpoint, max_retries=3) as client:
+        with pytest.raises((httpx.TransportError, VaultConnectionError)):
+            await client.secrets.put("prod/db", {"k": "v"})
+    assert deliveries == 1
 
 
 # ---------------------------------------------------------------------------
@@ -293,6 +324,7 @@ async def test_mfa_challenge_then_login_with_mfa(
     assert exc_info.value.challenge == "ch-1"
     assert exc_info.value.expires_in_seconds == 120
     assert "ch-1" not in str(exc_info.value)
+    assert "ch-1" not in repr(exc_info.value)
 
     resp = await client.login_with_mfa(exc_info.value.challenge, "123456")
     assert resp.token == "jwt-after-mfa"
