@@ -25,6 +25,7 @@
 //! | `VERSION_CLEANUP_INTERVAL_SECS` | 3600 | Deprecated-version cleanup cadence (seconds) |
 //! | `ROTATION_WEBHOOK_TIMEOUT_SECS` | 10 | Per-attempt HTTP POST timeout for webhooks |
 //! | `ROTATION_WEBHOOK_MAX_RETRIES` | 3 | Maximum webhook delivery attempts |
+//! | `ROTATION_RENOTIFY_SECS` | 86400 | Remind again after this long if nothing was rotated |
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -56,6 +57,9 @@ pub struct RotationConfig {
     pub webhook_timeout_secs: u64,
     /// Maximum webhook delivery attempts per secret per sweep cycle.
     pub webhook_max_retries: u32,
+    /// Remind again after this long while a due secret is still not rotated
+    /// (seconds).
+    pub renotify_secs: u64,
 }
 
 impl Default for RotationConfig {
@@ -65,6 +69,7 @@ impl Default for RotationConfig {
             cleanup_interval_secs: 3600,
             webhook_timeout_secs: 10,
             webhook_max_retries: 3,
+            renotify_secs: 86400,
         }
     }
 }
@@ -84,6 +89,12 @@ impl RotationConfig {
             cleanup_interval_secs: parse_env("VERSION_CLEANUP_INTERVAL_SECS", 3600),
             webhook_timeout_secs: parse_env("ROTATION_WEBHOOK_TIMEOUT_SECS", 10),
             webhook_max_retries: parse_env("ROTATION_WEBHOOK_MAX_RETRIES", 3) as u32,
+            // 0 would remind on every sweep, hammering the app's webhook: it is
+            // taken as unset, like a value that does not parse.
+            renotify_secs: match parse_env("ROTATION_RENOTIFY_SECS", 86400) {
+                0 => 86400,
+                secs => secs,
+            },
         }
     }
 }
@@ -183,13 +194,16 @@ fn spawn_rotation_sweep(
     })
 }
 
-/// Sweep query for secrets due for rotation.
+/// Sweep query for secrets due for a rotation reminder (migration 050).
 ///
 /// Liveness is not filtered here: `shared.secrets` has no row-level state
-/// column (per-version liveness lives on `shared.secret_versions.status`),
-/// and a secret with a pending or confirmed rotation is already excluded by
-/// the `rotation_status = 'none'` guard, which is also what prevents the
-/// sweep from re-firing for the same secret on the next cycle.
+/// column (per-version liveness lives on `shared.secret_versions.status`).
+/// `rotation_status` is not read either: initiate, confirm and settle own it.
+///
+/// A live rotation means the app is acting on the reminder. An expired one does
+/// not hold the reminder back: the app's next initiate settles it. Otherwise a
+/// due secret is reminded if it never was, if it was last reminded before
+/// `next_rotation_at` (a confirm moved it), or longer ago than `$1` seconds.
 const DUE_SECRETS_QUERY: &str = r#"
         SELECT
             s.id,
@@ -200,19 +214,48 @@ const DUE_SECRETS_QUERY: &str = r#"
             s.rotation_interval_seconds
         FROM shared.secrets s
         WHERE s.secret_type = 'ROTATION_REQUIRED'
-          AND s.next_rotation_at IS NOT NULL
-          AND s.next_rotation_at <= NOW()
-          AND s.rotation_status = 'none'
+          AND s.next_rotation_at <= now()
+          AND NOT EXISTS (
+              SELECT 1 FROM shared.secret_rotations r
+              WHERE r.secret_id = s.id
+                AND r.status = 'pending_activation'
+                AND r.expires_at > now())
+          AND (s.rotation_notified_at IS NULL
+               OR s.rotation_notified_at < s.next_rotation_at
+               OR s.rotation_notified_at < now() - make_interval(secs => $1))
 "#;
 
-/// Mark a secret's rotation as pending, in its own short cross-tenant scope.
+/// Secrets due for a reminder, across every tenant.
+///
+/// The sweep looks across every tenant by design: it is a scheduler, not a
+/// request, so there is no caller whose tenant it could inherit. Under
+/// row-level security an unscoped read would return nothing at all and the
+/// sweep would silently stop reminding anyone, so the bypass is stated.
+///
+/// Scoped tightly to the query: the caller then makes outbound webhook calls,
+/// and holding a transaction open across network I/O would pin a pooled
+/// connection for the length of a remote timeout.
+async fn fetch_due_secrets(pool: &PgPool, renotify_secs: u64) -> anyhow::Result<Vec<DueSecret>> {
+    let mut scope = ScopedTx::cross_tenant(pool, "rotation sweep: scans all tenants").await?;
+    let rows = sqlx::query_as::<_, DueSecret>(DUE_SECRETS_QUERY)
+        .bind(renotify_secs as f64)
+        .fetch_all(scope.conn())
+        .await?;
+    scope.commit().await?;
+    Ok(rows)
+}
+
+/// Record that a secret's reminder was delivered, in its own short
+/// cross-tenant scope.
 ///
 /// Cross-tenant for the same reason the sweep query is: this runs on a timer,
 /// not on behalf of a tenant. Kept as its own transaction so the webhook call
-/// that precedes it never happens with a transaction open.
-async fn mark_rotation_pending(pool: &PgPool, secret_id: uuid::Uuid) -> anyhow::Result<()> {
-    let mut scope = ScopedTx::cross_tenant(pool, "rotation sweep: mark pending").await?;
-    sqlx::query("UPDATE shared.secrets SET rotation_status = 'pending' WHERE id = $1")
+/// that precedes it never happens with a transaction open. It leaves
+/// `rotation_status` and `updated_at` alone (046 moves `updated_at` only with
+/// `current_version`, and replication orders secrets by it).
+async fn mark_notified(pool: &PgPool, secret_id: uuid::Uuid) -> anyhow::Result<()> {
+    let mut scope = ScopedTx::cross_tenant(pool, "rotation sweep: record reminder").await?;
+    sqlx::query("UPDATE shared.secrets SET rotation_notified_at = now() WHERE id = $1")
         .bind(secret_id)
         .execute(scope.conn())
         .await?;
@@ -223,34 +266,7 @@ async fn mark_rotation_pending(pool: &PgPool, secret_id: uuid::Uuid) -> anyhow::
 /// Execute one rotation sweep cycle: query due secrets and dispatch notifications
 /// or perform automatic rotation.
 async fn run_rotation_sweep(pool: &PgPool, http_client: &reqwest::Client, config: &RotationConfig) {
-    // The sweep looks across every tenant by design — it is a scheduler, not a
-    // request, so there is no caller whose tenant it could inherit. Under
-    // row-level security an unscoped read would return nothing at all and the
-    // sweep would silently stop rotating anything, so the bypass is stated.
-    //
-    // Scoped tightly to the query: the loop below makes outbound webhook calls,
-    // and holding a transaction open across network I/O would pin a pooled
-    // connection for the length of a remote timeout.
-    let rows = match ScopedTx::cross_tenant(pool, "rotation sweep: scans all tenants").await {
-        Ok(mut scope) => {
-            let r = sqlx::query_as::<_, DueSecret>(DUE_SECRETS_QUERY)
-                .fetch_all(scope.conn())
-                .await;
-            // Read-only: commit and rollback are equivalent, but committing
-            // keeps the "scopes are committed" habit intact.
-            let _ = scope.commit().await;
-            r
-        }
-        Err(e) => {
-            error!(error = %e, "rotation sweep could not open a cross-tenant scope");
-            ROTATION_SWEEP_RUNS_TOTAL
-                .with_label_values(&["error"])
-                .inc();
-            return;
-        }
-    };
-
-    let due_secrets = match rows {
+    let due_secrets = match fetch_due_secrets(pool, config.renotify_secs).await {
         Ok(v) => v,
         Err(e) => {
             error!(error = %e, "rotation sweep query failed");
@@ -260,6 +276,9 @@ async fn run_rotation_sweep(pool: &PgPool, http_client: &reqwest::Client, config
             return;
         }
     };
+    // An unrecorded reminder is sent again on the next sweep: count the run
+    // as an error so it shows beyond the log.
+    let mut run_result = "success";
 
     let count = due_secrets.len();
     if count > 0 {
@@ -292,15 +311,16 @@ async fn run_rotation_sweep(pool: &PgPool, http_client: &reqwest::Client, config
                     .await;
 
             if dispatched {
-                // Mark rotation_status = 'pending' so we do not re-fire this
-                // cycle.  The calling app will POST to /v1/secret/rotate to
-                // officially initiate the two-phase protocol.
-                if let Err(e) = mark_rotation_pending(pool, secret.id).await {
+                // Record the reminder so the next sweep does not send it again.
+                // The calling app will POST to /v1/secret/rotate to initiate
+                // the two-phase protocol.
+                if let Err(e) = mark_notified(pool, secret.id).await {
                     error!(
                         secret_id = %secret.id,
                         error = %e,
-                        "failed to mark rotation_status=pending after webhook dispatch"
+                        "failed to record rotation reminder after webhook dispatch"
                     );
+                    run_result = "error";
                 }
                 WEBHOOKS_DISPATCHED_TOTAL
                     .with_label_values(&["success"])
@@ -334,7 +354,7 @@ async fn run_rotation_sweep(pool: &PgPool, http_client: &reqwest::Client, config
     }
 
     ROTATION_SWEEP_RUNS_TOTAL
-        .with_label_values(&["success"])
+        .with_label_values(&[run_result])
         .inc();
 }
 
@@ -484,31 +504,182 @@ mod tests {
     use chrono::Utc;
 
     // -------------------------------------------------------------------------
-    // 1. SQL query structure smoke test
+    // 1. Which secrets the sweep reminds (migration 050)
     //
-    //    We verify the query compiles and contains the expected clauses without
-    //    requiring a live database. The approach here is a simple string-contains
-    //    check — sufficient to catch accidental regressions to the query.
+    //    Run against Postgres; skipped when DATABASE_URL is unset. Each test
+    //    makes its own tenant, so they ignore every other row. Setup runs in
+    //    cross-tenant scopes, so they pass as the RLS-bound app role too.
     // -------------------------------------------------------------------------
-    #[test]
-    fn test_due_secret_selection_query_structure() {
-        // Assert against the real query constant so the test cannot drift from
-        // the production SQL.
-        let query = DUE_SECRETS_QUERY;
 
-        assert!(
-            query.contains("s.secret_type = 'ROTATION_REQUIRED'"),
-            "must filter on ROTATION_REQUIRED type"
-        );
-        assert!(
-            query.contains("s.next_rotation_at <= NOW()"),
-            "must check next_rotation_at threshold"
-        );
-        assert!(
-            query.contains("s.rotation_status = 'none'"),
-            "must exclude already-pending secrets"
-        );
-        assert!(query.contains("s.webhook_url"), "must select webhook_url");
+    async fn test_pool() -> Option<PgPool> {
+        let url = std::env::var("DATABASE_URL").ok()?;
+        Some(
+            PgPool::connect(&url)
+                .await
+                .expect("DATABASE_URL is set but the database is unreachable"),
+        )
+    }
+
+    async fn new_tenant(pool: &PgPool) -> uuid::Uuid {
+        let tenant = uuid::Uuid::now_v7();
+        let mut scope = ScopedTx::cross_tenant(pool, "test").await.unwrap();
+        sqlx::query(
+            "INSERT INTO system.tenants (id, slug, display_name, tier, root_key_id)
+             VALUES ($1, $2, 'rotation sweep test', 'shared', 'test')",
+        )
+        .bind(tenant)
+        .bind(format!("rotation-sweep-{tenant}"))
+        .execute(scope.conn())
+        .await
+        .unwrap();
+        scope.commit().await.unwrap();
+        tenant
+    }
+
+    /// A secret of `tenant` at `path`. `due` and `notified` are seconds from
+    /// now (negative: in the past); `rotation`, when set, adds a
+    /// pending_activation rotation expiring that many seconds from now.
+    async fn new_secret(
+        pool: &PgPool,
+        tenant: uuid::Uuid,
+        path: &str,
+        secret_type: &str,
+        status: &str,
+        due: Option<f64>,
+        notified: Option<f64>,
+        rotation: Option<f64>,
+    ) -> uuid::Uuid {
+        let id = uuid::Uuid::now_v7();
+        let mut scope = ScopedTx::cross_tenant(pool, "test").await.unwrap();
+        sqlx::query(
+            "INSERT INTO shared.secrets
+                 (id, tenant_id, path, engine, secret_type, rotation_status, updated_at,
+                  next_rotation_at, rotation_notified_at)
+             VALUES ($1, $2, $3, 'kv_v2', $4, $5, '2026-01-01T00:00:00Z',
+                     now() + make_interval(secs => $6), now() + make_interval(secs => $7))",
+        )
+        .bind(id)
+        .bind(tenant)
+        .bind(path)
+        .bind(secret_type)
+        .bind(status)
+        .bind(due)
+        .bind(notified)
+        .execute(scope.conn())
+        .await
+        .unwrap();
+        if let Some(expires) = rotation {
+            sqlx::query(
+                "INSERT INTO shared.secret_rotations
+                     (secret_id, tenant_id, path, old_version, new_version, initiated_by,
+                      expires_at)
+                 VALUES ($1, $2, $3, 1, 2, 'test', now() + make_interval(secs => $4))",
+            )
+            .bind(id)
+            .bind(tenant)
+            .bind(path)
+            .bind(expires)
+            .execute(scope.conn())
+            .await
+            .unwrap();
+        }
+        scope.commit().await.unwrap();
+        id
+    }
+
+    /// Paths of `tenant`'s secrets the sweep would remind now.
+    async fn due_paths(pool: &PgPool, tenant: uuid::Uuid, renotify_secs: u64) -> Vec<String> {
+        let mut paths: Vec<String> = fetch_due_secrets(pool, renotify_secs)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|s| s.tenant_id == tenant)
+            .map(|s| s.path)
+            .collect();
+        paths.sort();
+        paths
+    }
+
+    /// A due secret is reminded until a rotation is under way, and again once
+    /// a confirm has moved next_rotation_at or the renotify interval has
+    /// passed. rotation_status plays no part.
+    #[tokio::test]
+    async fn the_sweep_reminds_until_a_rotation_is_under_way() {
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+        let tenant = new_tenant(&pool).await;
+        const H: f64 = 3600.0;
+        const REQ: &str = "ROTATION_REQUIRED";
+        // path, type, rotation_status, due, notified, rotation expiring, reminded
+        #[rustfmt::skip]
+        let cases = [
+            ("never-reminded", REQ, "none", Some(-H), None, None, true),
+            // The old sweep's mark, which 050 resets only without a rotation.
+            ("marked-by-old-sweep", REQ, "pending", Some(-H), None, None, true),
+            ("reminded-since-due", REQ, "none", Some(-H), Some(-600.0), None, false),
+            // A confirm moved next_rotation_at past the last reminder.
+            ("confirmed-since", REQ, "confirmed", Some(-60.0), Some(-600.0), None, true),
+            // Nothing happened for longer than the renotify interval.
+            ("reminded-long-ago", REQ, "none", Some(-24.0 * H), Some(-2.0 * H), None, true),
+            ("live-rotation", REQ, "pending", Some(-H), None, Some(H), false),
+            ("expired-rotation", REQ, "pending", Some(-H), None, Some(-60.0), true),
+            ("not-rotation-required", "STALE_TTL", "none", Some(-H), None, None, false),
+            ("not-yet-due", REQ, "none", Some(H), None, None, false),
+            ("no-schedule", REQ, "none", None, None, None, false),
+        ];
+        for (path, kind, status, due, notified, rotation, _) in cases {
+            new_secret(&pool, tenant, path, kind, status, due, notified, rotation).await;
+        }
+        let mut expected: Vec<String> = cases
+            .iter()
+            .filter(|c| c.6)
+            .map(|c| c.0.to_string())
+            .collect();
+        expected.sort();
+        assert_eq!(due_paths(&pool, tenant, H as u64).await, expected);
+    }
+
+    /// Recording a reminder stops the next sweep from sending it again, and
+    /// leaves rotation_status and updated_at (replication's order) alone.
+    #[tokio::test]
+    async fn a_recorded_reminder_is_not_sent_again() {
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+        let tenant = new_tenant(&pool).await;
+        let id = new_secret(
+            &pool,
+            tenant,
+            "app/db",
+            "ROTATION_REQUIRED",
+            "confirmed",
+            Some(-60.0),
+            None,
+            None,
+        )
+        .await;
+        async fn state(pool: &PgPool, id: uuid::Uuid) -> (String, String, bool) {
+            let mut scope = ScopedTx::cross_tenant(pool, "test").await.unwrap();
+            let row = sqlx::query_as(
+                "SELECT updated_at::text, rotation_status, rotation_notified_at IS NOT NULL
+                 FROM shared.secrets WHERE id = $1",
+            )
+            .bind(id)
+            .fetch_one(scope.conn())
+            .await
+            .unwrap();
+            scope.commit().await.unwrap();
+            row
+        }
+        let (updated_at, status, notified) = state(&pool, id).await;
+        assert!(!notified);
+        assert_eq!(due_paths(&pool, tenant, 3600).await, ["app/db"]);
+
+        mark_notified(&pool, id).await.unwrap();
+
+        assert_eq!(state(&pool, id).await, (updated_at, status, true));
+        assert!(due_paths(&pool, tenant, 3600).await.is_empty());
     }
 
     // -------------------------------------------------------------------------
@@ -542,34 +713,6 @@ mod tests {
         );
     }
 
-    // -------------------------------------------------------------------------
-    // 3. No-double-fire guard
-    //
-    //    Secrets already in 'pending' rotation_status must be excluded from the
-    //    sweep.  We verify this by checking that the query predicate
-    //    `rotation_status = 'none'` is present.  In practice, the UPDATE that
-    //    follows a successful webhook dispatch sets rotation_status = 'pending',
-    //    so the next sweep cycle will not re-fire for the same secret.
-    // -------------------------------------------------------------------------
-    #[test]
-    fn test_no_double_fire_via_rotation_status_predicate() {
-        let query_predicate = "AND s.rotation_status = 'none'";
-
-        // The sweep query must include this guard.
-        assert!(
-            DUE_SECRETS_QUERY.contains(query_predicate.trim()),
-            "sweep query must exclude already-pending secrets to prevent double-fire"
-        );
-
-        // Simulate state after first dispatch: rotation_status transitions to 'pending'.
-        // A subsequent sweep would NOT include this secret because rotation_status != 'none'.
-        let simulated_status_after_dispatch = "pending";
-        assert_ne!(
-            simulated_status_after_dispatch, "none",
-            "after webhook dispatch rotation_status must not be 'none'"
-        );
-    }
-
     // Serialise the env-var tests so they don't interfere with each other
     // when cargo runs tests in parallel threads within the same process.
     static ENV_TEST_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -579,10 +722,11 @@ mod tests {
         std::env::remove_var("VERSION_CLEANUP_INTERVAL_SECS");
         std::env::remove_var("ROTATION_WEBHOOK_TIMEOUT_SECS");
         std::env::remove_var("ROTATION_WEBHOOK_MAX_RETRIES");
+        std::env::remove_var("ROTATION_RENOTIFY_SECS");
     }
 
     // -------------------------------------------------------------------------
-    // 4. RotationConfig reads defaults correctly
+    // 3. RotationConfig reads defaults correctly
     // -------------------------------------------------------------------------
     #[test]
     fn test_rotation_config_defaults() {
@@ -594,10 +738,17 @@ mod tests {
         assert_eq!(config.cleanup_interval_secs, 3600);
         assert_eq!(config.webhook_timeout_secs, 10);
         assert_eq!(config.webhook_max_retries, 3);
+        assert_eq!(config.renotify_secs, 86400);
+
+        // 0 would remind on every sweep: taken as unset.
+        std::env::set_var("ROTATION_RENOTIFY_SECS", "0");
+        let config = RotationConfig::from_env();
+        clear_rotation_env_vars();
+        assert_eq!(config.renotify_secs, 86400);
     }
 
     // -------------------------------------------------------------------------
-    // 5. RotationConfig reads overrides from environment
+    // 4. RotationConfig reads overrides from environment
     // -------------------------------------------------------------------------
     #[test]
     fn test_rotation_config_from_env_overrides() {
@@ -608,6 +759,7 @@ mod tests {
         std::env::set_var("VERSION_CLEANUP_INTERVAL_SECS", "7200");
         std::env::set_var("ROTATION_WEBHOOK_TIMEOUT_SECS", "5");
         std::env::set_var("ROTATION_WEBHOOK_MAX_RETRIES", "5");
+        std::env::set_var("ROTATION_RENOTIFY_SECS", "600");
 
         let config = RotationConfig::from_env();
 
@@ -617,10 +769,11 @@ mod tests {
         assert_eq!(config.cleanup_interval_secs, 7200);
         assert_eq!(config.webhook_timeout_secs, 5);
         assert_eq!(config.webhook_max_retries, 5);
+        assert_eq!(config.renotify_secs, 600);
     }
 
     // -------------------------------------------------------------------------
-    // 6. dispatch_webhook_with_retry max_retries edge case
+    // 5. dispatch_webhook_with_retry max_retries edge case
     //
     //    Ensure max_retries = 0 is treated as 1 attempt (never panic, no divide
     //    by zero or infinite loop).
