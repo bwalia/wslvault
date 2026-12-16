@@ -154,6 +154,9 @@ mod tests {
         // Two header lines are one list, in order.
         let h = xff(&["6.6.6.6", "198.51.100.9, 192.0.2.10"]);
         assert_eq!(edge().client_ip(ip("10.42.16.0"), &h), ip("198.51.100.9"));
+        // A line whose every entry is trusted leads on into the line before.
+        let h = xff(&["198.51.100.9", "192.0.2.10"]);
+        assert_eq!(edge().client_ip(ip("10.42.16.0"), &h), ip("198.51.100.9"));
     }
 
     #[test]
@@ -215,5 +218,18 @@ mod tests {
             2
         );
         assert!(TrustedProxies::parse("10.0.0.0/8,traefik").is_err());
+    }
+
+    /// A list the service cannot read stops it at startup rather than
+    /// trusting no proxy, or every one.
+    #[test]
+    fn a_bad_list_in_the_environment_stops_the_service() {
+        // No other test reads this variable.
+        std::env::set_var(TRUSTED_PROXIES_ENV, "10.0.0.0/8,traefik");
+        let started = std::panic::catch_unwind(TrustedProxies::from_env);
+        std::env::remove_var(TRUSTED_PROXIES_ENV);
+        let panic = started.expect_err("a bad entry must refuse to start");
+        let message = panic.downcast_ref::<String>().unwrap();
+        assert!(message.contains("'traefik'"), "{message}");
     }
 }
