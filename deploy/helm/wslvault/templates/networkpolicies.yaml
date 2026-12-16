@@ -13,11 +13,15 @@ Traffic topology (allowed ingress paths):
                        pki-engine
   crypto-service    <- secret-engine, transit-engine, lease-manager,
                        identity-service (token-signing key wrap)
-  lease-manager     <- identity-service (CreateLease), secret-engine,
+  lease-manager     <- identity-service (CreateLease),
                        gateway / mcp-server / vault-ui (HTTP)
+                       (secret-engine is let in but has no egress to it: it
+                       builds a lease client and never calls it)
   audit-service     <- all services (fire-and-forget audit events)
-  transit-engine    <- gateway
-  mcp-server        <- gateway (MCP HTTP sessions)
+  transit-engine    <- gateway, mcp-server (transit tools)
+  mcp-server        <- gateway (MCP HTTP sessions); egress to secret-engine,
+                       transit-engine, audit-service (event queries),
+                       lease-manager and identity-service, all HTTP
   agent-proxy       <- agent sandboxes (agentProxy.agentNamespaceSelector);
                        egress to secret-engine, identity-service, audit-service
                        and public 443 only (templates/agent-proxy/networkpolicy.yaml)
@@ -268,6 +272,8 @@ spec:
       ports:
         - port: {{ .Values.auditService.grpcPort }}
           protocol: TCP
+    # No lease-manager: secret-engine builds a lease client (LEASE_MANAGER_ENDPOINT)
+    # but nothing calls it. Open leaseManager.grpcPort here when something does.
     # Reaches PostgreSQL for secret storage
     - to:
         - podSelector:
@@ -593,7 +599,8 @@ spec:
 
 {{/*
 ────────────────────────────────────────────────────────────────────────────
-transit-engine: accept HTTP from gateway; call crypto-service and policy-engine
+transit-engine: accept HTTP from gateway and mcp-server; call crypto-service
+and policy-engine
 ────────────────────────────────────────────────────────────────────────────
 */}}
 {{- if .Values.transitEngine.enabled }}
@@ -617,6 +624,10 @@ spec:
         - podSelector:
             matchLabels:
               {{- include "wslvault.componentSelectorLabels" (dict "component" "gateway" "context" $) | nindent 14 }}
+        # mcp-server's transit tools (VAULT_TRANSIT_ENGINE_ADDR)
+        - podSelector:
+            matchLabels:
+              {{- include "wslvault.componentSelectorLabels" (dict "component" "mcp-server" "context" $) | nindent 14 }}
       ports:
         - port: {{ .Values.transitEngine.httpPort }}
           protocol: TCP
@@ -655,7 +666,8 @@ spec:
 
 {{/*
 ────────────────────────────────────────────────────────────────────────────
-mcp-server: accept HTTP from gateway; call secret-engine and identity-service
+mcp-server: accept HTTP from gateway; call secret-engine, transit-engine,
+audit-service, lease-manager and identity-service
 ────────────────────────────────────────────────────────────────────────────
 */}}
 {{- if .Values.mcpServer.enabled }}
@@ -706,6 +718,22 @@ spec:
               {{- include "wslvault.componentSelectorLabels" (dict "component" "lease-manager" "context" $) | nindent 14 }}
       ports:
         - port: {{ .Values.leaseManager.httpPort }}
+          protocol: TCP
+    # The transit tools (VAULT_TRANSIT_ENGINE_ADDR) and the audit event query
+    # (VAULT_AUDIT_SERVICE_ADDR), both over HTTP.
+    - to:
+        - podSelector:
+            matchLabels:
+              {{- include "wslvault.componentSelectorLabels" (dict "component" "transit-engine" "context" $) | nindent 14 }}
+      ports:
+        - port: {{ .Values.transitEngine.httpPort }}
+          protocol: TCP
+    - to:
+        - podSelector:
+            matchLabels:
+              {{- include "wslvault.componentSelectorLabels" (dict "component" "audit-service" "context" $) | nindent 14 }}
+      ports:
+        - port: {{ .Values.auditService.httpPort }}
           protocol: TCP
 {{- end }}
 

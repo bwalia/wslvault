@@ -865,6 +865,12 @@ postgresql:
     # needed when re-pinning — the anchors resolve to the same single source.
     nodeSelector: *wslvaultNodeSelector
     tolerations: *wslvaultTolerations
+    # -- Off: templates/networkpolicies.yaml has its own wslvault-postgresql
+    # policy (port 5432 from this release's pods only). The subchart's has the
+    # same name and lets any source in, so the two overwrote each other on
+    # every deploy.
+    networkPolicy:
+      enabled: false
     resources:
       requests:
         cpu: "250m"

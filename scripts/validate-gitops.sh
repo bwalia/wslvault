@@ -127,6 +127,36 @@ else
 fi
 
 # ─────────────────────────────────────────────────────────────────────────────
+note "no two rendered resources share a kind and name"
+# Helm applies both and the last one wins: the PostgreSQL subchart's
+# NetworkPolicy (any source) and the chart's own (release pods only) had the
+# same name.
+for f in "$OUT"/*.yaml; do
+  r="$(basename "$f" .yaml)"
+  dups="$(python3 - "$f" <<'PY'
+import collections, sys, yaml
+docs = [d for d in yaml.safe_load_all(open(sys.argv[1])) if d]
+seen = collections.Counter((d["kind"], d["metadata"]["name"]) for d in docs)
+print(" ".join(f"{k}/{n}" for (k, n), c in sorted(seen.items()) if c > 1))
+PY
+)"
+  [ -z "$dups" ] && ok "$r: no duplicates" || bad "$r: rendered twice: $dups"
+done
+
+# ─────────────────────────────────────────────────────────────────────────────
+note "NetworkPolicies allow every call a pod is configured to make"
+# A lane missing from either side drops the call silently: mcp-server's
+# transit tools and every MCP audit event were blocked this way.
+for f in "$OUT"/*.yaml; do
+  r="$(basename "$f" .yaml)"
+  if python3 "$ROOT/scripts/check-netpol.py" "$f" wslvault >"$OUT/$r.np" 2>&1; then
+    ok "$r: $(grep -c '^ok' "$OUT/$r.np") calls allowed"
+  else
+    bad "$r:"; grep -v '^ok' "$OUT/$r.np" | sed 's/^/       /'
+  fi
+done
+
+# ─────────────────────────────────────────────────────────────────────────────
 note "regions run the same image for every component"
 # Two regions in an active/active pair must run the same code. They drift
 # silently: region A was pinned to newer builds while region B took the
