@@ -396,7 +396,7 @@ async fn main() -> Result<(), anyhow::Error> {
     // Cloned before either takes ownership.
     let revocation_pool = match std::env::var("DATABASE_URL") {
         Ok(url) if !url.is_empty() => {
-            let pool = sqlx::postgres::PgPoolOptions::new()
+            let pool = wslvault_storage::pool::options()
                 .max_connections(5)
                 .connect(&url)
                 .await
@@ -492,7 +492,7 @@ async fn main() -> Result<(), anyhow::Error> {
     // ever issued and a second replica could not see the first replica's keys.
     let api_key_manager = match std::env::var("DATABASE_URL") {
         Ok(url) if !url.is_empty() => {
-            let api_key_pool = sqlx::postgres::PgPoolOptions::new()
+            let api_key_pool = wslvault_storage::pool::options()
                 .max_connections(5)
                 .connect(&url)
                 .await
@@ -577,7 +577,7 @@ async fn main() -> Result<(), anyhow::Error> {
     let quota_state = quota_handlers::QuotaState {
         pool: match std::env::var("DATABASE_URL") {
             Ok(url) if !url.is_empty() => {
-                let quota_pool = sqlx::postgres::PgPoolOptions::new()
+                let quota_pool = wslvault_storage::pool::options()
                     .max_connections(5)
                     .connect(&url)
                     .await
