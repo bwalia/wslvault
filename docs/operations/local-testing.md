@@ -178,7 +178,8 @@ docker run --rm -v "$PWD":/w -w /w \
   -v wslvault-cargo-registry:/usr/local/cargo/registry -v wslvault-target:/w/target \
   rust:1-bookworm bash -c '
     apt-get update -qq && apt-get install -y -qq protobuf-compiler
-    cargo build -p secret-engine -p policy-engine -p audit-service -p lease-manager'
+    cargo build -p secret-engine -p policy-engine -p audit-service -p lease-manager \
+      -p transit-engine'
 
 DB="postgres://wslvault:devpassword@wv-pg:5432/wslvault"
 JWKS="http://wv-identity:8082/v1/identity/.well-known/jwks.json"
@@ -199,7 +200,22 @@ $RUN --name wv-secret -e DATABASE_URL=$DB -e VAULT_JWKS_URL=$JWKS \
      -e AUDIT_SERVICE_ENDPOINT=http://wv-audit:50056 \
      -e LEASE_MANAGER_ENDPOINT=http://wv-lease:50055 \
      -e VAULT_HTTP_ADDR=0.0.0.0:8081 rust:1-bookworm ./target/debug/secret-engine
+
+# crypto-service wraps transit keys, so transit stays unready (GET /ready answers
+# 503, and the log says why) until it reaches wv-crypto. VAULT_ROOT_KEY is only
+# for keys written before migration 053: leave it out on a fresh database.
+$RUN --name wv-transit -e DATABASE_URL=$DB -e VAULT_JWKS_URL=$JWKS \
+     -e CRYPTO_SERVICE_ENDPOINT=http://wv-crypto:50051 \
+     -e POLICY_ENGINE_ENDPOINT=http://wv-policy:50053 \
+     -e AUDIT_SERVICE_ENDPOINT=http://wv-audit:50056 \
+     rust:1-bookworm ./target/debug/transit-engine
 ```
+
+A `wv-transit` created before migration 053 has no `CRYPTO_SERVICE_ENDPOINT`,
+and transit-engine now refuses to start without it when it has a database.
+Recreate it with the command above (`docker rm wv-transit` first); its keys are
+in the database, and it moves them to crypto-service on its first start as long
+as you also pass the `VAULT_ROOT_KEY` it was created with.
 
 `VAULT_JWKS_URL` is what lets a service verify per-tenant tokens. Without it
 they fall back to the shared HS256 secret and reject every EdDSA token.
@@ -213,6 +229,7 @@ docker run -d --name wv-ui --network wv-demo -v "$PWD":/app -w /app \
   -e SECRET_URL=http://wv-secret:8081 \
   -e POLICY_URL=http://wv-policy:8083 \
   -e AUDIT_URL=http://wv-audit:8085 \
+  -e TRANSIT_URL=http://wv-transit:8086 \
   -p 3012:3011 node:22-alpine npx next dev --turbopack -p 3011 -H 0.0.0.0
 ```
 
@@ -240,7 +257,7 @@ grants nothing in another.
 | Tile | Needs |
 |---|---|
 | Secrets | secret-engine **and** a policy granting `list` |
-| Transit | transit-engine (not started above) |
+| Transit | transit-engine **and** a policy granting `transit/**` |
 | Regions, Cluster | region-health |
 | Audit log | The UI calls an HTTP path audit-service does not serve — a pre-existing mismatch, see `docs/UI-API-AUDIT.md` |
 

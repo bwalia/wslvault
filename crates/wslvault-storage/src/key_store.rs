@@ -221,6 +221,9 @@ pub async fn emit_dek_upsert_event(
 /// Transit keys are looked up as `/v1/transit/keys/:name`, so the name has to
 /// be persisted or the key cannot be found again after a restart.
 ///
+/// `wrapped_key` is the legacy copy under the root key (`""` for none) and
+/// `crypto_wrapped_key` the copy wrapped by crypto-service (053).
+///
 /// `Ok(false)` when that tenant already holds this version of the name
 /// (`uq_key_descriptors_tenant_name_version`): the key exists, or another
 /// replica rotated it first. Nothing is written then.
@@ -228,12 +231,14 @@ pub async fn insert_named_key_descriptor(
     conn: &mut PgConnection,
     desc: &KeyDescriptor,
     wrapped_key: &str,
+    crypto_wrapped_key: &str,
     key_name: &str,
 ) -> Result<bool, VaultError> {
     let inserted = sqlx::query(
         "INSERT INTO system.key_descriptors
-         (id, version, algorithm, purpose, state, tenant_id, wrapped_key, expires_at, key_name)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+         (id, version, algorithm, purpose, state, tenant_id, wrapped_key, expires_at, key_name,
+          crypto_wrapped_key)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
          ON CONFLICT DO NOTHING",
     )
     .bind(desc.id.0)
@@ -249,6 +254,7 @@ pub async fn insert_named_key_descriptor(
     .bind(wrapped_key)
     .bind(desc.expires_at)
     .bind(key_name)
+    .bind(crypto_wrapped_key)
     .execute(conn)
     .await
     .map_err(|e| VaultError::Database {
@@ -265,8 +271,11 @@ pub struct NamedKeyVersion {
     pub key_name: String,
     pub version: u32,
     pub algorithm: KeyAlgorithm,
-    /// The material, wrapped by its owner.
+    /// The material, wrapped by its owner. For transit: the legacy copy under
+    /// the root key, `""` when there is none.
     pub wrapped_key: String,
+    /// The material wrapped by crypto-service; `None` until migrated (053).
+    pub crypto_wrapped_key: Option<String>,
     pub created_at: DateTime<Utc>,
 }
 
@@ -279,7 +288,7 @@ pub async fn list_named_key_versions(
     name: Option<&str>,
 ) -> Result<Vec<NamedKeyVersion>, VaultError> {
     let rows = sqlx::query(
-        "SELECT key_name, version, algorithm, wrapped_key, created_at
+        "SELECT key_name, version, algorithm, wrapped_key, crypto_wrapped_key, created_at
          FROM system.key_descriptors
          WHERE tenant_id = $1 AND purpose = $2 AND key_name IS NOT NULL
            AND ($3::text IS NULL OR key_name = $3)
@@ -302,7 +311,88 @@ pub async fn list_named_key_versions(
             version: row.get::<i32, _>("version") as u32,
             algorithm: parse_algorithm(row.get("algorithm")),
             wrapped_key: row.get("wrapped_key"),
+            crypto_wrapped_key: row.get("crypto_wrapped_key"),
             created_at: row.get("created_at"),
+        })
+        .collect())
+}
+
+/// Store the crypto-service copy of one named key version that has only its
+/// legacy copy (053).
+///
+/// Written only onto the row whose legacy copy is `legacy_wrapped`, the one
+/// the caller unwrapped, and only while it has no copy yet: replicas that
+/// migrate the same row at once keep the first, and a row destroyed and
+/// recreated meanwhile is left alone. Never onto a destroyed row.
+///
+/// `Ok(false)` when nothing was written for one of those reasons.
+pub async fn set_named_key_crypto_wrap(
+    conn: &mut PgConnection,
+    tenant_id: &Uuid,
+    purpose: &KeyPurpose,
+    name: &str,
+    version: u32,
+    legacy_wrapped: &str,
+    crypto_wrapped: &str,
+) -> Result<bool, VaultError> {
+    let updated = sqlx::query(
+        "UPDATE system.key_descriptors SET crypto_wrapped_key = $6
+         WHERE tenant_id = $1 AND purpose = $2 AND key_name = $3 AND version = $4
+           AND state <> 'destroyed' AND crypto_wrapped_key IS NULL AND wrapped_key = $5",
+    )
+    .bind(tenant_id)
+    .bind(purpose_str(purpose))
+    .bind(name)
+    .bind(version as i32)
+    .bind(legacy_wrapped)
+    .bind(crypto_wrapped)
+    .execute(conn)
+    .await
+    .map_err(|e| VaultError::Database {
+        reason: e.to_string(),
+    })?
+    .rows_affected();
+    Ok(updated == 1)
+}
+
+/// A named key version that has only its legacy copy.
+#[derive(Debug)]
+pub struct LegacyNamedKey {
+    pub tenant_id: Uuid,
+    pub key_name: String,
+    pub version: u32,
+    pub wrapped_key: String,
+}
+
+/// Every named key version of `purpose`, in any tenant, with a legacy copy
+/// and no crypto-service copy yet, destroyed ones excepted.
+///
+/// Spans tenants: open the connection with `begin_cross_tenant`.
+// ponytail: one unbatched SELECT; transit rows number tenants x keys x
+// versions. Page by (tenant_id, key_name, version) if that passes ~10^5.
+pub async fn list_legacy_only_named_keys(
+    conn: &mut PgConnection,
+    purpose: &KeyPurpose,
+) -> Result<Vec<LegacyNamedKey>, VaultError> {
+    let rows = sqlx::query(
+        "SELECT tenant_id, key_name, version, wrapped_key FROM system.key_descriptors
+         WHERE purpose = $1 AND key_name IS NOT NULL AND tenant_id IS NOT NULL
+           AND state <> 'destroyed' AND crypto_wrapped_key IS NULL AND wrapped_key <> ''
+         ORDER BY tenant_id, key_name, version",
+    )
+    .bind(purpose_str(purpose))
+    .fetch_all(conn)
+    .await
+    .map_err(|e| VaultError::Database {
+        reason: e.to_string(),
+    })?;
+    Ok(rows
+        .into_iter()
+        .map(|row| LegacyNamedKey {
+            tenant_id: row.get("tenant_id"),
+            key_name: row.get("key_name"),
+            version: row.get::<i32, _>("version") as u32,
+            wrapped_key: row.get("wrapped_key"),
         })
         .collect())
 }

@@ -42,6 +42,19 @@ fi
 
 exists() { docker container inspect "$1" >/dev/null 2>&1; }
 
+# Since migration 053 transit-engine needs CRYPTO_SERVICE_ENDPOINT whenever it
+# has a database, and exits at boot without it. Containers keep the env they
+# were created with, so an older wv-transit has to be recreated.
+if exists wv-transit; then
+  transit_env="$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' wv-transit)"
+  if grep -q '^DATABASE_URL=.' <<<"$transit_env" &&
+    ! grep -q '^CRYPTO_SERVICE_ENDPOINT=.' <<<"$transit_env"; then
+    warn "wv-transit has no CRYPTO_SERVICE_ENDPOINT, so transit-engine will exit at boot."
+    warn "recreate it as in docs/operations/local-testing.md (The UI)."
+  fi
+  unset transit_env
+fi
+
 start_stack() {
   bold "Starting"
   for c in "${CONTAINERS[@]}"; do

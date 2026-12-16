@@ -10,8 +10,11 @@
 //! variable:
 //!
 //! - **`DATABASE_URL` is set**: `PgTransitKeyBackend` is used.  Keys live in
-//!   `system.key_descriptors`, wrapped under `VAULT_ROOT_KEY`, and are read
-//!   from there on every request, so every replica agrees.
+//!   `system.key_descriptors`, wrapped by crypto-service
+//!   (`CRYPTO_SERVICE_ENDPOINT`, required), and are read from there on every
+//!   request, so every replica agrees. `VAULT_ROOT_KEY` is optional: it reads
+//!   keys wrapped before migration 053 and keeps their legacy copy for older
+//!   transit pods, until the cleanup step removes it.
 //! - **`DATABASE_URL` is absent**: `InMemoryTransitKeyStore` is used.  All
 //!   state is lost when the process exits.  Suitable for development and CI.
 //!
@@ -30,8 +33,16 @@
 //! `http://audit-service:50056` and can be overridden with the
 //! `AUDIT_SERVICE_ENDPOINT` environment variable. Audit failures are logged
 //! but never block or fail the operation.
+//!
+//! # Readiness
+//!
+//! `GET /ready` answers 503 until crypto-service has been reached once with
+//! this service's internal token and found unsealed (`health.rs`), so a
+//! rollout of pods that cannot use it stalls instead of replacing pods that
+//! can.
 
 mod audit_client;
+mod crypto_client;
 mod health;
 mod http;
 mod key_store;
@@ -39,6 +50,7 @@ mod operations;
 mod pg_store;
 mod policy_client;
 
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 use axum::{routing::get, routing::post, Router};
@@ -51,6 +63,7 @@ use wslvault_core::config::DatabaseConfig;
 use wslvault_storage::pool::DbPool;
 
 use crate::audit_client::AuditClient;
+use crate::crypto_client::CryptoClient;
 use crate::http::{
     create_key_handler, decrypt_handler, encrypt_handler, hmac_handler, list_keys_handler,
     public_keys_handler, rewrap_handler, rotate_key_handler, sign_handler, verify_handler, ApiDoc,
@@ -88,9 +101,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Using `Arc<dyn TransitKeyStoreBackend>` here keeps AppState a single
     // concrete type regardless of which backend is active, which is required
     // for axum's `State` extractor.
+    // Ready once crypto-service has been reached (PostgreSQL backend), or at
+    // once (in-memory backend, which needs nothing else).
+    let ready = Arc::new(AtomicBool::new(false));
     let key_store: Arc<dyn TransitKeyStoreBackend> = match std::env::var("DATABASE_URL") {
         Ok(database_url) if !database_url.is_empty() => {
             info!("DATABASE_URL detected — using PostgreSQL transit key backend");
+
+            // Required, with no default: a pod without it must not start, so
+            // a rollout that forgot it stalls while the old pods keep serving.
+            let crypto_endpoint = std::env::var("CRYPTO_SERVICE_ENDPOINT")
+                .ok()
+                .filter(|e| !e.trim().is_empty())
+                .ok_or(
+                    "CRYPTO_SERVICE_ENDPOINT is required with DATABASE_URL: transit keys are \
+                     wrapped by crypto-service",
+                )?;
+            info!(crypto_endpoint = %crypto_endpoint, "using crypto-service endpoint");
+            let crypto = CryptoClient::new(crypto_endpoint.trim())
+                .map_err(|e| format!("CRYPTO_SERVICE_ENDPOINT is unusable: {e}"))?;
+            health::spawn_readiness_gate(crypto.clone(), ready.clone());
 
             let db_config = DatabaseConfig {
                 url: database_url,
@@ -104,13 +134,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             // Without this, a revoked token keeps working here until it expires.
             wslvault_storage::revocation_store::install_auth_revocation_checker(pool.clone());
-            let backend = PgTransitKeyBackend::new(pool)
-                .map_err(|e| format!("failed to initialise PG transit key backend: {}", e))?;
+            let backend = Arc::new(
+                PgTransitKeyBackend::new(pool, crypto)
+                    .map_err(|e| format!("failed to initialise PG transit key backend: {}", e))?,
+            );
+            // Versions wrapped before 053 that nobody reads get their
+            // crypto-service copy here.
+            backend.spawn_legacy_migration();
 
-            Arc::new(backend)
+            backend
         }
         _ => {
             info!("DATABASE_URL not set — using in-memory transit key backend");
+            ready.store(true, std::sync::atomic::Ordering::Release);
             Arc::new(InMemoryTransitKeyStore::new())
         }
     };
@@ -166,8 +202,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_state(state);
 
     let router = Router::new()
-        // Health probe
+        // Liveness and readiness probes
         .route("/health", get(health::health_handler))
+        .route("/ready", get(health::ready_handler).with_state(ready))
         .merge(transit_routes)
         // Swagger UI is served at /swagger-ui; the OpenAPI JSON is at
         // /api-docs/openapi.json for programmatic consumption.
