@@ -178,8 +178,7 @@ pub fn validate_request(req: &JsonRpcRequest) -> Option<JsonRpcResponse> {
 /// Returns `None` for notifications (requests whose `id` is null or absent)
 /// because the MCP/JSON-RPC spec prohibits sending a response to a notification.
 ///
-/// `ctx` carries the caller's identity (policies, principal) extracted from
-/// the inbound transport and forwarded verbatim to backend services.
+/// `ctx` carries the caller's token, the only identity sent to backends.
 pub async fn dispatch(
     req: JsonRpcRequest,
     state: &AppState,
@@ -335,6 +334,7 @@ mod tests {
             transit_engine_url: "http://127.0.0.1:19982".into(),
             audit_engine_url: "http://127.0.0.1:19983".into(),
             lease_manager_url: "http://127.0.0.1:19984".into(),
+            http: crate::http_client(crate::REQUEST_TIMEOUT).unwrap(),
             auth_required: false,
         }
     }
@@ -698,72 +698,6 @@ mod tests {
         );
     }
 
-    // -----------------------------------------------------------------------
-    // CallerContext — header extraction
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn caller_context_from_headers_extracts_policies_and_principal_id() {
-        use crate::tools::caller_context_from_headers;
-        use axum::http::HeaderMap;
-
-        let mut headers = HeaderMap::new();
-        headers.insert("x-policies", "read_secrets,write_secrets".parse().unwrap());
-        headers.insert("x-principal-id", "user-abc-123".parse().unwrap());
-
-        let ctx = caller_context_from_headers(&headers);
-
-        assert_eq!(
-            ctx.policies.as_deref(),
-            Some("read_secrets,write_secrets"),
-            "X-Policies header must be captured in CallerContext.policies"
-        );
-        assert_eq!(
-            ctx.principal_id.as_deref(),
-            Some("user-abc-123"),
-            "X-Principal-Id header must be captured in CallerContext.principal_id"
-        );
-    }
-
-    #[test]
-    fn caller_context_from_headers_yields_none_for_absent_headers() {
-        use crate::tools::caller_context_from_headers;
-        use axum::http::HeaderMap;
-
-        let headers = HeaderMap::new();
-        let ctx = caller_context_from_headers(&headers);
-
-        assert!(
-            ctx.policies.is_none(),
-            "absent X-Policies must produce None in CallerContext.policies"
-        );
-        assert!(
-            ctx.principal_id.is_none(),
-            "absent X-Principal-Id must produce None in CallerContext.principal_id"
-        );
-    }
-
-    #[test]
-    fn caller_context_from_headers_treats_empty_value_as_none() {
-        use crate::tools::caller_context_from_headers;
-        use axum::http::HeaderMap;
-
-        let mut headers = HeaderMap::new();
-        headers.insert("x-policies", "".parse().unwrap());
-        headers.insert("x-principal-id", "".parse().unwrap());
-
-        let ctx = caller_context_from_headers(&headers);
-
-        assert!(
-            ctx.policies.is_none(),
-            "empty X-Policies must produce None (not an empty string)"
-        );
-        assert!(
-            ctx.principal_id.is_none(),
-            "empty X-Principal-Id must produce None (not an empty string)"
-        );
-    }
-
     #[tokio::test]
     async fn tools_call_with_caller_context_reaches_dispatch_tool() {
         // Verify that a non-default CallerContext is accepted end-to-end by the
@@ -783,8 +717,6 @@ mod tests {
         };
         let state = unreachable_state();
         let ctx = CallerContext {
-            policies: Some("read_secrets".into()),
-            principal_id: Some("svc-account-1".into()),
             token: Some("test-token".into()),
         };
         let resp = dispatch(req, &state, ctx)
