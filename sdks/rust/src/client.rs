@@ -293,6 +293,27 @@ pub struct ApiKeyAuthResponse {
 // HTTP client helpers
 // ---------------------------------------------------------------------------
 
+/// A secret path as URL path segments. See `wslvault_core::url_path`.
+fn url_path(path: &str) -> Result<String, VaultClientError> {
+    wslvault_core::url_path::encode_path(path).map_err(VaultClientError::InvalidPath)
+}
+
+/// A name (key, lease, policy, tenant) as one URL path segment.
+fn url_segment(name: &str) -> Result<String, VaultClientError> {
+    wslvault_core::url_path::encode_segment(name).map_err(VaultClientError::InvalidPath)
+}
+
+/// `base` with `params` form-encoded as its query string.
+fn with_query<V: AsRef<str>>(base: &str, params: &[(&str, V)]) -> Result<String, VaultClientError> {
+    if params.is_empty() {
+        return Ok(base.to_string());
+    }
+    let pairs = params.iter().map(|(k, v)| (*k, v.as_ref()));
+    reqwest::Url::parse_with_params(base, pairs)
+        .map(String::from)
+        .map_err(|e| VaultClientError::Config(e.to_string()))
+}
+
 /// Returns true when the HTTP status code represents a transient error that
 /// should be retried with backoff.
 /// Whether a transport-level failure is worth another attempt.
@@ -341,7 +362,11 @@ impl VaultClient {
 
     /// Read a secret at the given path.
     pub async fn read_secret(&self, path: &str) -> Result<SecretData, VaultClientError> {
-        let url = format!("{}/v1/secret/data/{}", self.config.endpoint, path);
+        let url = format!(
+            "{}/v1/secret/data/{}",
+            self.config.endpoint,
+            url_path(path)?
+        );
         let mut raw: Value = self.get(&url).await?;
         // On the wire `data` is base64(JSON object), not an object.
         let ser = VaultClientError::Serialization;
@@ -359,7 +384,11 @@ impl VaultClient {
         path: &str,
         data: Value,
     ) -> Result<WriteResponse, VaultClientError> {
-        let url = format!("{}/v1/secret/data/{}", self.config.endpoint, path);
+        let url = format!(
+            "{}/v1/secret/data/{}",
+            self.config.endpoint,
+            url_path(path)?
+        );
         let plain = serde_json::to_vec(&data)
             .map_err(|e| VaultClientError::Serialization(e.to_string()))?;
         // The server takes `data` as base64 of the stored bytes, not as an object.
@@ -369,7 +398,10 @@ impl VaultClient {
 
     /// List secret paths under the given prefix.
     pub async fn list_secrets(&self, prefix: &str) -> Result<ListResponse, VaultClientError> {
-        let url = format!("{}/v1/secret/list?prefix={}", self.config.endpoint, prefix);
+        let url = with_query(
+            &format!("{}/v1/secret/list", self.config.endpoint),
+            &[("prefix", prefix)],
+        )?;
         self.get(&url).await
     }
 
@@ -379,7 +411,11 @@ impl VaultClient {
         path: &str,
         versions: &[u32],
     ) -> Result<(), VaultClientError> {
-        let url = format!("{}/v1/secret/delete/{}", self.config.endpoint, path);
+        let url = format!(
+            "{}/v1/secret/delete/{}",
+            self.config.endpoint,
+            url_path(path)?
+        );
         let body = serde_json::json!({ "versions": versions });
         self.post_empty(&url, &body).await
     }
@@ -401,13 +437,21 @@ impl VaultClient {
 
     /// Get a policy by name.
     pub async fn get_policy(&self, name: &str) -> Result<PolicyResponse, VaultClientError> {
-        let url = format!("{}/v1/policies/{}", self.config.endpoint, name);
+        let url = format!(
+            "{}/v1/policies/{}",
+            self.config.endpoint,
+            url_segment(name)?
+        );
         self.get(&url).await
     }
 
     /// Delete a policy by name.
     pub async fn delete_policy(&self, name: &str) -> Result<(), VaultClientError> {
-        let url = format!("{}/v1/policies/{}", self.config.endpoint, name);
+        let url = format!(
+            "{}/v1/policies/{}",
+            self.config.endpoint,
+            url_segment(name)?
+        );
         self.delete_empty(&url).await
     }
 
@@ -449,17 +493,10 @@ impl VaultClient {
             params.push(("offset", offset.to_string()));
         }
 
-        let query_string = params
-            .iter()
-            .map(|(k, v)| format!("{}={}", k, v))
-            .collect::<Vec<_>>()
-            .join("&");
-
-        let url = if query_string.is_empty() {
-            format!("{}/v1/audit/events", self.config.endpoint)
-        } else {
-            format!("{}/v1/audit/events?{}", self.config.endpoint, query_string)
-        };
+        let url = with_query(
+            &format!("{}/v1/audit/events", self.config.endpoint),
+            &params,
+        )?;
 
         self.get(&url).await
     }
@@ -477,13 +514,21 @@ impl VaultClient {
 
     /// Retrieve a lease by its UUID.
     pub async fn get_lease(&self, lease_id: &str) -> Result<LeaseRecord, VaultClientError> {
-        let url = format!("{}/v1/leases/{}", self.config.endpoint, lease_id);
+        let url = format!(
+            "{}/v1/leases/{}",
+            self.config.endpoint,
+            url_segment(lease_id)?
+        );
         self.get(&url).await
     }
 
     /// Revoke a lease immediately.
     pub async fn revoke_lease(&self, lease_id: &str) -> Result<(), VaultClientError> {
-        let url = format!("{}/v1/leases/{}/revoke", self.config.endpoint, lease_id);
+        let url = format!(
+            "{}/v1/leases/{}/revoke",
+            self.config.endpoint,
+            url_segment(lease_id)?
+        );
         self.post_empty(&url, &serde_json::json!({})).await
     }
 
@@ -493,7 +538,11 @@ impl VaultClient {
         lease_id: &str,
         increment_secs: i64,
     ) -> Result<LeaseRenewResponse, VaultClientError> {
-        let url = format!("{}/v1/leases/{}/renew", self.config.endpoint, lease_id);
+        let url = format!(
+            "{}/v1/leases/{}/renew",
+            self.config.endpoint,
+            url_segment(lease_id)?
+        );
         let body = serde_json::json!({ "increment_seconds": increment_secs });
         self.post(&url, &body).await
     }
@@ -508,7 +557,11 @@ impl VaultClient {
         key_name: &str,
         plaintext: &str,
     ) -> Result<TransitEncryptResponse, VaultClientError> {
-        let url = format!("{}/v1/transit/encrypt/{}", self.config.endpoint, key_name);
+        let url = format!(
+            "{}/v1/transit/encrypt/{}",
+            self.config.endpoint,
+            url_segment(key_name)?
+        );
         let body = serde_json::json!({ "plaintext": plaintext });
         self.post(&url, &body).await
     }
@@ -519,7 +572,11 @@ impl VaultClient {
         key_name: &str,
         ciphertext: &str,
     ) -> Result<TransitDecryptResponse, VaultClientError> {
-        let url = format!("{}/v1/transit/decrypt/{}", self.config.endpoint, key_name);
+        let url = format!(
+            "{}/v1/transit/decrypt/{}",
+            self.config.endpoint,
+            url_segment(key_name)?
+        );
         let body = serde_json::json!({ "ciphertext": ciphertext });
         self.post(&url, &body).await
     }
@@ -530,7 +587,11 @@ impl VaultClient {
         key_name: &str,
         data: &str,
     ) -> Result<TransitSignResponse, VaultClientError> {
-        let url = format!("{}/v1/transit/sign/{}", self.config.endpoint, key_name);
+        let url = format!(
+            "{}/v1/transit/sign/{}",
+            self.config.endpoint,
+            url_segment(key_name)?
+        );
         let body = serde_json::json!({ "data": data });
         self.post(&url, &body).await
     }
@@ -542,7 +603,11 @@ impl VaultClient {
         data: &str,
         signature: &str,
     ) -> Result<TransitVerifyResponse, VaultClientError> {
-        let url = format!("{}/v1/transit/verify/{}", self.config.endpoint, key_name);
+        let url = format!(
+            "{}/v1/transit/verify/{}",
+            self.config.endpoint,
+            url_segment(key_name)?
+        );
         let body = serde_json::json!({ "data": data, "signature": signature });
         self.post(&url, &body).await
     }
@@ -553,7 +618,11 @@ impl VaultClient {
         key_name: &str,
         data: &str,
     ) -> Result<TransitHmacResponse, VaultClientError> {
-        let url = format!("{}/v1/transit/hmac/{}", self.config.endpoint, key_name);
+        let url = format!(
+            "{}/v1/transit/hmac/{}",
+            self.config.endpoint,
+            url_segment(key_name)?
+        );
         let body = serde_json::json!({ "data": data });
         self.post(&url, &body).await
     }
@@ -565,7 +634,11 @@ impl VaultClient {
         &self,
         key_name: &str,
     ) -> Result<TransitKeyResponse, VaultClientError> {
-        let url = format!("{}/v1/transit/keys/{}", self.config.endpoint, key_name);
+        let url = format!(
+            "{}/v1/transit/keys/{}",
+            self.config.endpoint,
+            url_segment(key_name)?
+        );
         // The service expects a POST with no body for key creation.
         self.post(&url, &serde_json::json!({})).await
     }
@@ -579,7 +652,8 @@ impl VaultClient {
     ) -> Result<TransitKeyRotateResponse, VaultClientError> {
         let url = format!(
             "{}/v1/transit/keys/{}/rotate",
-            self.config.endpoint, key_name
+            self.config.endpoint,
+            url_segment(key_name)?
         );
         self.post(&url, &serde_json::json!({})).await
     }
@@ -601,7 +675,11 @@ impl VaultClient {
 
     /// Get a tenant by its UUID.
     pub async fn get_tenant(&self, tenant_id: &str) -> Result<TenantResponse, VaultClientError> {
-        let url = format!("{}/v1/tenants/{}", self.config.endpoint, tenant_id);
+        let url = format!(
+            "{}/v1/tenants/{}",
+            self.config.endpoint,
+            url_segment(tenant_id)?
+        );
         self.get(&url).await
     }
 
@@ -613,7 +691,11 @@ impl VaultClient {
 
     /// Soft-delete a tenant by its UUID.
     pub async fn delete_tenant(&self, tenant_id: &str) -> Result<(), VaultClientError> {
-        let url = format!("{}/v1/tenants/{}", self.config.endpoint, tenant_id);
+        let url = format!(
+            "{}/v1/tenants/{}",
+            self.config.endpoint,
+            url_segment(tenant_id)?
+        );
         self.delete_empty(&url).await
     }
 
@@ -640,7 +722,11 @@ impl VaultClient {
 
     /// Revoke an API key by its UUID.
     pub async fn revoke_api_key(&self, key_id: &str) -> Result<(), VaultClientError> {
-        let url = format!("{}/v1/api-keys/{}", self.config.endpoint, key_id);
+        let url = format!(
+            "{}/v1/api-keys/{}",
+            self.config.endpoint,
+            url_segment(key_id)?
+        );
         self.delete_empty(&url).await
     }
 
@@ -650,7 +736,11 @@ impl VaultClient {
         &self,
         key_id: &str,
     ) -> Result<ApiKeyCreateResponse, VaultClientError> {
-        let url = format!("{}/v1/api-keys/{}/rotate", self.config.endpoint, key_id);
+        let url = format!(
+            "{}/v1/api-keys/{}/rotate",
+            self.config.endpoint,
+            url_segment(key_id)?
+        );
         self.post(&url, &serde_json::json!({})).await
     }
 
@@ -923,5 +1013,48 @@ mod tests {
         let resp: AuditQueryResponse = serde_json::from_value(body).unwrap();
         assert_eq!(resp.events[0].event_id, "evt-001");
         assert_eq!(resp.events[0].verified, Some(true));
+    }
+
+    /// Every method that puts a caller's path or name in a URL refuses a dot
+    /// segment before sending. Nothing listens on the endpoint, so a request
+    /// that went out would fail as a connection error, not `InvalidPath`.
+    #[tokio::test]
+    async fn paths_and_names_with_dot_segments_are_never_sent() {
+        let c = VaultClient::builder()
+            .endpoint("http://127.0.0.1:1")
+            .max_retries(0)
+            .build()
+            .unwrap();
+        macro_rules! refused {
+            ($call:expr) => {
+                assert!(
+                    matches!($call.await, Err(VaultClientError::InvalidPath(_))),
+                    "{}",
+                    stringify!($call)
+                )
+            };
+        }
+        let (p, n) = ("../destroy/x", "..");
+        refused!(c.read_secret(p));
+        refused!(c.write_secret(p, serde_json::json!({})));
+        refused!(c.delete_secret(p, &[]));
+        refused!(c.get_policy(n));
+        refused!(c.delete_policy(n));
+        refused!(c.get_lease(n));
+        refused!(c.revoke_lease(n));
+        refused!(c.renew_lease(n, 60));
+        refused!(c.transit_encrypt(n, "x"));
+        refused!(c.transit_decrypt(n, "x"));
+        refused!(c.transit_sign(n, "x"));
+        refused!(c.transit_verify(n, "x", "y"));
+        refused!(c.transit_hmac(n, "x"));
+        refused!(c.transit_create_key(n));
+        refused!(c.transit_rotate_key(n));
+        refused!(c.get_tenant(n));
+        refused!(c.delete_tenant(n));
+        refused!(c.revoke_api_key(n));
+        refused!(c.rotate_api_key(n));
+        // One name holding a dot part is refused too, not sent as "..%2Fx".
+        refused!(c.get_policy("../x"));
     }
 }

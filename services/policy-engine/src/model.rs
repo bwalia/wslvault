@@ -18,6 +18,10 @@ pub struct PolicyDocument {
     pub name: String,
     /// Ordered list of rules applied during evaluation.
     pub rules: Vec<PolicyRule>,
+    /// The stored document could not be decoded and `rules` is the deny-all
+    /// enforced in its place. Only ever set on reads; never stored.
+    #[serde(skip)]
+    pub unreadable: bool,
 }
 
 /// A single rule within a policy: a set of path patterns paired with the
@@ -111,6 +115,7 @@ mod tests {
                 paths: vec!["secret/*".to_string()],
                 capabilities: [Capability::Read, Capability::List].into(),
             }],
+            unreadable: false,
         };
         let serialized = serde_json::to_string(&doc).expect("serialize");
         let deserialized: PolicyDocument = serde_json::from_str(&serialized).expect("deserialize");

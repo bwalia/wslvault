@@ -91,7 +91,11 @@ pub async fn execute(args: IntegrationArgs, ctx: &CommandContext) -> anyhow::Res
             println!("{}", serde_json::to_string_pretty(&body)?);
         }
         IntegrationCommands::Sync { name } => {
-            let url = format!("{}/v1/sys/integrations/{}/sync", base, name);
+            let url = format!(
+                "{}/v1/sys/integrations/{}/sync",
+                base,
+                crate::url_segment(&name)?
+            );
             let mut req = client.post(&url);
             if let Some(ref t) = ctx.token {
                 req = req.bearer_auth(t);
@@ -107,7 +111,11 @@ pub async fn execute(args: IntegrationArgs, ctx: &CommandContext) -> anyhow::Res
             }
         }
         IntegrationCommands::Status { name } => {
-            let url = format!("{}/v1/sys/integrations/{}/status", base, name);
+            let url = format!(
+                "{}/v1/sys/integrations/{}/status",
+                base,
+                crate::url_segment(&name)?
+            );
             let mut req = client.get(&url);
             if let Some(ref t) = ctx.token {
                 req = req.bearer_auth(t);
@@ -117,7 +125,11 @@ pub async fn execute(args: IntegrationArgs, ctx: &CommandContext) -> anyhow::Res
             println!("{}", serde_json::to_string_pretty(&body)?);
         }
         IntegrationCommands::Remove { name } => {
-            let url = format!("{}/v1/sys/integrations/{}", base, name);
+            let url = format!(
+                "{}/v1/sys/integrations/{}",
+                base,
+                crate::url_segment(&name)?
+            );
             let mut req = client.delete(&url);
             if let Some(ref t) = ctx.token {
                 req = req.bearer_auth(t);

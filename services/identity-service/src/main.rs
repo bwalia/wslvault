@@ -210,14 +210,11 @@ async fn main() -> Result<(), anyhow::Error> {
         e
     })?;
 
-    let token_manager = TokenManager::with_issuer_audience(
+    let mut token_manager = TokenManager::with_issuer_audience(
         &config.jwt_secret,
         &config.jwt_issuer,
         &config.jwt_audience,
     );
-    // Clone the token manager before it is consumed by `IdentityServiceImpl`
-    // so the same signing secret is available to the API key HTTP exchange endpoint.
-    let token_manager_for_api_keys = token_manager.clone();
     let principal_store = PrincipalStore::new();
 
     // Build the optional mTLS manager when mTLS authentication is enabled.
@@ -448,6 +445,11 @@ async fn main() -> Result<(), anyhow::Error> {
     }
 
     let signing_key_pool = revocation_pool.clone();
+    // So the legacy HS256 path refuses a deleted tenant too.
+    token_manager.tenant_pool = signing_key_pool.clone();
+    // Cloned before `IdentityServiceImpl` consumes it, so the API key exchange
+    // and the login methods sign with the same secret.
+    let token_manager_for_api_keys = token_manager.clone();
     // Cloned here because `revocation_pool` is moved into the gRPC service
     // below, and the invitation routes are built afterwards.
     let invitation_pool = revocation_pool.clone();

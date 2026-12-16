@@ -110,21 +110,29 @@ impl PgSecretBackend {
     ///
     /// Built from the row as written: `updated_at` is when the write took the
     /// row's lock (046), which peers order writes by.
+    ///
+    /// `custom_metadata` is the write's own, which sets the secret's labels
+    /// (048): peers apply it as this write did. None from a rollback or a
+    /// confirmed rotation, which set no labels, so peers keep theirs. Not the
+    /// row's labels: a write that sets none would carry this region's over
+    /// the ones a peer was given.
     async fn announce_current(
         &self,
         conn: &mut sqlx::PgConnection,
         tenant_id: &TenantId,
         path: &str,
+        custom_metadata: Option<&HashMap<String, String>>,
     ) -> Result<(), VaultError> {
         sqlx::query(
             r#"
             INSERT INTO system.replication_events (event_type, source_region, payload)
             SELECT 'secret_upsert', $1, jsonb_build_object(
-                       'tenant_id',  s.tenant_id,
-                       'path',       s.path,
-                       'ciphertext', v.ciphertext,
-                       'dek_id',     v.dek_id,
-                       'updated_at', s.updated_at)
+                       'tenant_id',       s.tenant_id,
+                       'path',            s.path,
+                       'ciphertext',      v.ciphertext,
+                       'dek_id',          v.dek_id,
+                       'updated_at',      s.updated_at,
+                       'custom_metadata', $4::jsonb)
             FROM shared.secrets s
             JOIN shared.secret_versions v
               ON v.secret_id = s.id AND v.version = s.current_version
@@ -134,6 +142,7 @@ impl PgSecretBackend {
         .bind(&self.region_id)
         .bind(tenant_id.as_uuid())
         .bind(path)
+        .bind(custom_metadata.map(|m| serde_json::json!(m)))
         .execute(conn)
         .await
         .map_err(|e| VaultError::Database {
@@ -267,17 +276,8 @@ impl SecretStoreBackend for PgSecretBackend {
             });
         }
 
-        // `None` keeps the stored value: KV v2 and gRPC writes carry no labels.
-        let environment: Option<SecretEnvironment> = custom_metadata
-            .get("environment")
-            .and_then(|s| s.parse().ok());
-        let tags: Option<Vec<String>> = custom_metadata.get("tags").map(|s| {
-            s.split(',')
-                .map(str::trim)
-                .filter(|t| !t.is_empty())
-                .map(str::to_string)
-                .collect()
-        });
+        let (environment, tags): (Option<SecretEnvironment>, Option<Vec<String>>) =
+            secret_store::labels_from_metadata(&custom_metadata);
 
         let (secret_id, version) = secret_store::upsert_secret_version(
             scope.conn(),
@@ -296,7 +296,8 @@ impl SecretStoreBackend for PgSecretBackend {
         )
         .await?;
 
-        self.announce_current(scope.conn(), &tid, path).await?;
+        self.announce_current(scope.conn(), &tid, path, Some(&custom_metadata))
+            .await?;
         scope.commit().await?;
 
         Ok((secret_id.to_string(), version))
@@ -482,7 +483,8 @@ impl SecretStoreBackend for PgSecretBackend {
             secret_store::confirm_rotation(scope.conn(), &tid, path, rotation_id, confirmed_by)
                 .await?;
         // The new version is now the value: peers take it as a write.
-        self.announce_current(scope.conn(), &tid, path).await?;
+        self.announce_current(scope.conn(), &tid, path, None)
+            .await?;
         scope.commit().await?;
         Ok(out)
     }
@@ -500,7 +502,8 @@ impl SecretStoreBackend for PgSecretBackend {
             secret_store::rollback_secret(scope.conn(), &tid, path, target_version, rolled_back_by)
                 .await?;
         // A rollback writes the old value as a new version: so do peers.
-        self.announce_current(scope.conn(), &tid, path).await?;
+        self.announce_current(scope.conn(), &tid, path, None)
+            .await?;
         scope.commit().await?;
         Ok(out)
     }
@@ -650,6 +653,72 @@ mod tests {
     #[test]
     fn destroy_with_nothing_live_is_a_no_op() {
         assert!(resolve_destroy_targets(&[], &[]).is_empty());
+    }
+
+    /// A write's event carries the custom metadata that set its labels (048);
+    /// a rollback's carries none, since it sets none.
+    #[tokio::test]
+    async fn a_writes_labels_travel_in_its_event() {
+        let Ok(url) = std::env::var("DATABASE_URL") else {
+            return;
+        };
+        let pool = DbPool::connect(&wslvault_core::config::DatabaseConfig {
+            url,
+            ..Default::default()
+        })
+        .await
+        .expect("DATABASE_URL is set but unreachable");
+        let tenant = uuid::Uuid::now_v7();
+        // Cross-tenant: creating a tenant also creates its quota row, which is
+        // row-level secured.
+        let mut scope = pool
+            .begin_cross_tenant("test: create tenant")
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO system.tenants (id, slug, display_name, tier, root_key_id)
+             VALUES ($1, $2, 'labels test', 'shared', 'test')",
+        )
+        .bind(tenant)
+        .bind(format!("labels-test-{tenant}"))
+        .execute(scope.conn())
+        .await
+        .unwrap();
+        scope.commit().await.unwrap();
+
+        let backend = PgSecretBackend::new(pool.clone());
+        let tid = tenant.to_string();
+        let meta = HashMap::from([
+            ("environment".to_string(), "TEST".to_string()),
+            ("owner".to_string(), "billing".to_string()),
+        ]);
+        backend
+            .put(
+                &tid,
+                "app/labels",
+                "ct".into(),
+                "dek".into(),
+                None,
+                meta.clone(),
+                None,
+            )
+            .await
+            .unwrap();
+        backend
+            .rollback(&tid, "app/labels", 1, "test")
+            .await
+            .unwrap();
+
+        let sent: Vec<serde_json::Value> = sqlx::query_scalar(
+            "SELECT payload->'custom_metadata' FROM system.replication_events
+             WHERE event_type = 'secret_upsert' AND payload->>'tenant_id' = $1
+             ORDER BY txid, seq",
+        )
+        .bind(&tid)
+        .fetch_all(pool.inner())
+        .await
+        .unwrap();
+        assert_eq!(sent, vec![serde_json::json!(meta), serde_json::Value::Null]);
     }
 
     #[test]

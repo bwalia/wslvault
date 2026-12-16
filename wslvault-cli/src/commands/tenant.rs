@@ -88,7 +88,7 @@ pub async fn execute(args: TenantArgs, ctx: &CommandContext) -> anyhow::Result<(
             output::print_value(&resp_body, &ctx.format)?;
         }
         TenantCommands::Get { id } => {
-            let mut req = client.get(format!("{}/v1/tenants/{}", base, id));
+            let mut req = client.get(format!("{}/v1/tenants/{}", base, crate::url_segment(&id)?));
             if let Some(ref t) = ctx.token {
                 req = req.bearer_auth(t);
             }
@@ -105,7 +105,8 @@ pub async fn execute(args: TenantArgs, ctx: &CommandContext) -> anyhow::Result<(
             output::print_value(&resp_body, &ctx.format)?;
         }
         TenantCommands::Delete { id } => {
-            let mut req = client.delete(format!("{}/v1/tenants/{}", base, id));
+            let mut req =
+                client.delete(format!("{}/v1/tenants/{}", base, crate::url_segment(&id)?));
             if let Some(ref t) = ctx.token {
                 req = req.bearer_auth(t);
             }

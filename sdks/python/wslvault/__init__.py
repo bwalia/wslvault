@@ -41,6 +41,7 @@ from .exceptions import (
     VaultAuthError,
     VaultConnectionError,
     VaultError,
+    VaultInvalidPathError,
     VaultNotFoundError,
     VaultPermissionError,
 )
@@ -54,6 +55,7 @@ __all__ = [
     "VaultNotFoundError",
     "VaultApiError",
     "VaultConnectionError",
+    "VaultInvalidPathError",
 ]
 
 __version__ = "0.1.0"
