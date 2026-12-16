@@ -561,37 +561,9 @@ pub async fn get_secret(
     // Decrypt the stored ciphertext via the crypto-service.
     let aad = format!("{}:{}", tenant_id, normalized_path).into_bytes();
 
-    let mut crypto_client = match Ok::<_, tonic::transport::Error>(
-        crypto_proto::crypto_service_client::CryptoServiceClient::new(
-            wslvault_core::grpc_auth::authed(state.crypto_channel.clone()),
-        ),
-    ) {
-        Ok(c) => c,
-        Err(e) => {
-            error!(error = %e, "crypto-service connect failed");
-            state
-                .audit_client
-                .emit(
-                    &tenant_id,
-                    &principal_id,
-                    "secret.read",
-                    &normalized_path,
-                    "failure",
-                    &format!("crypto-service unavailable: {}", e),
-                    "",
-                    &client_ip,
-                )
-                .await;
-            return (
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(ApiError {
-                    code: "service_unavailable",
-                    message: format!("crypto-service unavailable: {}", e),
-                }),
-            )
-                .into_response();
-        }
-    };
+    let mut crypto_client = crypto_proto::crypto_service_client::CryptoServiceClient::new(
+        wslvault_core::grpc_auth::authed(state.crypto_channel.clone()),
+    );
 
     // Crypto-service expects "<dek_id>:<ciphertext_b64>" in the ciphertext_b64 field
     let combined_ciphertext = format!("{}:{}", ver_entry.dek_id, ver_entry.ciphertext);
@@ -809,37 +781,9 @@ pub async fn put_secret(
 
     let aad = format!("{}:{}", tenant_id, normalized_path).into_bytes();
 
-    let mut crypto_client = match Ok::<_, tonic::transport::Error>(
-        crypto_proto::crypto_service_client::CryptoServiceClient::new(
-            wslvault_core::grpc_auth::authed(state.crypto_channel.clone()),
-        ),
-    ) {
-        Ok(c) => c,
-        Err(e) => {
-            error!(error = %e, "crypto-service connect failed");
-            state
-                .audit_client
-                .emit(
-                    &tenant_id,
-                    &principal_id,
-                    "secret.write",
-                    &normalized_path,
-                    "failure",
-                    &format!("crypto-service unavailable: {}", e),
-                    "",
-                    &client_ip,
-                )
-                .await;
-            return (
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(ApiError {
-                    code: "service_unavailable",
-                    message: format!("crypto-service unavailable: {}", e),
-                }),
-            )
-                .into_response();
-        }
-    };
+    let mut crypto_client = crypto_proto::crypto_service_client::CryptoServiceClient::new(
+        wslvault_core::grpc_auth::authed(state.crypto_channel.clone()),
+    );
 
     let encrypt_resp = match crypto_client
         .encrypt(crypto_proto::EncryptRequest {
@@ -1692,24 +1636,9 @@ pub async fn initiate_rotation(
     };
 
     let aad = format!("{}:{}", tenant_id, normalized_path).into_bytes();
-    let mut crypto_client = match Ok::<_, tonic::transport::Error>(
-        crypto_proto::crypto_service_client::CryptoServiceClient::new(
-            wslvault_core::grpc_auth::authed(state.crypto_channel.clone()),
-        ),
-    ) {
-        Ok(c) => c,
-        Err(e) => {
-            error!(error = %e, "crypto-service connect failed");
-            return (
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(ApiError {
-                    code: "service_unavailable",
-                    message: format!("crypto-service unavailable: {}", e),
-                }),
-            )
-                .into_response();
-        }
-    };
+    let mut crypto_client = crypto_proto::crypto_service_client::CryptoServiceClient::new(
+        wslvault_core::grpc_auth::authed(state.crypto_channel.clone()),
+    );
 
     let encrypt_resp = match crypto_client
         .encrypt(crypto_proto::EncryptRequest {

@@ -303,10 +303,6 @@ pub async fn replace_recovery_codes(
     Ok(())
 }
 
-/// Burn a recovery code. Returns whether an unused one matched.
-///
-/// Single-use is enforced by `used_at IS NULL` in the UPDATE rather than a
-/// read-then-write, so two requests racing the same code cannot both succeed.
 /// How many recovery codes a key holds, and how many are still usable.
 ///
 /// Counts only — the codes themselves are unrecoverable by design, and a hash
@@ -330,6 +326,10 @@ pub async fn count_recovery_codes(
     Ok((row.get("total"), row.get("unused")))
 }
 
+/// Burn a recovery code. Returns whether an unused one matched.
+///
+/// Single-use is enforced by `used_at IS NULL` in the UPDATE rather than a
+/// read-then-write, so two requests racing the same code cannot both succeed.
 pub async fn consume_recovery_code(
     conn: &mut PgConnection,
     api_key_id: Uuid,

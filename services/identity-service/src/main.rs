@@ -721,8 +721,10 @@ async fn main() -> Result<(), anyhow::Error> {
     use utoipa::OpenApi as _;
     use utoipa_swagger_ui::SwaggerUi;
 
-    // Business routes trust tenant-identity headers, so they require
-    // gateway-origin authentication (shared X-Gateway-Auth secret). Health
+    // Business routes authenticate each caller themselves: `resolve_identity`
+    // (the signed token), or the credential a login route exchanges. The
+    // `GatewayAuth` layer added below does nothing while VAULT_GATEWAY_SECRET
+    // is unset, as it is in Helm, so it is not what protects them. Health
     // probes and the Swagger docs are intentionally left open.
     // Fold optional auth-method routers into the protected route set.
     // Each is `Option<Router>` — absent when the feature is not configured.
