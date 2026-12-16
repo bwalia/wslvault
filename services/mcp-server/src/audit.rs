@@ -122,8 +122,8 @@ impl AuditClient {
                 }
             };
             let req = audit_proto::EmitEventRequest {
-                tenant_id: identity.tenant_id,
-                principal_id: identity.principal_id,
+                tenant_id: identity.tenant_id.clone(),
+                principal_id: identity.principal_id.clone(),
                 action: "mcp.tool_call".into(),
                 resource: resource(&tool),
                 outcome: if success { "success" } else { "failure" }.into(),
@@ -142,6 +142,8 @@ impl AuditClient {
                 error = %failure,
                 tool,
                 success,
+                tenant_id = %identity.tenant_id,
+                principal_id = %identity.principal_id,
                 "MCP tool call ran but its audit record was not stored"
             );
         });
