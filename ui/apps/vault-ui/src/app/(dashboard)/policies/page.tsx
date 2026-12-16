@@ -394,7 +394,12 @@ export default function PoliciesPage() {
         onClose={() => { setDeleteTarget(null); remove.clearError() }}
         onConfirm={onDelete}
         title="Delete policy"
-        description={`Delete policy "${deleteTarget?.name}"? This may revoke access for API keys using this policy.`}
+        description={
+          `Delete policy "${deleteTarget?.name}"? This may revoke access for API keys using this policy.` +
+          (deleteTarget?.unreadable
+            ? ' Its stored document can\'t be read by this version of WSLVault. Deleting it removes that document, and its denies, in every region: check which region wrote it first.'
+            : '')
+        }
         confirmLabel="Delete"
         loading={remove.pending}
         error={remove.error}

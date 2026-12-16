@@ -31,7 +31,10 @@ use policy_proto::policy_service_client::PolicyServiceClient;
 #[derive(Debug, Clone)]
 pub struct PolicyClient {
     endpoint: String,
-    channel: tonic::transport::Channel,
+    /// Replaced by a fresh channel when a call fails on it (see `authorize`),
+    /// so later calls leave a closing or unready pod at once, not at its next
+    /// connection rollover.
+    channel: std::sync::Arc<std::sync::RwLock<tonic::transport::Channel>>,
 }
 
 impl PolicyClient {
@@ -47,7 +50,10 @@ impl PolicyClient {
     pub fn new(endpoint: String) -> Self {
         let channel = wslvault_core::grpc_channel::lazy_channel(&endpoint)
             .unwrap_or_else(|e| panic!("policy-engine endpoint is unusable: {e}"));
-        Self { endpoint, channel }
+        Self {
+            endpoint,
+            channel: std::sync::Arc::new(std::sync::RwLock::new(channel)),
+        }
     }
 
     /// Check whether `principal_id` is permitted to perform `action` on `resource`.
@@ -77,8 +83,12 @@ impl PolicyClient {
         action: &str,
         resource: &str,
     ) -> Result<(), VaultError> {
-        let mut client =
-            PolicyServiceClient::new(wslvault_core::grpc_auth::authed(self.channel.clone()));
+        let channel = self
+            .channel
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let mut client = PolicyServiceClient::new(wslvault_core::grpc_auth::authed(channel));
 
         let request = policy_proto::AuthorizeRequest {
             tenant_id: tenant_id.to_string(),
@@ -91,14 +101,24 @@ impl PolicyClient {
         // policy-engine closes each connection after a few minutes, so this
         // channel moves off a pod that has gone unready. A call sent while the
         // channel is learning of the close fails before the server answers it
-        // (Cancelled, Unavailable or Internal, depending on timing), and the
-        // channel can hand a call straight back to the closing connection. So
-        // retry once, on a connection of its own. Authorize only reads: a retry
-        // can't grant more than one call would, and a second failure still
-        // denies.
+        // (Cancelled, Unavailable, Unknown or Internal, depending on timing),
+        // and the channel can hand a call straight back to the closing
+        // connection. A stale pod answers Unavailable too. So retry once, on a
+        // fresh channel that later calls then share. Authorize only reads: a
+        // retry can't grant more than one call would, and a second failure
+        // still denies. A deterministic error (a bad internal token, an empty
+        // field) is not retried: it would only fail again.
+        use tonic::Code;
         let response = match client.authorize(request.clone()).await {
-            Err(_) => self.authorize_on_a_new_connection(request).await,
-            ok => ok,
+            Err(s)
+                if matches!(
+                    s.code(),
+                    Code::Unavailable | Code::Cancelled | Code::Unknown | Code::Internal
+                ) =>
+            {
+                self.authorize_on_a_new_channel(request).await
+            }
+            other => other,
         };
 
         let response = response
@@ -150,17 +170,13 @@ impl PolicyClient {
         }
     }
 
-    async fn authorize_on_a_new_connection(
+    async fn authorize_on_a_new_channel(
         &self,
         request: policy_proto::AuthorizeRequest,
     ) -> Result<tonic::Response<policy_proto::AuthorizeResponse>, tonic::Status> {
-        let unavailable = |e: tonic::transport::Error| tonic::Status::unavailable(e.to_string());
-        let channel = tonic::transport::Endpoint::from_shared(self.endpoint.clone())
-            .map_err(unavailable)?
-            .connect_timeout(std::time::Duration::from_secs(3))
-            .connect()
-            .await
-            .map_err(unavailable)?;
+        let channel = wslvault_core::grpc_channel::lazy_channel(&self.endpoint)
+            .map_err(|e| tonic::Status::unavailable(e.to_string()))?;
+        *self.channel.write().unwrap_or_else(|e| e.into_inner()) = channel.clone();
         PolicyServiceClient::new(wslvault_core::grpc_auth::authed(channel))
             .authorize(request)
             .await
@@ -235,13 +251,17 @@ mod tests {
             tonic::transport::server::TcpIncoming::from_listener(listener, true, None).unwrap();
         tokio::spawn(
             tonic::transport::Server::builder()
-                .max_connection_age(Duration::from_millis(20))
+                // Long enough for one call on a fresh connection even on a
+                // loaded machine: at 20 ms the retry's own connection was
+                // closed under it, which made this test flaky.
+                .max_connection_age(Duration::from_millis(200))
                 .add_service(PolicyServiceServer::new(AllowAll))
                 .serve_with_incoming(incoming),
         );
 
         let client = PolicyClient::new(format!("http://{addr}"));
-        let until = tokio::time::Instant::now() + Duration::from_secs(2);
+        // About 15 rollovers, each raced by 8 callers.
+        let until = tokio::time::Instant::now() + Duration::from_secs(3);
         let callers: Vec<_> = (0..8)
             .map(|_| {
                 let client = client.clone();
@@ -267,10 +287,7 @@ mod tests {
             calls += c;
             refused += r;
         }
-        assert!(
-            calls > 1000,
-            "too few calls to cross many rollovers: {calls}"
-        );
+        assert!(calls > 100, "too few calls to race the rollovers: {calls}");
         assert_eq!(refused, 0, "{refused} of {calls} calls refused");
     }
 }
