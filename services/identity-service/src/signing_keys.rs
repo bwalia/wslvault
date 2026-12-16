@@ -849,8 +849,9 @@ mod tests {
     }
 
     /// A seal stops token issuance within [`PRIVATE_KEY_TTL`], with the same
-    /// 503 a cold cache gets, and a key cached within the TTL costs no call to
-    /// the crypto-service. Needs Postgres.
+    /// 503 a cold cache gets; a key cached within the TTL costs no call to the
+    /// crypto-service, and an expired one is reloaded into the cache once.
+    /// Needs Postgres.
     #[tokio::test]
     async fn a_seal_stops_token_issuance_within_the_key_ttl() {
         use std::sync::atomic::Ordering::SeqCst;
@@ -914,6 +915,21 @@ mod tests {
         assert!(
             matches!(mint().await, Err(IssueError::Unavailable)),
             "past the TTL a sealed vault must refuse tokens with 503"
+        );
+
+        // Unsealed again: the expired entry is reloaded once, then served
+        // from the cache, not unwrapped for every token.
+        fake.sealed.store(false, SeqCst);
+        mint()
+            .await
+            .expect("a token once crypto-service serves again");
+        let reloaded = fake.decrypts.load(SeqCst);
+        assert_eq!(reloaded, unwraps + 1, "the expired key is unwrapped again");
+        mint().await.expect("a token from the reloaded key");
+        assert_eq!(
+            fake.decrypts.load(SeqCst),
+            reloaded,
+            "the reloaded key must replace the expired entry in the cache"
         );
     }
 
