@@ -211,6 +211,12 @@ pub fn verify_code(secret_b32: &str, code: &str, now: i64) -> Option<i64> {
     None
 }
 
+/// The code an authenticator app shows for `secret_b32` at `now`.
+#[cfg(test)]
+pub fn code_at(secret_b32: &str, now: i64) -> String {
+    hotp(&base32_decode(secret_b32).unwrap(), step_at(now) as u64)
+}
+
 /// HOTP (RFC 4226) at a given counter — the primitive TOTP is built on.
 fn hotp(secret: &[u8], counter: u64) -> String {
     use ring::hmac;
