@@ -535,6 +535,22 @@ jobs:
             -f DEPLOY_MODE=full
 
   # ─── seed Ring Promoter with the tagged version ────────────────────
+  # Before a deploy, check that every public host in .github/wslproxy/data/
+  # has its DNS record and its vhost on the live edge, and put right whatever
+  # differs (edge.yml). A standby edge out of step only warns.
+  edge:
+    name: Edge (DNS and WSL Proxy)
+    needs: [auto-tag]
+    if: needs.auto-tag.outputs.tag_ready == 'true' && vars.CI_SEED_RING_PROMOTER == 'true'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/edge.yml
+    secrets:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      WSLPROXY_ADMIN_EMAIL: ${{ secrets.WSLPROXY_ADMIN_EMAIL }}
+      WSLPROXY_ADMIN_PASSWORD: ${{ secrets.WSLPROXY_ADMIN_PASSWORD }}
+      WSLPROXY_ORIGIN_INT: ${{ secrets.WSLPROXY_ORIGIN_INT }}
+
   # Same pattern as jobshout: CI builds + tags, then seeds int on
   # https://rp.workstation.co.uk. RP's k8sjob clones this repo at the tag and
   # helm-upgrades region-a; auto_promote carries the version to region-b.
@@ -547,17 +563,6 @@ jobs:
   # it: the release is built, published to the registries and tagged, and
   # nothing is deployed. Roll out by hand (Ring Promoter UI or
   # helm) once the release has been checked.
-  # Before a deploy, every public host's DNS record and edge vhost must match
-  # .github/wslproxy/data/ (see edge.yml), so the release is reachable.
-  edge:
-    name: Edge (DNS and WSL Proxy)
-    needs: [auto-tag]
-    if: needs.auto-tag.outputs.tag_ready == 'true' && vars.CI_SEED_RING_PROMOTER == 'true'
-    permissions:
-      contents: read
-    uses: ./.github/workflows/edge.yml
-    secrets: inherit
-
   seed-ring-promoter:
     name: Seed Ring Promoter (int → region-a)
     needs: [compute-version, auto-tag, edge]

@@ -10,10 +10,18 @@
 set -euo pipefail
 name=$1 target=$2 dry=${3:-}
 : "${CLOUDFLARE_API_TOKEN:?CLOUDFLARE_API_TOKEN is not set}"
+host='^([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,}$'
+[[ $name =~ $host ]] || { echo "not a hostname: '$name'" >&2; exit 1; }
+[[ $target =~ $host ]] || { echo "$name: not a hostname to point at: '$target'" >&2; exit 1; }
 api=https://api.cloudflare.com/client/v4
 cf() {
-  curl -sS --fail-with-body --max-time 30 -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" \
-    -H 'Content-Type: application/json' "$@"
+  local out
+  out=$(curl -sS --fail-with-body --max-time 30 -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" \
+    -H 'Content-Type: application/json' "$@") || {
+    echo "Cloudflare refused: $(jq -c '.errors // .' <<<"$out" 2>/dev/null || printf '%s' "$out")" >&2
+    return 1
+  }
+  printf '%s' "$out"
 }
 
 # The zone is the longest parent of the name that Cloudflare holds
