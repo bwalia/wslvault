@@ -1543,6 +1543,8 @@ pub struct ConfirmRotationResponse {
 #[derive(Debug, Deserialize)]
 pub struct RollbackBody {
     pub target_version: u32,
+    /// As on a write. Absent, the version current when the old value is read.
+    pub cas: Option<u32>,
 }
 
 #[derive(Debug, Serialize)]
@@ -1875,9 +1877,11 @@ pub async fn confirm_rotation(
 
 /// POST /v1/secret/rollback/*path
 ///
-/// Roll back to a specific previous version (needs write on
-/// `secret/data/<path>`). Creates a new version row with the same ciphertext
-/// as the target version, preserving audit trail.
+/// Roll back to a specific previous version: write its value again as a new
+/// version, as a write would (needs read and write on `secret/data/<path>`).
+/// A soft-deleted or destroyed version is refused; `cas` is checked as on a
+/// write, and defaults to the version that was current when the old value
+/// was read.
 #[instrument(skip(state, headers, body), fields(path, tenant_id))]
 pub async fn rollback_secret(
     State(state): State<AppState>,
@@ -1926,41 +1930,78 @@ pub async fn rollback_secret(
         Err(e) => return vault_err_to_response(e),
     };
 
-    // A rollback writes a new current version, as a write, rotation or
-    // confirm does, so it needs write on the secret's data. It used to ask
-    // for `rollback`, which no policy can grant: refused for every caller.
+    // A rollback makes an old value current again, so it needs read as well
+    // as write on the secret's data, as Vault's does: write alone would let a
+    // token make current a value it never knew. (It asked for `rollback`,
+    // which no policy can grant, and was refused for every caller.)
+    //
+    // The old value is decrypted and written again through the write path: a
+    // fresh ciphertext (two live versions sharing one are named to peers by
+    // no hash, so a destroy of a legacy one could miss them), the tenant's
+    // quota, pruning, the replication event, and the secret's labels and
+    // metadata left as they are. The CAS is the caller's, or else the current
+    // version read with the old value: a write landing in between is not
+    // silently replaced.
     let resource = format!("secret/data/{}", normalized_path);
-    if let Err(e) = state
-        .policy_client
-        .authorize(&tenant_id, &principal_id, &policies, "write", &resource)
-        .await
-    {
-        state
-            .audit_client
-            .emit(
+    let rolled_back = async {
+        let policy = &state.policy_client;
+        policy
+            .authorize(&tenant_id, &principal_id, &policies, "read", &resource)
+            .await?;
+        policy
+            .authorize(&tenant_id, &principal_id, &policies, "write", &resource)
+            .await?;
+        let (target, current) = state
+            .store
+            .rollback_source(&tenant_id, &normalized_path, body.target_version)
+            .await?;
+        let aad = format!("{}:{}", tenant_id, normalized_path).into_bytes();
+        let mut crypto = crypto_proto::crypto_service_client::CryptoServiceClient::new(
+            wslvault_core::grpc_auth::authed(state.crypto_channel.clone()),
+        );
+        let plaintext = crypto
+            .decrypt(crypto_proto::DecryptRequest {
+                tenant_id: tenant_id.clone(),
+                ciphertext_b64: format!("{}:{}", target.dek_id, target.ciphertext),
+                aad: aad.clone(),
+            })
+            .await
+            .map_err(|e| {
+                error!(error = %e, "crypto-service decrypt failed");
+                VaultError::DecryptionFailed
+            })?
+            .into_inner()
+            .plaintext;
+        let sealed = crypto
+            .encrypt(crypto_proto::EncryptRequest {
+                tenant_id: tenant_id.clone(),
+                plaintext,
+                aad,
+            })
+            .await
+            .map_err(|e| {
+                error!(error = %e, "crypto-service encrypt failed");
+                VaultError::EncryptionFailed {
+                    reason: e.to_string(),
+                }
+            })?
+            .into_inner();
+        let (_, version) = state
+            .store
+            .put(
                 &tenant_id,
-                &principal_id,
-                "secret.rollback",
                 &normalized_path,
-                "failure",
-                &e.to_string(),
-                "",
-                &client_ip,
+                sealed.ciphertext_b64,
+                sealed.dek_id,
+                Some(body.cas.unwrap_or(current)),
+                Default::default(),
+                None,
             )
-            .await;
-        return vault_err_to_response(e);
+            .await?;
+        Ok::<_, VaultError>(version)
     }
-
-    let new_version = match state
-        .store
-        .rollback(
-            &tenant_id,
-            &normalized_path,
-            body.target_version,
-            &principal_id,
-        )
-        .await
-    {
+    .await;
+    let new_version = match rolled_back {
         Ok(v) => v,
         Err(e) => {
             state
@@ -3379,7 +3420,12 @@ mod rotation_schedule_tests {
 
     /// Run `sql` on a secret of `tenant`, in its scope; returns the first
     /// column of its row as text.
-    async fn sql(pool: &DbPool, tenant: uuid::Uuid, path: &str, sql: &str) -> Option<String> {
+    pub(super) async fn sql(
+        pool: &DbPool,
+        tenant: uuid::Uuid,
+        path: &str,
+        sql: &str,
+    ) -> Option<String> {
         let tid = wslvault_core::TenantId(tenant);
         let mut scope = pool.begin_tenant(&tid).await.unwrap();
         let out = sqlx::query_scalar(sql)
@@ -3687,7 +3733,12 @@ mod list_tests {
         ) -> Result<(u32, u32, chrono::DateTime<chrono::Utc>), VaultError> {
             unimplemented!()
         }
-        async fn rollback(&self, _: &str, _: &str, _: u32, _: &str) -> Result<u32, VaultError> {
+        async fn rollback_source(
+            &self,
+            _: &str,
+            _: &str,
+            _: u32,
+        ) -> Result<(VersionEntry, u32), VaultError> {
             unimplemented!()
         }
         async fn list_versions(&self, _: &str, _: &str) -> Result<Vec<VersionMeta>, VaultError> {
@@ -3837,121 +3888,460 @@ mod list_tests {
 mod rollback_tests {
     use super::*;
     use crate::audit_client::audit_proto::EmitEventRequest;
+    use crate::crypto_proto::crypto_service_server::{CryptoService, CryptoServiceServer};
+    use crate::crypto_proto::*;
     use crate::kv_store::KvStore;
     use crate::policy_client::tests::{serve, Answer, Calls};
     use axum::body::Body;
-    use axum::http::Request;
+    use serde_json::{json, Value};
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use tower::ServiceExt;
     use wslvault_storage::pool::DbPool;
 
-    /// Roll `tenant`'s `app/db` back to version 1 through the router, with a
-    /// policy-engine that gives `answer`. Returns the answer, what
-    /// policy-engine was asked and the audit event.
-    async fn roll_back(
-        store: Arc<dyn SecretStoreBackend>,
-        pool: Option<DbPool>,
-        tenant: &str,
-        answer: Answer,
-    ) -> (StatusCode, serde_json::Value, Calls, EmitEventRequest) {
+    const DATA: &str = "/v1/secret/data/app/db";
+    const ROLLBACK: &str = "/v1/secret/rollback/app/db";
+
+    type Hook = Pin<Box<dyn Future<Output = ()> + Send>>;
+    type HookSlot = Arc<tokio::sync::Mutex<Option<Hook>>>;
+
+    /// A crypto-service whose every encryption differs, as a fresh nonce makes
+    /// it, and which opens a ciphertext only under the AAD it was sealed with.
+    /// A hook set in `hook` runs once, inside the next decrypt.
+    #[derive(Default)]
+    struct Crypto {
+        sealed: AtomicU64,
+        hook: HookSlot,
+    }
+
+    #[tonic::async_trait]
+    impl CryptoService for Crypto {
+        async fn encrypt(
+            &self,
+            r: tonic::Request<EncryptRequest>,
+        ) -> Result<tonic::Response<EncryptResponse>, tonic::Status> {
+            let r = r.into_inner();
+            let n = self.sealed.fetch_add(1, Ordering::Relaxed);
+            let (aad, plaintext) = (base64_encode(&r.aad), base64_encode(&r.plaintext));
+            Ok(tonic::Response::new(EncryptResponse {
+                ciphertext_b64: format!("{n}.{aad}.{plaintext}"),
+                dek_id: "dek-test".into(),
+            }))
+        }
+        async fn decrypt(
+            &self,
+            r: tonic::Request<DecryptRequest>,
+        ) -> Result<tonic::Response<DecryptResponse>, tonic::Status> {
+            if let Some(hook) = self.hook.lock().await.take() {
+                hook.await;
+            }
+            let r = r.into_inner();
+            let sealed = r.ciphertext_b64.strip_prefix("dek-test:").unwrap_or("");
+            match sealed.split('.').collect::<Vec<_>>()[..] {
+                [_, aad, plaintext] if aad == base64_encode(&r.aad) => {
+                    Ok(tonic::Response::new(DecryptResponse {
+                        plaintext: base64_decode(plaintext).unwrap(),
+                    }))
+                }
+                _ => Err(tonic::Status::invalid_argument("not sealed under this AAD")),
+            }
+        }
+        async fn generate_dek(
+            &self,
+            _: tonic::Request<GenerateDekRequest>,
+        ) -> Result<tonic::Response<GenerateDekResponse>, tonic::Status> {
+            Err(tonic::Status::unimplemented("test"))
+        }
+        async fn rotate_key(
+            &self,
+            _: tonic::Request<RotateKeyRequest>,
+        ) -> Result<tonic::Response<RotateKeyResponse>, tonic::Status> {
+            Err(tonic::Status::unimplemented("test"))
+        }
+        async fn get_key_descriptor(
+            &self,
+            _: tonic::Request<GetKeyDescriptorRequest>,
+        ) -> Result<tonic::Response<GetKeyDescriptorResponse>, tonic::Status> {
+            Err(tonic::Status::unimplemented("test"))
+        }
+    }
+
+    /// The router, with a policy-engine that gives `answer`, the crypto-service
+    /// above and an audit-service that records.
+    struct Rig {
+        router: Router,
+        asked: Calls,
+        events: Arc<std::sync::Mutex<Vec<EmitEventRequest>>>,
+        hook: HookSlot,
+    }
+
+    async fn rig(store: Arc<dyn SecretStoreBackend>, answer: Answer, pool: Option<DbPool>) -> Rig {
         let (policy, asked) = serve(answer, None).await;
         let (audit, events) = crate::audit_client::tests::serve().await;
-        let unused = "http://127.0.0.1:1".to_string();
+        let crypto = Crypto::default();
+        let hook = crypto.hook.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let crypto_url = format!("http://{}", listener.local_addr().unwrap());
+        let incoming =
+            tonic::transport::server::TcpIncoming::from_listener(listener, true, None).unwrap();
+        tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_service(CryptoServiceServer::new(crypto))
+                .serve_with_incoming(incoming),
+        );
         let router = build_router(
             store,
-            unused.clone(),
+            crypto_url,
             AuditClient::new(audit),
             PolicyClient::new(policy),
-            LeaseClient::new(unused),
+            LeaseClient::new("http://127.0.0.1:1".into()),
             pool,
         );
-        let _g = super::auth_tests::ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        std::env::set_var("VAULT_TRUST_GATEWAY_HEADERS", "true");
-        let req = Request::builder()
-            .method("POST")
-            .uri("/v1/secret/rollback/app/db")
-            .header("x-tenant-id", tenant)
-            .header("x-principal-id", "tester")
-            .header("x-policies", "writer")
-            .header("content-type", "application/json")
-            .body(Body::from(r#"{"target_version":1}"#))
-            .unwrap();
-        let resp = router.oneshot(req).await.unwrap();
-        std::env::remove_var("VAULT_TRUST_GATEWAY_HEADERS");
-        let status = resp.status();
-        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        // Events are sent from a spawned task: wait for this request's.
-        for _ in 0..200 {
-            if !events.lock().unwrap().is_empty() {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        Rig {
+            router,
+            asked,
+            events,
+            hook,
         }
-        let event = events.lock().unwrap().pop().expect("an audit event");
-        let body = serde_json::from_slice(&body).unwrap_or_default();
-        (status, body, asked, event)
     }
 
-    /// A rollback asks for write on the secret's data, in the caller's tenant,
-    /// as a write does. A refusal is a 403, audited as a failed rollback; once
-    /// allowed it reaches the store (the in-memory one cannot roll back). It
-    /// asked for `rollback`, which no policy can grant: policy-engine's
-    /// `write_on_a_secret_lets_its_rollback_through` checks the answer.
+    impl Rig {
+        /// `method` on `uri` as `tenant`, through the gateway headers.
+        async fn send(
+            &self,
+            method: &str,
+            uri: &str,
+            tenant: &str,
+            body: Value,
+        ) -> (StatusCode, Value) {
+            let _g = super::auth_tests::ENV_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            std::env::set_var("VAULT_TRUST_GATEWAY_HEADERS", "true");
+            let req = axum::http::Request::builder()
+                .method(method)
+                .uri(uri)
+                .header("x-tenant-id", tenant)
+                .header("x-principal-id", "tester")
+                .header("x-policies", "default")
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            let resp = self.router.clone().oneshot(req).await.unwrap();
+            std::env::remove_var("VAULT_TRUST_GATEWAY_HEADERS");
+            let status = resp.status();
+            let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            (status, serde_json::from_slice(&bytes).unwrap_or_default())
+        }
+
+        async fn roll_back(&self, tenant: &str, body: Value) -> (StatusCode, Value) {
+            self.send("POST", ROLLBACK, tenant, body).await
+        }
+
+        /// Write `value` to `app/db`; returns its version.
+        async fn write(&self, tenant: &str, value: &str) -> u64 {
+            let body = json!({ "data": base64_encode(value.as_bytes()) });
+            let (status, written) = self.send("POST", DATA, tenant, body).await;
+            assert_eq!(status, StatusCode::OK, "{written}");
+            written["version"].as_u64().unwrap()
+        }
+
+        /// The value of `app/db` a read gets, and its version.
+        async fn read(&self, tenant: &str) -> (String, u64) {
+            let (status, read) = self.send("GET", DATA, tenant, Value::Null).await;
+            assert_eq!(status, StatusCode::OK, "{read}");
+            let value = base64_decode(read["data"].as_str().unwrap()).unwrap();
+            let value = String::from_utf8(value).unwrap();
+            (value, read["version"].as_u64().unwrap())
+        }
+
+        /// The outcome and detail of each `secret.rollback` audited, once
+        /// there are `n` (events are sent from a spawned task).
+        async fn rollbacks_audited(&self, n: usize) -> Vec<(String, String)> {
+            for _ in 0..200 {
+                let audited: Vec<_> = self
+                    .events
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|e| e.action == "secret.rollback" && e.resource == "app/db")
+                    .map(|e| (e.outcome.clone(), e.outcome_detail.clone()))
+                    .collect();
+                if audited.len() >= n {
+                    return audited;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            panic!("fewer than {n} rollbacks audited");
+        }
+    }
+
+    /// A rollback asks for read, then write, on the secret's data, in the
+    /// caller's tenant: it makes current a value the caller must be allowed
+    /// to know. Either refused is a 403, audited as a failed rollback.
     #[tokio::test]
-    async fn a_rollback_asks_for_write_on_the_secrets_data() {
-        let (status, _, asked, event) = roll_back(KvStore::new(), None, "acme", Answer::Deny).await;
-        assert_eq!(status, StatusCode::FORBIDDEN);
-        let asked = asked.lock().unwrap().clone();
-        let asked: Vec<_> = asked
-            .iter()
-            .map(|r| (&*r.tenant_id, &*r.action, &*r.resource))
-            .collect();
-        assert_eq!(asked, [("acme", "write", "secret/data/app/db")]);
-        assert_eq!(
-            (&*event.action, &*event.outcome, &*event.resource),
-            ("secret.rollback", "failure", "app/db"),
+    async fn a_rollback_needs_read_and_write_on_the_secrets_data() {
+        let cases: [(Answer, &[&str], StatusCode); 4] = [
+            (Answer::Deny, &["read"], StatusCode::FORBIDDEN),
+            (Answer::Grant(&["write"]), &["read"], StatusCode::FORBIDDEN),
+            (
+                Answer::Grant(&["read"]),
+                &["read", "write"],
+                StatusCode::FORBIDDEN,
+            ),
+            // Allowed, it reaches the store: the in-memory one cannot.
+            (
+                Answer::Grant(&["read", "write"]),
+                &["read", "write"],
+                StatusCode::NOT_IMPLEMENTED,
+            ),
+        ];
+        for (answer, actions, status) in cases {
+            let rig = rig(KvStore::new(), answer, None).await;
+            let (got, body) = rig.roll_back("acme", json!({ "target_version": 1 })).await;
+            assert_eq!(got, status, "{actions:?}: {body}");
+            let asked = rig.asked.lock().unwrap().clone();
+            let asked: Vec<_> = asked
+                .iter()
+                .map(|r| (&*r.tenant_id, &*r.action, &*r.resource))
+                .collect();
+            let want: Vec<_> = actions
+                .iter()
+                .map(|action| ("acme", *action, "secret/data/app/db"))
+                .collect();
+            assert_eq!(asked, want);
+            assert_eq!(rig.rollbacks_audited(1).await[0].0, "failure");
+        }
+    }
+
+    /// A pool, a tenant and a rig on Postgres that allows everything, when
+    /// `DATABASE_URL` is set.
+    async fn db_rig() -> Option<(
+        DbPool,
+        uuid::Uuid,
+        Arc<crate::pg_store::PgSecretBackend>,
+        Rig,
+    )> {
+        let (pool, tenant, _) = super::rotation_schedule_tests::db_tenants().await?;
+        let backend = Arc::new(crate::pg_store::PgSecretBackend::new(pool.clone()));
+        let rig = rig(backend.clone(), Answer::Allow, Some(pool.clone())).await;
+        Some((pool, tenant, backend, rig))
+    }
+
+    /// `sql` on `app/db` of `tenant`, in its scope: the first column as text.
+    async fn sql(pool: &DbPool, tenant: uuid::Uuid, sql: &str) -> String {
+        super::rotation_schedule_tests::sql(pool, tenant, "app/db", sql)
+            .await
+            .unwrap()
+    }
+
+    /// The last event of `event_type` about `app/db` of `tenant`.
+    async fn last_event(pool: &DbPool, tenant: uuid::Uuid, event_type: &str) -> Value {
+        let q = format!(
+            "SELECT payload::text FROM system.replication_events
+             WHERE event_type = '{event_type}' AND payload->>'tenant_id' = $1::text
+               AND payload->>'path' = $2
+             ORDER BY txid DESC, seq DESC LIMIT 1"
         );
-
-        let (status, _, _, event) = roll_back(KvStore::new(), None, "acme", Answer::Allow).await;
-        assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
-        assert_eq!(event.outcome, "failure");
+        serde_json::from_str(&sql(pool, tenant, &q).await).unwrap()
     }
 
-    /// In Postgres, allowed: the old value comes back as a new current
-    /// version, and the rollback is audited.
+    /// The old value comes back as a new version written as a write is: its
+    /// own ciphertext, announced as a write without labels is, the secret's
+    /// labels and metadata as they were. Neither copy shares a ciphertext, so
+    /// a destroy of both names each by its hash, legacy or not.
     #[tokio::test]
-    async fn a_rollback_writes_the_old_value_as_a_new_version() {
-        let Some((pool, tenant, _)) = super::rotation_schedule_tests::db_tenants().await else {
+    async fn a_rollback_writes_the_old_value_again_as_a_write() {
+        let Some((pool, tenant, _, rig)) = db_rig().await else {
             return;
         };
-        let backend = Arc::new(crate::pg_store::PgSecretBackend::new(pool.clone()));
-        let tenant = tenant.to_string();
-        for ciphertext in ["ct-1", "ct-2"] {
-            backend
+        let t = tenant.to_string();
+        let labelled = json!({
+            "data": base64_encode(b"one"), "tags": ["db"], "metadata": { "owner": "billing" },
+        });
+        assert_eq!(rig.send("POST", DATA, &t, labelled).await.0, StatusCode::OK);
+        assert_eq!(rig.write(&t, "two").await, 2);
+        let labels_q = "SELECT environment || ' ' || array_to_string(tags, ',') || ' '
+                               || custom_metadata::text
+                        FROM shared.secrets WHERE tenant_id = $1 AND path = $2";
+        let labels = sql(&pool, tenant, labels_q).await;
+        // v1 as a row from before 056: its id is this region's own.
+        let legacy = "UPDATE shared.secret_versions v SET id_shared = NULL
+                      FROM shared.secrets s
+                      WHERE s.id = v.secret_id AND s.tenant_id = $1 AND s.path = $2
+                        AND v.version = 1
+                      RETURNING v.id::text";
+        sql(&pool, tenant, legacy).await;
+
+        let (status, body) = rig.roll_back(&t, json!({ "target_version": 1 })).await;
+        assert_eq!(
+            (status, body),
+            (StatusCode::OK, json!({ "new_version": 3 }))
+        );
+        assert_eq!(rig.read(&t).await, ("one".to_string(), 3));
+        assert_eq!(sql(&pool, tenant, labels_q).await, labels);
+        assert_eq!(
+            rig.rollbacks_audited(1).await,
+            [("success".to_string(), "target=1 new=3".to_string())]
+        );
+
+        let held = "SELECT string_agg(v.id || ' ' || v.ciphertext, ',' ORDER BY v.version)
+                    FROM shared.secret_versions v JOIN shared.secrets s ON s.id = v.secret_id
+                    WHERE s.tenant_id = $1 AND s.path = $2";
+        let held = sql(&pool, tenant, held).await;
+        let held: Vec<(&str, &str)> = held
+            .split(',')
+            .map(|v| v.split_once(' ').unwrap())
+            .collect();
+        assert_ne!(
+            held[0].1, held[2].1,
+            "a rollback must not copy a ciphertext"
+        );
+        let event = last_event(&pool, tenant, "secret_upsert").await;
+        assert_eq!(event["version_id"], held[2].0);
+        assert_eq!(event["ciphertext"], held[2].1);
+        assert_eq!(event["custom_metadata"], json!({}));
+
+        let destroy = json!({ "versions": [1, 3] });
+        let (status, body) = rig
+            .send("POST", "/v1/secret/destroy/app/db", &t, destroy)
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let refs = last_event(&pool, tenant, "secret_destroy").await["version_refs"].clone();
+        let named: Vec<_> = refs
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| {
+                (
+                    r["version"].clone(),
+                    r["legacy"].clone(),
+                    r["sha256"].is_string(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            named,
+            [
+                (json!(1), json!(true), true),
+                (json!(3), json!(false), true)
+            ]
+        );
+    }
+
+    /// Refused as a read of the version would be (destroyed: 410), or for a
+    /// version that is not one to bring back (soft-deleted, a rotation's
+    /// candidate: 404); as a write would be (a CAS that does not match, a
+    /// write landing between the rollback's read and its write, a pending
+    /// rotation: 409). Nothing is written.
+    #[tokio::test]
+    async fn a_rollback_is_refused_where_a_read_or_a_write_would_be() {
+        let Some((pool, tenant, backend, rig)) = db_rig().await else {
+            return;
+        };
+        let t = tenant.to_string();
+        for value in ["one", "two", "three"] {
+            rig.write(&t, value).await;
+        }
+        let versions = |versions: &[u32]| json!({ "versions": versions });
+        let (status, _) = rig
+            .send("POST", "/v1/secret/delete/app/db", &t, versions(&[2]))
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _) = rig
+            .send("POST", "/v1/secret/destroy/app/db", &t, versions(&[1]))
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        let refused = |target: u32, cas: Option<u32>| {
+            let rig = &rig;
+            let t = &t;
+            async move {
+                let (status, body) = rig
+                    .roll_back(t, json!({ "target_version": target, "cas": cas }))
+                    .await;
+                (
+                    status,
+                    body["code"].as_str().unwrap_or_default().to_string(),
+                )
+            }
+        };
+        let not_found = (StatusCode::NOT_FOUND, "not_found".to_string());
+        assert_eq!(refused(2, None).await, not_found);
+        assert_eq!(
+            refused(1, None).await,
+            (StatusCode::GONE, "version_destroyed".to_string())
+        );
+        assert_eq!(refused(9, None).await, not_found);
+        let cas_conflict = (StatusCode::CONFLICT, "cas_conflict".to_string());
+        assert_eq!(refused(3, Some(2)).await, cas_conflict);
+
+        // A write lands after the rollback read version 3 as current.
+        let interloper = backend.clone();
+        let t2 = t.clone();
+        *rig.hook.lock().await = Some(Box::pin(async move {
+            interloper
                 .put(
-                    &tenant,
+                    &t2,
                     "app/db",
-                    ciphertext.into(),
-                    "dek".into(),
+                    "x".into(),
+                    "dek-test".into(),
                     None,
                     Default::default(),
                     None,
                 )
                 .await
                 .unwrap();
-        }
-        let (status, body, _, event) =
-            roll_back(backend.clone(), Some(pool), &tenant, Answer::Allow).await;
+        }));
+        assert_eq!(refused(3, None).await, cas_conflict);
+        assert!(rig.hook.lock().await.is_none(), "the hook ran");
+
+        let rotate = json!({ "data": base64_encode(b"five") });
+        let (status, body) = rig
+            .send("POST", "/v1/secret/rotate/app/db", &t, rotate)
+            .await;
         assert_eq!(status, StatusCode::OK, "{body}");
-        assert_eq!(body, serde_json::json!({ "new_version": 3 }));
-        let current = backend.get(&tenant, "app/db", None).await.unwrap();
-        assert_eq!((current.version, &*current.ciphertext), (3, "ct-1"));
+        let (status, body) = rig.roll_back(&t, json!({ "target_version": 3 })).await;
         assert_eq!(
-            (&*event.action, &*event.outcome, &*event.outcome_detail),
-            ("secret.rollback", "success", "target=1 new=3"),
+            (status, &body["code"]),
+            (StatusCode::CONFLICT, &json!("conflict"))
         );
+        assert!(body["expires_at"].is_string(), "{body}");
+        // The candidate is not a version to bring back.
+        assert_eq!(refused(5, None).await, not_found);
+
+        let held = "SELECT string_agg(version::text, ',' ORDER BY version)
+                    FROM shared.secret_versions v JOIN shared.secrets s ON s.id = v.secret_id
+                    WHERE s.tenant_id = $1 AND s.path = $2";
+        assert_eq!(sql(&pool, tenant, held).await, "1,2,3,4,5");
+        let audited = rig.rollbacks_audited(7).await;
+        assert!(
+            audited.iter().all(|(outcome, _)| outcome == "failure"),
+            "{audited:?}"
+        );
+    }
+
+    /// As a write, a rollback prunes the versions past the tenth back.
+    #[tokio::test]
+    async fn a_rollback_prunes_old_versions_as_a_write_does() {
+        let Some((pool, tenant, _, rig)) = db_rig().await else {
+            return;
+        };
+        let t = tenant.to_string();
+        for n in 1..=10 {
+            rig.write(&t, &format!("v{n}")).await;
+        }
+        let (status, body) = rig.roll_back(&t, json!({ "target_version": 1 })).await;
+        assert_eq!(
+            (status, body),
+            (StatusCode::OK, json!({ "new_version": 11 }))
+        );
+        assert_eq!(rig.read(&t).await, ("v1".to_string(), 11));
+        let held = "SELECT min(version) || '..' || max(version) || ' ' || count(*)
+                    FROM shared.secret_versions v JOIN shared.secrets s ON s.id = v.secret_id
+                    WHERE s.tenant_id = $1 AND s.path = $2";
+        assert_eq!(sql(&pool, tenant, held).await, "2..11 10");
     }
 }

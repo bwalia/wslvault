@@ -2883,10 +2883,12 @@ mod tests {
             )
         );
 
-        // A rollback or a confirmed rotation sets none (null), nor does a
-        // peer that predates 048 (absent): the labels stay.
-        apply(write(now + secs(1), Some(serde_json::Value::Null))).await;
-        apply(write(now + secs(2), None)).await;
+        // A write that sets none (KV v2, a rollback) carries an empty map, a
+        // confirmed rotation null, a peer that predates 048 nothing: the
+        // labels stay.
+        apply(write(now + secs(1), Some(serde_json::json!({})))).await;
+        apply(write(now + secs(2), Some(serde_json::Value::Null))).await;
+        apply(write(now + secs(3), None)).await;
         assert_eq!(
             held().await.unwrap(),
             ("PROD".into(), tags.clone(), labelled, serde_json::json!({}))
@@ -2895,7 +2897,7 @@ mod tests {
         // A write that sets only the environment keeps the tags, and merges
         // into the custom metadata, as at the origin.
         let env_only = serde_json::json!({ "environment": "TEST" });
-        apply(write(now + secs(3), Some(env_only.clone()))).await;
+        apply(write(now + secs(4), Some(env_only.clone()))).await;
         assert_eq!(
             held().await.unwrap(),
             (

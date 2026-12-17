@@ -480,10 +480,11 @@ pub struct VersionRef {
     #[serde(default)]
     pub legacy: bool,
     /// Hex SHA-256 of the ciphertext, for a version that is not destroyed and
-    /// whose ciphertext no other live version of the secret has here. A
-    /// rollback copies its target's ciphertext, so a hash shared by two live
-    /// versions names neither. Copies destroyed earlier are invisible to that
-    /// check: a destroy wipes the ciphertext.
+    /// whose ciphertext no other live version of the secret has here. A hash
+    /// shared by two live versions names neither: the SQL rollback copied its
+    /// target's ciphertext (secret-engine now writes the value again). Copies
+    /// destroyed earlier are invisible to that check: a destroy wipes the
+    /// ciphertext.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sha256: Option<String>,
 }
@@ -704,6 +705,9 @@ pub async fn confirm_rotation(
 }
 
 /// Rollback to a previous version (creates a new version row with the same ciphertext).
+///
+/// secret-engine no longer calls this: two live versions sharing a ciphertext
+/// are named to peers by no hash. It writes the old value again instead.
 pub async fn rollback_secret(
     conn: &mut PgConnection,
     tenant_id: &TenantId,

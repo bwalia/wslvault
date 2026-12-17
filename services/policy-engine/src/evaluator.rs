@@ -514,32 +514,61 @@ mod tests {
 
     // --- the actions the services ask for ---
 
-    /// The source of every service that asks this engine to authorize.
-    const CALLERS: [(&str, &str); 4] = [
-        (
-            "secret-engine/src/http.rs",
-            include_str!("../../secret-engine/src/http.rs"),
-        ),
-        (
-            "secret-engine/src/kv2.rs",
-            include_str!("../../secret-engine/src/kv2.rs"),
-        ),
-        (
-            "transit-engine/src/http.rs",
-            include_str!("../../transit-engine/src/http.rs"),
-        ),
-        (
-            "pki-engine/src/http.rs",
-            include_str!("../../pki-engine/src/http.rs"),
-        ),
-    ];
+    /// The source of every service, by its path under `services/`:
+    /// `*/src/**/*.rs`.
+    fn service_sources() -> Vec<(std::path::PathBuf, String)> {
+        fn walk(dir: &std::path::Path, out: &mut Vec<(std::path::PathBuf, String)>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    walk(&path, out);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    let source = std::fs::read_to_string(&path).unwrap();
+                    out.push((path, source));
+                }
+            }
+        }
+        let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let services = manifest.parent().unwrap();
+        let mut sources = Vec::new();
+        for service in std::fs::read_dir(services).unwrap() {
+            let src = service.unwrap().path().join("src");
+            if src.is_dir() {
+                walk(&src, &mut sources);
+            }
+        }
+        for (path, _) in &mut sources {
+            *path = path.strip_prefix(services).unwrap().to_path_buf();
+        }
+        sources
+    }
+
+    /// `source` before its first test module: a `#[cfg(test)]` whose item,
+    /// past comments and attributes, is a `mod`. Test modules come last
+    /// (clippy's `items_after_test_module`); a `#[cfg(test)]` on anything
+    /// else cuts nothing.
+    fn before_tests(source: &str) -> &str {
+        let mut from = 0;
+        while let Some(at) = source[from..].find("#[cfg(test)]").map(|i| from + i) {
+            let item = source[at..]
+                .lines()
+                .skip(1)
+                .map(str::trim)
+                .find(|l| !l.is_empty() && !l.starts_with("//") && !l.starts_with("#["));
+            if item.is_some_and(|l| l.starts_with("mod ") || l.contains(" mod ")) {
+                return &source[..at];
+            }
+            from = at + 1;
+        }
+        source
+    }
 
     /// The action each `authorize(` call in `source`, before its tests, passes
     /// as a literal: the call's first string argument that is not a path. A
     /// call that passes it in a variable is skipped.
     fn actions_asked_in(source: &str) -> Vec<&str> {
-        let code = source.split("#[cfg(test)]").next().unwrap_or_default();
-        code.split("authorize(")
+        before_tests(source)
+            .split("authorize(")
             .skip(1)
             .filter_map(|call| {
                 let mut depth = 0;
@@ -566,28 +595,56 @@ mod tests {
     /// rollback asked for `rollback`, and was.
     #[test]
     fn every_action_the_services_ask_for_is_known() {
-        for (file, source) in CALLERS {
-            let actions = actions_asked_in(source);
-            // A scan that finds nothing checks nothing.
-            assert!(!actions.is_empty(), "{file}: no authorize call found");
-            for action in actions {
+        let mut callers = Vec::new();
+        for (file, source) in service_sources() {
+            let actions = actions_asked_in(&source);
+            for action in &actions {
                 assert!(
                     Capability::from_action(action).is_some(),
-                    "{file} asks for {action:?}, which no policy can grant"
+                    "{} asks for {action:?}, which no policy can grant",
+                    file.display()
                 );
             }
+            if !actions.is_empty() {
+                callers.push(file);
+            }
+        }
+        // A scan that misses a caller's calls checks nothing of them.
+        for known in [
+            "pki-engine/src/http.rs",
+            "secret-engine/src/http.rs",
+            "secret-engine/src/kv2.rs",
+            "transit-engine/src/http.rs",
+        ] {
+            assert!(
+                callers
+                    .iter()
+                    .any(|c| c.as_path() == std::path::Path::new(known)),
+                "no authorize call found in {known}: {callers:?}"
+            );
         }
     }
 
-    /// A rollback writes a new current version of the secret: write on the
-    /// secret's data lets it through, read alone does not. secret-engine's
-    /// test pins the resource it names.
+    /// A rollback makes an old value of the secret current again: it needs
+    /// read and write on the secret's data, and either alone is refused.
+    /// secret-engine's test pins the resource it names.
     #[test]
-    fn write_on_a_secret_lets_its_rollback_through() {
-        let source = CALLERS[0].1;
-        let handler = source.find("fn rollback_secret(").expect("the handler");
-        let action = actions_asked_in(&source[handler..])[0];
+    fn a_rollback_needs_read_and_write_on_the_secret() {
+        let source = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../secret-engine/src/http.rs"),
+        )
+        .unwrap();
+        let handler = &source[source.find("fn rollback_secret(").expect("the handler")..];
+        let handler = &handler[..handler.find("\n}\n").expect("its end")];
+        let actions = actions_asked_in(handler);
         let compiled = make_compiled(vec![
+            (
+                "reader-writer",
+                vec![rule(
+                    &["secret/data/**"],
+                    &[Capability::Read, Capability::Write],
+                )],
+            ),
             (
                 "writer",
                 vec![rule(&["secret/data/**"], &[Capability::Write])],
@@ -597,14 +654,16 @@ mod tests {
                 vec![rule(&["secret/data/**"], &[Capability::Read])],
             ),
         ]);
-        let ask = |policy: &str| {
+        let allowed = |policy: &str| {
             let policies = [policy.to_string()];
-            evaluate(&compiled, T, &policies, action, "secret/data/app/db")
+            actions.iter().all(|action| {
+                evaluate(&compiled, T, &policies, action, "secret/data/app/db")
+                    == PolicyDecision::Allow
+            })
         };
-        assert_eq!(ask("writer"), PolicyDecision::Allow, "{action}");
-        assert!(
-            matches!(ask("reader"), PolicyDecision::Deny { .. }),
-            "{action}"
-        );
+        assert!(!actions.is_empty());
+        assert!(allowed("reader-writer"), "{actions:?}");
+        assert!(!allowed("writer"), "{actions:?}");
+        assert!(!allowed("reader"), "{actions:?}");
     }
 }

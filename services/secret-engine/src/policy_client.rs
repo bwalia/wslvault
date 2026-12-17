@@ -211,6 +211,8 @@ pub(crate) mod tests {
     #[derive(Clone, Copy)]
     pub(crate) enum Answer {
         Allow,
+        /// Allows the actions named, as a policy granting only them would.
+        Grant(&'static [&'static str]),
         Deny,
         Unauthenticated,
         Hang,
@@ -228,9 +230,11 @@ pub(crate) mod tests {
             &self,
             request: Request<AuthorizeRequest>,
         ) -> Result<Response<AuthorizeResponse>, Status> {
-            self.1.lock().unwrap().push(request.into_inner());
+            let request = request.into_inner();
+            self.1.lock().unwrap().push(request.clone());
             let allowed = match self.0 {
                 Answer::Allow => true,
+                Answer::Grant(actions) => actions.contains(&request.action.as_str()),
                 Answer::Deny => false,
                 Answer::Unauthenticated => return Err(Status::unauthenticated("bad token")),
                 Answer::Hang => std::future::pending().await,
