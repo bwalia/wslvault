@@ -46,7 +46,7 @@
 ## 1. Where you actually are
 
 You have built a lot. The auth surface is broader than most Vault clones ever get (LDAP,
-Kubernetes, AWS IAM, Azure workload identity, OIDC, mTLS, OAuth device flow, SCIM), the
+Kubernetes, AWS IAM, Azure workload identity, OIDC, OAuth device flow, SCIM), the
 multi-region replication engine has real conflict resolution, the MCP server is spec-compliant,
 and the four SDKs plus CLI plus UI are genuine working code rather than scaffolding. The
 envelope-encryption hierarchy (Root KEK → Tenant KEK → DEK) is correctly implemented and tested.
@@ -289,7 +289,7 @@ limiting, quota enforcement, the `X-Gateway-Auth` shared secret that stops clien
 | LDAP / AD | ✅ Real — direct + search bind, group mapping |
 | OAuth 2.0 device flow (RFC 8628) | ✅ Real |
 | API keys (`wslv_` prefix) | ✅ Real |
-| mTLS / cert | ⚠️ Weak — single-level chain check, **no CRL/OCSP**, no SAN/`allowed_names` constraints, no roles |
+| mTLS / cert | ❌ Refused — it took the certificate from the request, which does not prove possession of the private key; needs TLS client auth on the gRPC server |
 | **userpass** | ❌ Absent |
 | **AppRole** | ❌ Absent |
 | GitHub, Okta, RADIUS, GCP IAM | ❌ Absent |

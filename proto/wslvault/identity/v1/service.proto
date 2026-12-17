@@ -15,6 +15,7 @@ message AuthenticateRequest {
   oneof method {
     TokenAuth token = 2;
     OidcAuth oidc = 3;
+    // Deprecated: always refused. See MtlsAuth.
     MtlsAuth mtls = 4;
     AwsIamAuth aws_iam = 5;
     AzureWorkloadAuth azure_workload = 6;
@@ -30,6 +31,10 @@ message OidcAuth {
   string id_token = 2;
 }
 
+// Deprecated: identity-service refuses every request that uses it. A
+// certificate sent as data proves nothing about who sent it; only a TLS
+// handshake proves the caller holds the private key, and identity-service's
+// gRPC server does not run TLS.
 message MtlsAuth {
   string certificate_pem = 1;
 }
