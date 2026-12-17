@@ -120,7 +120,7 @@ pub async fn revoke_by_hash(
 
 /// Whether this token must be refused: it has been revoked, `tenant_id` (the
 /// token's own verified claim) names no live tenant, or `principal_id` (its
-/// verified `sub`) names a revoked API key.
+/// verified `sub`) names a revoked API key of that tenant.
 ///
 /// Deleting a tenant only stamps `deleted_at`, and its tokens stayed valid
 /// until `exp` (an hour for a login, longer for a service account). Asking
@@ -171,7 +171,7 @@ pub async fn is_revoked(
              WHERE id = $2 AND deleted_at IS NULL
          ) OR EXISTS (
              SELECT 1 FROM shared.api_keys
-             WHERE id = $3 AND revoked_at IS NOT NULL
+             WHERE id = $3 AND tenant_id = $2 AND revoked_at IS NOT NULL
          ) AS revoked",
     )
     .bind(token_hash(token))
@@ -361,7 +361,7 @@ mod tests {
 
     /// Revoking an API key cuts off the tokens it already issued, and only
     /// those: a `sub` that is another key, no key, or not a UUID at all is
-    /// unaffected. Under a role RLS applies to, the check cannot see the key
+    /// unaffected, and so is a token of another tenant. Under a role RLS applies to, the check cannot see the key
     /// and lets the token through (see `is_revoked`); this pins that too.
     /// Skipped when DATABASE_URL is unset.
     #[tokio::test]
@@ -376,21 +376,24 @@ mod tests {
         let pool = DbPool::connect(&config)
             .await
             .expect("connect DATABASE_URL");
-        let (tenant, key, other) = (
+        let (tenant, elsewhere, key, other) = (
+            uuid::Uuid::now_v7(),
             uuid::Uuid::now_v7(),
             uuid::Uuid::now_v7(),
             uuid::Uuid::now_v7(),
         );
         let mut scope = pool.begin_cross_tenant("test setup").await.unwrap();
-        sqlx::query(
-            "INSERT INTO system.tenants (id, slug, display_name, tier, root_key_id)
-             VALUES ($1, $2, 'revoked key test', 'shared', 'test')",
-        )
-        .bind(tenant)
-        .bind(format!("revoked-key-test-{tenant}"))
-        .execute(scope.conn())
-        .await
-        .expect("insert test tenant");
+        for id in [tenant, elsewhere] {
+            sqlx::query(
+                "INSERT INTO system.tenants (id, slug, display_name, tier, root_key_id)
+                 VALUES ($1, $2, 'revoked key test', 'shared', 'test')",
+            )
+            .bind(id)
+            .bind(format!("revoked-key-test-{id}"))
+            .execute(scope.conn())
+            .await
+            .expect("insert test tenant");
+        }
         for id in [key, other] {
             sqlx::query(
                 "INSERT INTO shared.api_keys (id, tenant_id, name, key_hash, key_prefix, created_by)
@@ -482,14 +485,20 @@ mod tests {
             "a UUID that is no key: a service account's"
         );
         assert!(!refused("oidc:x:y".into()).await, "not a UUID");
+        assert!(
+            !is_revoked(&pool, &token, &elsewhere.to_string(), &key.to_string())
+                .await
+                .unwrap(),
+            "another tenant's token"
+        );
 
         let mut scope = pool.begin_cross_tenant("test cleanup").await.unwrap();
         for sql in [
-            "DELETE FROM shared.api_keys WHERE tenant_id = $1",
-            "DELETE FROM system.tenants WHERE id = $1",
+            "DELETE FROM shared.api_keys WHERE tenant_id = ANY($1)",
+            "DELETE FROM system.tenants WHERE id = ANY($1)",
         ] {
             sqlx::query(sql)
-                .bind(tenant)
+                .bind(vec![tenant, elsewhere])
                 .execute(scope.conn())
                 .await
                 .expect("clean up");

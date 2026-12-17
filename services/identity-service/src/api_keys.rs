@@ -2288,6 +2288,11 @@ pub async fn handle_mfa_verify(
                 .into_response();
         }
     };
+    // Answered as the login answers an expired key (`validate_key`).
+    if key.expires_at.is_some_and(|t| Utc::now() > t) {
+        warn!(key_id = %pending.api_key_id, "MFA refused: the key expired since the login");
+        return ApiKeyError::KeyExpired.into_response();
+    }
     let enrolment = match wslvault_storage::mfa_store::find(scope.conn(), pending.api_key_id).await
     {
         Ok(Some(e)) if e.is_active() => e,
@@ -5220,11 +5225,32 @@ mod rotation_tests {
         .await
     }
 
+    /// Whether the token check refuses `token`, asked as `resolve_identity`
+    /// asks it: with the token's own `tenant_id` and `sub` claims.
+    async fn refused(pool: &DbPool, state: &ApiKeyState, token: &serde_json::Value) -> bool {
+        let token = token.as_str().unwrap();
+        let claims = state.token_manager.validate_token(token).unwrap();
+        wslvault_storage::revocation_store::is_revoked(pool, token, &claims.tenant_id, &claims.sub)
+            .await
+            .unwrap()
+    }
+
+    /// Whether this role sees `key`'s row through the raw pool: not when RLS
+    /// applies to it, as it does to `wslvault_app`, so the token check cannot
+    /// see the key either (see `revocation_store::is_revoked`).
+    async fn visible(pool: &DbPool, key: Uuid) -> bool {
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM shared.api_keys WHERE id = $1)")
+            .bind(key)
+            .fetch_one(pool.inner())
+            .await
+            .unwrap()
+    }
+
     /// An MFA login reads the key again before it checks the code: a key
-    /// revoked since the challenge is refused as a revoked key's login is,
-    /// without spending a TOTP step or counting a wrong code, and a key whose
-    /// grants changed gets a token with its grants as they are now. Needs
-    /// Postgres.
+    /// revoked or expired since the challenge is refused as that key's login
+    /// is, without spending a TOTP step or counting a wrong code, and a key
+    /// whose grants changed gets a token with its grants as they are now,
+    /// whose `sub` is the key. Needs Postgres.
     #[tokio::test]
     async fn an_mfa_login_reads_the_key_again() {
         let Ok(url) = std::env::var("DATABASE_URL") else {
@@ -5273,38 +5299,56 @@ mod rotation_tests {
             }
         };
 
-        // Revoked between the challenge and the code.
-        let revoked = state
-            .manager
-            .create_key(key_request(tenant, "revoked", false), "op")
-            .await
-            .unwrap();
-        let secret = enrol(revoked.id).await;
-        let (status, body) = login(&state, &revoked.key).await;
-        assert_eq!(status, StatusCode::OK, "{body}");
-        let challenge = body["challenge"].as_str().unwrap().to_string();
-        state
-            .manager
-            .revoke_key(revoked.id, &tenant.to_string())
-            .await
-            .unwrap();
-        let (status, body) = verify(&state, &challenge, &crate::mfa::code_at(&secret, now)).await;
-        assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
-        assert_eq!(body["code"], "key_revoked");
-        let mut scope = pool.begin_tenant(&tid).await.unwrap();
-        let enrolment = mfa_store::find(scope.conn(), revoked.id)
-            .await
-            .unwrap()
-            .unwrap();
-        let failures: i32 =
-            sqlx::query_scalar("SELECT failed_attempts FROM shared.mfa_totp WHERE api_key_id = $1")
-                .bind(revoked.id)
-                .fetch_one(scope.conn())
+        // Revoked, or expired, between the challenge and the code: answered
+        // as the login answers such a key.
+        for (name, answer) in [("revoked", "key_revoked"), ("expired", "key_expired")] {
+            let key = state
+                .manager
+                .create_key(key_request(tenant, name, false), "op")
                 .await
                 .unwrap();
-        scope.commit().await.unwrap();
-        assert_eq!(enrolment.last_used_step, used_step, "no step spent");
-        assert_eq!(failures, 0, "no wrong code counted");
+            let secret = enrol(key.id).await;
+            let (status, body) = login(&state, &key.key).await;
+            assert_eq!(status, StatusCode::OK, "{name}: {body}");
+            let challenge = body["challenge"].as_str().unwrap().to_string();
+            if name == "revoked" {
+                state
+                    .manager
+                    .revoke_key(key.id, &tenant.to_string())
+                    .await
+                    .unwrap();
+            } else {
+                let mut scope = pool.begin_tenant(&tid).await.unwrap();
+                sqlx::query(
+                    "UPDATE shared.api_keys SET expires_at = now() - interval '1 second'
+                      WHERE id = $1",
+                )
+                .bind(key.id)
+                .execute(scope.conn())
+                .await
+                .unwrap();
+                scope.commit().await.unwrap();
+            }
+            let (status, body) =
+                verify(&state, &challenge, &crate::mfa::code_at(&secret, now)).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{name}: {body}");
+            assert_eq!(body["code"], answer, "{name}");
+            let mut scope = pool.begin_tenant(&tid).await.unwrap();
+            let enrolment = mfa_store::find(scope.conn(), key.id)
+                .await
+                .unwrap()
+                .unwrap();
+            let failures: i32 = sqlx::query_scalar(
+                "SELECT failed_attempts FROM shared.mfa_totp WHERE api_key_id = $1",
+            )
+            .bind(key.id)
+            .fetch_one(scope.conn())
+            .await
+            .unwrap();
+            scope.commit().await.unwrap();
+            assert_eq!(enrolment.last_used_step, used_step, "{name}: no step spent");
+            assert_eq!(failures, 0, "{name}: no wrong code counted");
+        }
 
         // Demoted, and its policies changed, between the challenge and the
         // code: the token carries what the key grants now. The superuser
@@ -5337,6 +5381,19 @@ mod rotation_tests {
             .unwrap();
         assert_eq!(claims.policies, vec!["write".to_string()]);
         assert!(!claims.superuser);
+        // Its `sub` names the key: revoking the key refuses the token.
+        let token = body["token"].clone();
+        assert!(!refused(&pool, &state, &token).await, "a live key's token");
+        state
+            .manager
+            .revoke_key(changed.id, &tenant.to_string())
+            .await
+            .unwrap();
+        assert_eq!(
+            refused(&pool, &state, &token).await,
+            visible(&pool, changed.id).await,
+            "a revoked key's token"
+        );
 
         let mut cleanup = pool.begin_cross_tenant("test cleanup").await.unwrap();
         for sql in [
@@ -5385,46 +5442,27 @@ mod rotation_tests {
             .create_key(key_request(tenant, "ci", false), "op")
             .await
             .unwrap();
-        let refused = |token: serde_json::Value, key: Uuid| {
-            let pool = &pool;
-            async move {
-                wslvault_storage::revocation_store::is_revoked(
-                    pool,
-                    token.as_str().unwrap(),
-                    &tenant.to_string(),
-                    &key.to_string(),
-                )
-                .await
-                .unwrap()
-            }
-        };
-
+        // Asked with the login token's own claims, so its `sub` must be the
+        // key's id for the rotation to refuse it.
         let (status, body) = login(&state, &old.key).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         let old_token = body["token"].clone();
         assert!(
-            !refused(old_token.clone(), old.id).await,
+            !refused(&pool, &state, &old_token).await,
             "before the rotation"
         );
 
         let (status, body) = rotate_route(&state, tenant, old.id).await;
         assert_eq!(status, StatusCode::OK, "{body}");
-        let new_id: Uuid = body["id"].as_str().unwrap().parse().unwrap();
         let (status, body) = login(&state, body["key"].as_str().unwrap()).await;
         assert_eq!(status, StatusCode::OK, "{body}");
-        let visible: bool =
-            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM shared.api_keys WHERE id = $1)")
-                .bind(old.id)
-                .fetch_one(pool.inner())
-                .await
-                .unwrap();
         assert_eq!(
-            refused(old_token, old.id).await,
-            visible,
+            refused(&pool, &state, &old_token).await,
+            visible(&pool, old.id).await,
             "the old key's token"
         );
         assert!(
-            !refused(body["token"].clone(), new_id).await,
+            !refused(&pool, &state, &body["token"]).await,
             "the new key's token"
         );
 

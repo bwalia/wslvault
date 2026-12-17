@@ -1,7 +1,7 @@
 'use client'
-import { useState, useCallback } from 'react'
+import { useState, useCallback, useEffect } from 'react'
 import { mutate as swrMutate } from 'swr'
-import { useAuth } from '@/contexts/AuthContext'
+import { useAuth, sessionHold } from '@/contexts/AuthContext'
 import { useVaultSWR, useVaultMutate } from '@/hooks/useVaultSWR'
 import { useAsyncAction } from '@/hooks/useAsyncAction'
 import { api } from '@/lib/api'
@@ -71,7 +71,7 @@ function requireKeyResponse(res: unknown): ApiKeyCreateResponse {
 }
 
 export default function IdentityPage() {
-  const { tenantId } = useAuth()
+  const { tenantId, principalId, logout } = useAuth()
   const vaultMutate = useVaultMutate()
 
   const { data: apiKeys, error: loadError, isLoading } = useVaultSWR<ApiKey[]>(APIKEYS_KEY)
@@ -87,6 +87,9 @@ export default function IdentityPage() {
 
   const [rotateTarget, setRotateTarget] = useState<ApiKey | null>(null)
   const [rotatedKeyValue, setRotatedKeyValue] = useState<string | null>(null)
+  /** The rotated key was the one this session signed in with, so the session
+   *  ended with it: the reveal signs out when it closes. */
+  const [rotatedOwnKey, setRotatedOwnKey] = useState(false)
   const [deleteTarget, setDeleteTarget] = useState<ApiKey | null>(null)
 
   const create = useAsyncAction()
@@ -155,28 +158,60 @@ export default function IdentityPage() {
     [create, vaultMutate, tenantId, form],
   )
 
+  // Rotating the key this session signed in with revokes the session too: the
+  // server refuses every token of a revoked key. Any request after that is a
+  // 401, which signs out and unmounts this page, and the new key with it. So
+  // hold the session (no SWR fetch, see `sessionHold`) from before the request
+  // until the reveal closes, and don't refresh the list with the dead token.
   const onRotate = useCallback(() => {
     if (!rotateTarget) return
-    void rotate.run(
-      async () => {
-        const res = requireKeyResponse(
-          await vaultMutate(api.identity.rotateApiKey(rotateTarget.id), 'POST', {}),
-        )
-        await swrMutate(APIKEYS_KEY)
-        return res
-      },
-      {
-        fallback: 'Failed to rotate API key',
-        onSuccess: res => {
-          // Reveal the new key BEFORE dismissing the modal. If this ordering is
-          // ever reversed and the reveal throws, the only copy of the new key
-          // is gone and the old one is already dead server-side.
-          setRotatedKeyValue(res.key)
-          setRotateTarget(null)
+    const own = rotateTarget.id === principalId
+    if (own) sessionHold.active = true
+    void rotate
+      .run(
+        async () => {
+          const res = requireKeyResponse(
+            await vaultMutate(api.identity.rotateApiKey(rotateTarget.id), 'POST', {}),
+          )
+          if (!own) await swrMutate(APIKEYS_KEY)
+          return res
         },
-      },
-    )
-  }, [rotate, rotateTarget, vaultMutate])
+        {
+          fallback: 'Failed to rotate API key',
+          onSuccess: res => {
+            // Reveal the new key BEFORE dismissing the modal. If this ordering is
+            // ever reversed and the reveal throws, the only copy of the new key
+            // is gone and the old one is already dead server-side.
+            setRotatedKeyValue(res.key)
+            setRotatedOwnKey(own)
+            setRotateTarget(null)
+          },
+        },
+      )
+      .then(ok => {
+        if (!ok && own) sessionHold.active = false
+      })
+  }, [rotate, rotateTarget, vaultMutate, principalId])
+
+  const closeRotated = useCallback(() => {
+    setRotatedKeyValue(null)
+    if (rotatedOwnKey) {
+      sessionHold.active = false
+      logout()
+    }
+  }, [rotatedOwnKey, logout])
+
+  // Leaving the page with the session held (the back button) must not leave
+  // every fetch paused behind a dead token.
+  useEffect(
+    () => () => {
+      if (sessionHold.active) {
+        sessionHold.active = false
+        logout()
+      }
+    },
+    [logout],
+  )
 
   const onDelete = useCallback(() => {
     if (!deleteTarget) return
@@ -451,7 +486,8 @@ export default function IdentityPage() {
         copied={copied}
         copyError={copyError}
         onCopy={copyKey}
-        onClose={() => setRotatedKeyValue(null)}
+        onClose={closeRotated}
+        signOutNotice={rotatedOwnKey}
       />
 
       {/* Rotate confirm */}
@@ -460,7 +496,11 @@ export default function IdentityPage() {
         onClose={() => { setRotateTarget(null); rotate.clearError() }}
         onConfirm={onRotate}
         title="Rotate API key"
-        description={`Generate a new secret for "${rotateTarget?.name}"? The existing key will be invalidated immediately.`}
+        description={
+          rotateTarget && rotateTarget.id === principalId
+            ? `"${rotateTarget.name}" is the key you are signed in with. Rotating it ends this session: copy the new key, then sign in with it.`
+            : `Generate a new secret for "${rotateTarget?.name}"? The existing key will be invalidated immediately.`
+        }
         confirmLabel="Rotate"
         loading={rotate.pending}
         error={rotate.error}
@@ -490,6 +530,7 @@ function KeyRevealModal({
   onCopy,
   onClose,
   showEnrolmentLink = false,
+  signOutNotice = false,
 }: {
   title: string
   keyValue: string | null
@@ -506,6 +547,8 @@ function KeyRevealModal({
    *  authenticator. Without them the operator has the key but no idea that the
    *  recipient also needs somewhere to enrol. */
   showEnrolmentLink?: boolean
+  /** The key replaced the one this session signed in with: closing signs out. */
+  signOutNotice?: boolean
 }) {
   // Read at render rather than module scope: the deployment's own hostname is
   // what the recipient must open, and it is not known at build time.
@@ -517,9 +560,15 @@ function KeyRevealModal({
       onClose={onClose}
       title={title}
       size="md"
-      footer={<Button onClick={onClose}>Done</Button>}
+      footer={<Button onClick={onClose}>{signOutNotice ? 'Done, sign out' : 'Done'}</Button>}
     >
       <div className="space-y-3">
+        {signOutNotice && (
+          <p role="status" className="text-sm text-ink">
+            Your key was rotated, and this session ended with it. Closing this window signs you
+            out: sign in with the new key.
+          </p>
+        )}
         {/* One-time warning — uses warn palette for functional status, not decoration */}
         <div className="flex items-start gap-2 p-3 rounded-lg bg-warn-50 border border-warn-100 dark:bg-warn-600/10 dark:border-warn-600/25">
           <span className="text-warn-700 dark:text-warn-500 text-sm font-medium leading-snug">
