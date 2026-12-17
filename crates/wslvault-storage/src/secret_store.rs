@@ -1475,6 +1475,21 @@ mod tests {
         assert_eq!(scrubbed().await, Vec::<usize>::new());
         destroy(&[1]).await;
         assert_eq!(scrubbed().await, [0, 1]);
+        // Only the destroy scrubs: a soft delete, an announce's id_shared, or
+        // a rewrite that keeps a value (a re-encryption) leaves the events.
+        let mut scope = pool.begin_tenant(&tid).await.unwrap();
+        let n = soft_delete_versions(scope.conn(), &meta.id, &[2]).await;
+        sqlx::query(
+            "UPDATE shared.secret_versions SET id_shared = true, ciphertext = ciphertext || '-re'
+             WHERE secret_id = $1 AND NOT destroyed",
+        )
+        .bind(meta.id.0)
+        .execute(scope.conn())
+        .await
+        .unwrap();
+        scope.commit().await.unwrap();
+        assert_eq!(n.unwrap(), 1);
+        assert_eq!(scrubbed().await, [0, 1]);
         destroy(&[2, 3]).await;
         assert_eq!(scrubbed().await, [0, 1, 2, 3]);
 
