@@ -138,7 +138,7 @@ public class WslVaultExample {
         System.out.println("\n==> 5. Soft-deleting version " + version + "...");
         String deleteBody = String.format("{\"versions\":[%d]}", version);
         send("POST", VAULT_ADDR + "/v1/secret/delete/" + SECRET_PATH, deleteBody);
-        System.out.println("    Deleted (soft — data retained for undelete).");
+        System.out.println("    Deleted (soft — no longer readable; kept until destroyed).");
 
         System.out.println("\nDone! All WSLVault operations completed successfully.");
     }

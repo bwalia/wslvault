@@ -36,7 +36,7 @@ GET    /v1/secret/data/foo   →  200, returns v3's plaintext   ← the "delete 
 
 In-memory got this right (`current_version_number()` skips deleted). **Postgres — i.e. your actual deployment — did not.**
 
-**Fixed:** added [`latest_live_version()`](../crates/wslvault-storage/src/secret_store.rs) (`MAX(version) WHERE deleted_at IS NULL AND destroyed = false`); `pg_store::get(None)` now resolves through it. `get(Some(n))` still returns soft-deleted versions (matching in-memory, and leaving room for undelete).
+**Fixed:** added [`latest_live_version()`](../crates/wslvault-storage/src/secret_store.rs) (`MAX(version) WHERE deleted_at IS NULL AND destroyed = false`); `pg_store::get(None)` now resolves through it. `get(Some(n))` returned soft-deleted versions too, on both backends, until #176: it now answers 404, as Vault KV v2 does.
 
 > **Note:** a soft-deleted path still appears in `list` — that is correct KV v2 behaviour (metadata survives; that's what makes undelete possible). Vault behaves the same.
 
