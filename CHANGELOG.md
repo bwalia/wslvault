@@ -10,6 +10,49 @@ How versions work:
 - Schema migrations ship inside the Helm chart and run automatically when you upgrade. They are forward-only: rolling back the images does not roll back the schema.
 - **Upgrading from v1.0.34 or earlier?** Before you upgrade, read the whole v1.0.60 entry, and the upgrade notes of every later entry up to the version you are installing.
 
+## Unreleased
+
+Merged to `main` after v1.0.68, and not yet in a tagged release.
+
+### Fixed
+
+- Secret rollback works. `POST /v1/secret/rollback/<path>` asked policy-engine for an action no policy can grant, so every rollback answered 403. It now needs `read` and `write` on `secret/data/<path>`, and writes the old value again as a new version through the normal write path: encrypted again, counted against the write quota, pruned to the newest 10 versions, and replicated as a write. ([#170](https://github.com/bwalia/wslvault/pull/170))
+- A rollback takes an optional `cas`; without one, it checks against the version that was current when it read the old value. A destroyed version answers 410; a soft-deleted version, a rotation's pending version or a missing one answers 404. ([#170](https://github.com/bwalia/wslvault/pull/170))
+- The `wslvault-secrets` agent skill sends `cas` with its rollback, and falls back to reading and writing the old value again only when the server answers 403, 405 or 501. ([#170](https://github.com/bwalia/wslvault/pull/170))
+
+### Upgrade notes
+
+- No migration and no configuration change. Only secret-engine changes.
+- Until every secret-engine pod is replaced, a rollback that reaches an old pod still answers 403.
+- A token that may read and write a secret's data can now roll it back. The tenant `default` policy grants both on `secret/**`.
+
+## v1.0.68 — 17 December 2026
+
+### Fixed
+
+- In Helm, secret-engine, crypto-service, transit-engine, lease-manager, audit-service and pki-engine now get `REGION_ID` from `global.region.id`, as the other services with a database already did. Before, secret and data-key events named their region `default`, so when both regions wrote a secret in the same microsecond, each kept its own value. Both now keep the write from the region whose id sorts later. ([#171](https://github.com/bwalia/wslvault/pull/171))
+- replication-agent could take a peer's write made in the same microsecond as a local write for a delivery of an event it had already applied, and drop it silently. It now applies such a write by the rule above. ([#171](https://github.com/bwalia/wslvault/pull/171))
+
+### Upgrade notes
+
+- No migration and no new values. The services can roll in any order, in either region.
+- If you deploy without the Helm chart, set `REGION_ID` to the region's id on every service that has a database.
+- Events already written keep `default`, and need not be rewritten. Secrets that already differ between the regions because of such a tie stay different until they are next written; nothing detects them.
+- The `source_region="default"` series of `vault_replication_conflicts_total` and `vault_replication_version_refs_unmatched_total` stop growing, and series named after your regions start. Update any dashboard or alert that filters on `default`.
+- With `replicationAgent.conflictStrategy: vector_clock`, the region whose id sorts later now wins every concurrent write to an existing secret, and the other region's writes to it never apply. Use `last_write_wins`, the default.
+
+## v1.0.67 — 17 December 2026
+
+### Security
+
+- identity-service's gRPC `Authenticate` accepted an `mtls` login: it checked a certificate sent as data in the request against the configured CA, without proving that the caller held the certificate's private key, so anyone holding a copy of a certificate could log in as its subject. It was enabled only by `VAULT_MTLS_ENABLED=true`, which the Helm chart does not set. The `mtls` method is now refused with `UNIMPLEMENTED`. There is no client-certificate login. ([#173](https://github.com/bwalia/wslvault/pull/173))
+
+### Upgrade notes
+
+- No migration and no Helm change.
+- The `VAULT_MTLS_*` variables are ignored, and identity-service logs a warning at startup if `VAULT_MTLS_ENABLED` is set; remove them. Before, a missing CA path stopped identity-service from starting.
+- Tokens already issued by an `mtls` login stay valid until they expire (at most an hour) or are revoked. Callers that used it must switch to another login method.
+
 ## v1.0.66 — 17 December 2026
 
 ### Security
@@ -164,7 +207,7 @@ These describe what was exposed and how it is fixed. Upgrading fixes them, excep
 
 ### Authentication and MFA
 
-- Every login method (API key, Kubernetes, LDAP, OIDC and device flow, mTLS, AWS IAM, Azure, gRPC service accounts) issues tokens through one path, signed with the tenant's Ed25519 key when per-tenant signing keys are configured. ([#92](https://github.com/bwalia/wslvault/pull/92), [#116](https://github.com/bwalia/wslvault/pull/116))
+- Every login method (API key, Kubernetes, LDAP, OIDC and device flow, AWS IAM, Azure, gRPC service accounts) issues tokens through one path, signed with the tenant's Ed25519 key when per-tenant signing keys are configured. ([#92](https://github.com/bwalia/wslvault/pull/92), [#116](https://github.com/bwalia/wslvault/pull/116))
 - Per-tenant signing keys need both `DATABASE_URL` and `CRYPTO_SERVICE_ENDPOINT` on identity-service; without them, platform administrators authenticate with `X-Admin-Token` instead of a JWT. ([#116](https://github.com/bwalia/wslvault/pull/116))
 - MFA lockout: the 5th wrong code locks the key's second factor for 15 minutes, and each further wrong code doubles the lock up to 24 hours; a correct code resets the count. ([#99](https://github.com/bwalia/wslvault/pull/99), [#152](https://github.com/bwalia/wslvault/pull/152))
 - The lockout applies to login (`/v1/auth/mfa/totp`), enrollment confirm and recovery-code reissue, and the 429 response states how long the lock has left. ([#116](https://github.com/bwalia/wslvault/pull/116), [#152](https://github.com/bwalia/wslvault/pull/152))

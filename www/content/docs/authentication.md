@@ -358,7 +358,7 @@ All login methods issue the same kind of token through the same signing path. A 
 | Kubernetes service account | `POST` or `PUT /v1/auth/kubernetes/login` | `VAULT_K8S_CONFIG` | yes |
 | LDAP / Active Directory | `POST /v1/auth/ldap/login` | `VAULT_LDAP_CONFIG` | yes |
 | OIDC device flow | `POST /v1/auth/oidc/device/start`, `POST /v1/auth/oidc/device/poll` | `VAULT_DEVICE_OIDC_CONFIG` and `VAULT_OIDC_PROVIDERS` | yes |
-| OIDC ID token, mTLS certificate, AWS IAM, Azure Workload Identity | gRPC `IdentityService.Authenticate` | see below | no: internal gRPC only |
+| OIDC ID token, AWS IAM, Azure Workload Identity | gRPC `IdentityService.Authenticate` | see below | no: internal gRPC only |
 
 With the Helm chart, set these variables through `identityService.extraEnv`, except Kubernetes auth, which has its own values (`identityService.kubernetesAuth`). The chart's NetworkPolicies allow identity-service no egress to an LDAP server or an OIDC provider: add a NetworkPolicy for that traffic when you enable either.
 
@@ -427,16 +427,17 @@ Because the provider's groups become policy names directly, a group named after 
 
 ### gRPC-only methods
 
-identity-service's gRPC `Authenticate` call also accepts an OIDC ID token, an X.509 certificate (mTLS), a signed AWS STS `GetCallerIdentity` request, or an Azure Workload Identity token. These are served only on identity-service's internal gRPC port (50054), which the Helm chart does not expose, and which is guarded by `VAULT_INTERNAL_TOKEN`. They are configured with:
+identity-service's gRPC `Authenticate` call also accepts an OIDC ID token, a signed AWS STS `GetCallerIdentity` request, or an Azure Workload Identity token. These are served only on identity-service's internal gRPC port (50054), which the Helm chart does not expose, and which is guarded by `VAULT_INTERNAL_TOKEN`. They are configured with:
 
 | Method | Variables |
 |---|---|
 | OIDC ID token | `VAULT_OIDC_PROVIDERS` |
-| mTLS | `VAULT_MTLS_ENABLED`, `VAULT_MTLS_CA_CERT_PATH` (required when enabled), `VAULT_MTLS_TENANT_FIELD` (default `O`), `VAULT_MTLS_PRINCIPAL_FIELD` (default `CN`), `VAULT_MTLS_DEFAULT_POLICIES` |
 | AWS IAM | `VAULT_AWS_IAM_ENABLED`, `VAULT_AWS_STS_ENDPOINT`, `VAULT_AWS_IAM_DEFAULT_POLICIES`, `VAULT_AWS_IAM_BOUND_ROLE_ARNS`, `VAULT_AWS_ACCOUNT_TENANT_MAP` |
 | Azure Workload Identity | `VAULT_AZURE_WORKLOAD_ENABLED`, `VAULT_AZURE_EXPECTED_AUDIENCE`, `VAULT_AZURE_DEFAULT_POLICIES`, `VAULT_AZURE_BOUND_SUBSCRIPTION_IDS`, `VAULT_AZURE_TENANT_MAP` |
 
-The mTLS method checks a certificate passed as data in the request against the configured CA; it does not take part in a TLS handshake. Leave `VAULT_MTLS_ENABLED` off unless every caller that can reach the gRPC port is already trusted. A tenant map (`VAULT_AWS_ACCOUNT_TENANT_MAP`, `VAULT_AZURE_TENANT_MAP`) that is not valid JSON is ignored, so check it when you set it.
+A tenant map (`VAULT_AWS_ACCOUNT_TENANT_MAP`, `VAULT_AZURE_TENANT_MAP`) that is not valid JSON is ignored, so check it when you set it.
+
+There is no client-certificate (mTLS) login. From v1.0.67, `Authenticate` refuses its `mtls` method with `UNIMPLEMENTED`: a certificate sent as data in the request does not prove that the caller holds its private key, and identity-service's gRPC port does not run TLS, so it cannot check one in a handshake either. The `VAULT_MTLS_*` variables are ignored; identity-service logs a warning at startup if `VAULT_MTLS_ENABLED` is set. No HTTP route takes a certificate.
 
 SCIM provisioning is not served.
 

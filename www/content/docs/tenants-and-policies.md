@@ -275,6 +275,7 @@ Any other capability name is refused with `422`.
 |---|---|---|
 | Read a secret (`GET /v1/secret/data/<path>`, or `/v1/kv/...`) | `read` | `secret/data/<path>` |
 | Write a secret, start or confirm a rotation | `write` | `secret/data/<path>` |
+| Roll a secret back (`POST /v1/secret/rollback/<path>`) | `read`, then `write` | `secret/data/<path>` |
 | Delete or destroy secret versions | `delete` | `secret/data/<path>` |
 | Read metadata, versions or the rotation schedule | `read` | `secret/metadata/<path>` |
 | Set or clear the rotation schedule | `write` | `secret/metadata/<path>` |
@@ -283,8 +284,6 @@ Any other capability name is refused with `422`.
 | PKI operations | | `pki/ca`, `pki/roles/<name>`, `pki/issue/<role>`, `pki/sign/<role>`, `pki/revoke`, `pki/crl` |
 
 Listing secrets checks the single resource `secret/list`, so the `list` capability lets a token see every secret path in the tenant. Grant it only where that is acceptable.
-
-Rolling a secret back (`POST /v1/secret/rollback/<path>`) asks for an action that no capability grants, so policy-engine currently refuses it for every caller.
 
 See [Secrets](/docs/secrets), [Transit](/docs/transit) and [PKI](/docs/pki) for each operation.
 

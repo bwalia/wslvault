@@ -32,7 +32,7 @@ const features = [
   { icon: ShuffleIcon, title: "Transit engine", body: "Encryption as a service: encrypt, decrypt, sign and verify without the plaintext key ever leaving the vault. Keys rotate while old ciphertext stays readable." },
   { icon: CertIcon, title: "PKI & certificates", body: "Issue and manage a private CA, roles and short-lived certificates. CA private keys are envelope-encrypted under their own root, never stored in the clear." },
   { icon: ClockIcon, title: "Dynamic leases", body: "Every credential is a lease: issued, listed, renewed and revoked for real. Revoking a token stops it working immediately, not just flips a row." },
-  { icon: ShieldIcon, title: "Two-factor auth & identity", body: "Self-service TOTP two-factor with recovery codes, over fine-grained policies on API keys and JWTs — plus SCIM, LDAP, OIDC, mTLS and cloud-workload auth. Identity comes from a signed, per-tenant token, never a header." },
+  { icon: ShieldIcon, title: "Two-factor auth & identity", body: "Self-service TOTP two-factor with recovery codes, over fine-grained policies on API keys and JWTs — plus LDAP, OIDC and cloud-workload auth. Identity comes from a signed, per-tenant token, never a header." },
 ];
 
 const securityPoints = [

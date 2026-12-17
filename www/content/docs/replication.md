@@ -271,7 +271,7 @@ Each region keeps its own:
 
 Both regions accept writes, so the same item can change in both before either hears of the other.
 
-**Last write wins, for secrets, policies and tenants.** Each event carries the time its write took the row's lock in its own region, and the later time wins. A replicated row keeps the time from its origin. Two writes to the same item in the same microsecond are rare; if it happens, the two regions can keep different values until the next write to that item. A secret's time moves only when its current version changes, so rotation bookkeeping doesn't make it look newer.
+**Last write wins, for secrets, policies and tenants.** Each event carries the time its write took the row's lock in its own region, and the later time wins. A replicated row keeps the time from its origin. Two writes to the same item in the same microsecond are rare. For a secret, both regions then keep the write from the region whose `id` sorts later. That needs v1.0.68 or later: older secret-engine pods name the region `default` in their events, and a tie with such a write can leave the regions with different values. For a policy or tenant, each region takes the other's write, so the two keep different values until the next write to that item. A secret's time moves only when its current version changes, so rotation bookkeeping doesn't make it look newer.
 
 **Deletes:**
 
@@ -287,7 +287,7 @@ Both regions accept writes, so the same item can change in both before either he
 
 **Pending rotations.** While a rotation of a secret is pending, writes to that secret are refused with `409`, and replicated writes to it are parked until the rotation is confirmed or expires (24 hours by default).
 
-**The `conflictStrategy` setting.** Leave `replicationAgent.conflictStrategy` at `last_write_wins`. `vector_clock` is ineffective: secret events carry no clock, so every conflict falls through to the region-name tiebreak. `manual` skips every conflicting event, with only a log line and a count in `vault_replication_conflicts_total`, and the regions stay different.
+**The `conflictStrategy` setting.** Leave `replicationAgent.conflictStrategy` at `last_write_wins`. `vector_clock` is ineffective: secret events carry no clock, so every peer write to a secret that already exists here falls through to the region-name tie-break. It applies only if the peer's `id` sorts after this region's: one region's writes always win, and the other's never apply. `manual` skips every conflicting event, with only a log line and a count in `vault_replication_conflicts_total`, and the regions stay different.
 
 ## Ordering and parked events
 

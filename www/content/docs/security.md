@@ -101,7 +101,6 @@ For a production deployment:
 10. **Run one identity-service replica,** or route each client to the same replica. MFA challenges live in the replica's memory, so a challenge issued by one replica is unknown to another.
 11. **Set `global.trustedProxyCidrs`** to the addresses of the proxies in front of WSLVault, and only those, so audit records show the real client address. Only list a proxy that appends the address it received the request from to `X-Forwarded-For`.
 12. **Use TLS for LDAP** (`tls_mode` `starttls` or `ldaps`) if you enable LDAP login. The default is `none`.
-13. **Leave the gRPC mTLS login method off** (`VAULT_MTLS_ENABLED` unset). It checks a certificate passed in the request against the configured CA, but does not tie it to a TLS handshake, so it does not prove the caller holds the certificate's private key.
 
 ## Known limitations
 

@@ -98,7 +98,7 @@ curl -sS "$VAULT_ADDR/v1/secret/versions/myapp/database" \
 }
 ```
 
-`status` is `active`, `pending` (a rotation not yet confirmed), `deprecated` (replaced by a confirmed rotation, still inside its grace period) or `revoked`. `created_by` is set only on versions created by a rotation or rollback.
+`status` is `active`, `pending` (a rotation not yet confirmed), `deprecated` (replaced by a confirmed rotation, still inside its grace period) or `revoked`. `created_by` is set only on versions created by a rotation.
 
 ### Read the metadata
 
@@ -124,6 +124,34 @@ curl -sS "$VAULT_ADDR/v1/secret/metadata/myapp/database" \
 ```
 
 `metadata` is left out when it is empty.
+
+### Roll back to an earlier version
+
+`POST /v1/secret/rollback/<path>` makes an earlier version's value current again. It writes that value as a new version; the version you roll back to is left as it is.
+
+```bash
+curl -sS -X POST "$VAULT_ADDR/v1/secret/rollback/myapp/database" \
+  -H "Authorization: Bearer $VAULT_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"target_version":1,"cas":2}'
+```
+
+```json
+{"new_version": 3}
+```
+
+| Field | Required | Meaning |
+|---|---|---|
+| `target_version` | yes | The version whose value becomes current again. |
+| `cas` | no | Check-and-set, as on a write. Without it, the rollback checks against the version that was current when it read the old value, so a write that lands in between is not replaced. |
+
+- It needs both `read` and `write` on `secret/data/<path>`, so a token that can only write cannot bring back a value it could not read.
+- It is a write: the value is encrypted again, it counts against the tenant's write quota, the newest 10 versions are kept, and it replicates as a write.
+- The new version has no version metadata of its own, like a write that sends only `data`. The secret's environment, tags and custom metadata do not change.
+- A destroyed version answers `410 version_destroyed`. A soft-deleted version, a rotation's pending version and a version that does not exist answer `404 not_found`.
+- A `cas` mismatch answers `409 cas_conflict`. While a rotation is pending, the rollback is refused with `409 conflict`, as a write is.
+
+Releases up to v1.0.68 refuse every rollback with `403`. On those, read the old version with `?version=N` and write it again.
 
 ## Delete and destroy
 
@@ -394,6 +422,7 @@ Every operation is authorized against a policy path. Grant them in the tenant's 
 |---|---|---|
 | Read a value (native or KV v2), any version | `read` | `secret/data/<path>` |
 | Write (native or KV v2), rotate, confirm | `write` | `secret/data/<path>` |
+| Roll back | `read` and `write` | `secret/data/<path>` |
 | Soft delete, destroy | `delete` | `secret/data/<path>` |
 | Read metadata, list versions, read a rotation schedule | `read` | `secret/metadata/<path>` |
 | Set or clear a rotation schedule | `write` | `secret/metadata/<path>` |
@@ -421,7 +450,7 @@ The native API answers errors as `{"code": "...", "message": "..."}`:
 | 400 | `invalid_path`, `validation_error`, `invalid_environment`, `environment_not_allowed`, `invalid_operation`, `invalid_tenant` | Bad input |
 | 401 | `unauthenticated` | Missing, invalid, expired or revoked token |
 | 403 | `permission_denied` | No policy allows the operation |
-| 403 | `tenant_inactive` | The tenant has been deleted (writes, deletes, destroys, rotations and schedule changes) |
+| 403 | `tenant_inactive` | The tenant has been deleted (writes, rollbacks, deletes, destroys, rotations and schedule changes) |
 | 404 | `not_found` | No such secret, version or rotation |
 | 409 | `cas_conflict` | `cas` did not match the current version |
 | 409 | `conflict` | A rotation is pending (with `expires_at`) |
@@ -435,8 +464,7 @@ See the [API overview](/docs/api#errors) for the shapes other services use.
 
 ## Limitations
 
-- **Rollback is not usable.** `POST /v1/secret/rollback/<path>` exists, but it checks a `rollback` capability that no policy can grant, so it always answers `403`. To restore an old value, read it with `?version=N` and write it again.
-- **No undelete.** A soft delete cannot be reversed through the API, although the version stays readable by number until it is destroyed or pruned.
+- **No undelete.** A soft delete cannot be reversed through the API, and a rollback to a soft-deleted version is refused. The version stays readable by number until it is destroyed or pruned.
 - **`max_versions` is fixed at 10** and `cas_required` is reported but not enforced.
 - **The `webhook_url` field on `POST /v1/secret/rotate`** is validated and stored but nothing calls it. Use a rotation schedule for reminders.
 - **Rotation schedules are per region** and are not replicated. In a multi-region deployment each region reminds only from its own schedules; see [Multi-region replication](/docs/replication).
