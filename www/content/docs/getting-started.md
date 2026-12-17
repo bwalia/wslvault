@@ -35,7 +35,7 @@ Images are built for `linux/amd64` only. On an Apple silicon Mac, Docker Desktop
 Set the release you are running; replace the version with the newest release:
 
 ```bash
-export WSLVAULT_VERSION=v1.0.68
+export WSLVAULT_VERSION=v1.0.69
 ```
 
 ## 1. Get the code and generate secrets

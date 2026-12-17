@@ -12,7 +12,38 @@ How versions work:
 
 ## Unreleased
 
-Merged to `main` after v1.0.68, and not yet in a tagged release.
+Merged to `main` after v1.0.69, and not yet in a tagged release.
+
+### Security
+
+- PKI `sign` built its certificate from the CSR: it kept the key usages and extended key usages the CSR asked for, its whole subject (such as `O=system:masters`, which Kubernetes reads as the client's groups), and subject alternative names other than DNS names and IP addresses, unchecked. A second common name, or one in another string type, also escaped the role's check. The certificate now takes only the CSR's public key: its subject is the one common name the role allows, its subject alternative names the DNS names and IP addresses the role allows, and its usages the role's `key_usages`. It is never a CA. ([#172](https://github.com/bwalia/wslvault/pull/172))
+- `sign` now requires proof of possession: the CSR's signature must verify with the CSR's own key. The key must also be of the role's type: for `ecdsa-p256`, a P-256 key in uncompressed form, in a CSR signed with ECDSA and SHA-256 or SHA-384. Before, a key whose algorithm identifiers named P-256 could hold another kind of key. ([#172](https://github.com/bwalia/wslvault/pull/172))
+- Names with spaces, NUL bytes or empty labels passed the role's check and reached certificates. Every common name and DNS name, on `issue` and `sign`, must now be a hostname. ([#172](https://github.com/bwalia/wslvault/pull/172))
+- A certificate that could not be recorded was still returned, and its serial could never be revoked. `issue` and `sign` now answer 500 and return nothing. ([#172](https://github.com/bwalia/wslvault/pull/172))
+
+### Changed
+
+- The hostname rule: ASCII letters, digits and hyphens, in labels of 1 to 63 characters that neither start nor end with a hyphen, 253 characters at most. Underscores and a trailing dot are refused, which is stricter than HashiCorp Vault's `enforce_hostnames` on the trailing dot. `*` may only be the whole first label, with at least two labels after it. ([#172](https://github.com/bwalia/wslvault/pull/172))
+- A CSR must have exactly one common name. Extensions the CSR requests (basicConstraints, subjectKeyIdentifier and so on) are ignored rather than refused. ([#172](https://github.com/bwalia/wslvault/pull/172))
+- A role created without `key_usages` now gets `server_auth` and `client_auth`; `[]` still means none. Two new values, `digital_signature` and `key_encipherment`, set the keyUsage extension. An unknown value answers 400, and the role response now includes `key_usages`. ([#172](https://github.com/bwalia/wslvault/pull/172))
+- A `key_type` other than ECDSA P-256, on a CA or a role, answers 400. Before, an unknown one became `ecdsa-p256`, and `rsa-2048` and `rsa-4096` were accepted but could not generate keys. ([#172](https://github.com/bwalia/wslvault/pull/172))
+- An `ip_sans` entry that is not an IP address answers 400; before, it was dropped. ([#172](https://github.com/bwalia/wslvault/pull/172))
+- CA import checks the CA: one `CERTIFICATE` PEM block and nothing else; basicConstraints CA:TRUE; keyCertSign and cRLSign if it has a keyUsage; within its validity period; a PKCS#8 key; and a test certificate issued from it must chain to it and verify with its key. Each refusal answers 400 and keeps the current CA. Before, import checked only that `cert_pem` was PEM. ([#172](https://github.com/bwalia/wslvault/pull/172))
+- The CRL number is the CRL's time in unix microseconds (it was always 1), and the CRL's authority key identifier is the CA certificate's own subject key identifier, so `openssl verify -crl_check` and the proxies built on it can match the CRL of an imported CA. ([#172](https://github.com/bwalia/wslvault/pull/172))
+
+### Upgrade notes
+
+- No migration and no configuration change. Only pki-engine changes.
+- Nothing changes in where pki-engine keeps its data: it uses PostgreSQL whenever `DATABASE_URL` is set, and the chart has set it since v1.0.60.
+- During the rollout, old pods still sign the old way, and the CRL number can fall back to 1 when an old pod answers.
+- **Don't put `digital_signature` or `key_encipherment` on a role** until every pki-engine pod runs this release, and take them off every role before rolling pki-engine back: earlier releases read such a role as having no usages, and give its certificates no extended key usage, which leaves them good for any purpose.
+- A role saved without `key_usages` by an earlier release keeps none, and its certificates stay unrestricted in purpose. Set `key_usages` on each such role and save it.
+- A role saved earlier with `rsa-2048` or `rsa-4096` still loads, but cannot issue, and signs only RSA CSRs of at least its size, signed with RSA PKCS#1 v1.5 and SHA-256, SHA-384 or SHA-512. Save it again as `ecdsa-p256` to issue from it.
+- Clients of `sign` get the role's usages and the common name alone, whatever their CSR asks for. Set `key_usages` on the role to what they need.
+- Now refused with 400: a CSR without a common name or with more than one; names with an underscore (`_acme-challenge.example.com`) or a trailing dot; a wildcard with fewer than two labels after `*` (`*.com`); for a P-256 role, a CSR signed with anything but ECDSA with SHA-256 or SHA-384 (SHA-512 included) or holding a compressed point; for an RSA role, RSA-PSS and SHA-1.
+- A CA imported earlier whose keyUsage lacks cRLSign keeps failing every CRL request with 400, and importing one is now refused. Import a CA that allows cRLSign.
+
+## v1.0.69 — 17 December 2026
 
 ### Fixed
 

@@ -37,7 +37,17 @@ jq -n --rawfile cert ca.pem --rawfile key ca-key.pem '{cert_pem: $cert, key_pem:
       -d @-
 ```
 
-Import answers `200` with `{"cert_pem": "..."}`. It replaces any CA the tenant already has, so certificates issued by the old CA no longer chain to the one the engine serves. Import checks only that `cert_pem` is PEM; it does not parse the certificate or check the key. Check that the key matches the certificate before you import it.
+Import answers `200` with `{"cert_pem": "..."}`. It replaces any CA the tenant already has, so certificates issued by the old CA no longer chain to the one the engine serves.
+
+Import checks the CA before it stores it:
+
+- `cert_pem` must be exactly one `CERTIFICATE` PEM block, with nothing before or after it.
+- The certificate must have basicConstraints CA:TRUE and, if it has a keyUsage extension, keyCertSign and cRLSign.
+- It must be within its validity period.
+- `key_pem` must be an unencrypted PKCS#8 key (`-----BEGIN PRIVATE KEY-----`). Convert an `EC PRIVATE KEY` or `RSA PRIVATE KEY` file with `openssl pkcs8 -topk8 -nocrypt -in ca-key.pem`.
+- The engine issues a test certificate from the CA. Its issuer must match the CA's subject byte for byte, and its signature must verify with the CA certificate's key, which proves `key_pem` belongs to `cert_pem`. A subject the engine cannot reproduce exactly, such as one with two `OU` attributes, fails here.
+
+Otherwise import answers `400`, naming `cert_pem` or `key_pem`, and the tenant's current CA stays in place. An intermediate CA imports like a root.
 
 Read the CA certificate, for example to install it in a trust store:
 
@@ -71,6 +81,7 @@ curl -sS -X POST "$VAULT_ADDR/v1/pki/roles/web" \
   "allow_bare_domains": false,
   "max_ttl_seconds": 2592000,
   "key_type": "ecdsa-p256",
+  "key_usages": ["server_auth"],
   "allow_ip_sans": false
 }
 ```
@@ -83,8 +94,8 @@ curl -sS -X POST "$VAULT_ADDR/v1/pki/roles/web" \
 | `allow_subdomains` | `false` | Allow any name ending in `.<entry>`, such as `api.example.com` or `a.b.example.com`. |
 | `allow_bare_domains` | `false` | Allow the entry itself, such as `example.com`. |
 | `max_ttl_seconds` | `86400` | The longest validity a certificate may have. |
-| `key_type` | `ecdsa-p256` | Key type for issued certificates. See [Limitations](#limitations). |
-| `key_usages` | none | Extended key usages for certificates from `issue` (not `sign`; see [Limitations](#limitations)): `server_auth`, `client_auth`, `code_signing`, `email_protection`, `time_stamping`, `ocsp_signing`. |
+| `key_type` | `ecdsa-p256` | The key type of issued certificates, and the key type a CSR signed under the role must have. Only ECDSA P-256 (`ecdsa-p256`) is accepted; any other key type answers `400`. |
+| `key_usages` | `["server_auth", "client_auth"]` | Usages of every certificate from `issue` and `sign`. The extended key usages are `server_auth`, `client_auth`, `code_signing`, `email_protection`, `time_stamping` and `ocsp_signing`. `digital_signature` and `key_encipherment` set the keyUsage extension instead; `key_encipherment` does not suit an ECDSA key. A list with no extended key usage (`[]`, or key usages only) leaves certificates unrestricted in purpose. An unknown value answers `400`. |
 | `allow_ip_sans` | `false` | Allow IP addresses as subject alternative names. |
 
 A role name must be one path segment, without `/` or `*`. Domain names are matched case-insensitively.
@@ -111,9 +122,13 @@ curl -sS -X POST "$VAULT_ADDR/v1/pki/issue/web" \
 ```
 
 - The common name is always added as a DNS subject alternative name. It and every name in `alt_names` must be allowed by the role.
-- `ip_sans` (a list of addresses) is accepted only if the role has `allow_ip_sans`. Entries that are not valid IP addresses are dropped without an error.
+- Every name must also be a hostname: ASCII letters, digits and hyphens, in labels of 1 to 63 characters that neither start nor end with a hyphen, and 253 characters at most. Underscores (`_acme-challenge.example.com`) and a trailing dot (`api.example.com.`) are refused; HashiCorp Vault's `enforce_hostnames` accepts a trailing dot. `*` may only be the whole first label, with at least two labels after it: `*.example.com`, not `*.com`. Send internationalised names as punycode.
+- `ip_sans` (a list of addresses) is accepted only if the role has `allow_ip_sans`. An entry that is not a valid IP address answers `400`, naming it.
 - `ttl_seconds` is capped at the role's `max_ttl_seconds`. Leaving it out, or sending 0, gives the maximum.
-- A name the role does not allow answers `400`.
+- A name the role does not allow, or that is not a hostname, answers `400`.
+- The certificate's subject is the common name alone, and its usages are the role's `key_usages`.
+
+If the engine cannot record the certificate, it answers `500` and returns neither the certificate nor its key, so every certificate it hands out can be revoked.
 
 The private key is returned once and not kept by the vault. Store it straight away, for example as a secret or a Kubernetes TLS Secret, and keep the `serial` if you may need to revoke the certificate.
 
@@ -123,7 +138,8 @@ When the key must never leave the machine that uses it, generate it there and se
 
 ```bash
 openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
-  -keyout api.key -subj "/CN=api.example.com" -out api.csr
+  -keyout api.key -subj "/CN=api.example.com" \
+  -addext "subjectAltName=DNS:api.example.com" -out api.csr
 
 jq -n --rawfile csr api.csr '{csr: $csr, ttl_seconds: 604800}' \
   | curl -sS -X POST "$VAULT_ADDR/v1/pki/sign/web" \
@@ -141,7 +157,14 @@ jq -n --rawfile csr api.csr '{csr: $csr, ttl_seconds: 604800}' \
 }
 ```
 
-The common name and every DNS name in the CSR must be allowed by the role, and IP addresses only if the role has `allow_ip_sans`. A CSR that does not parse answers `400`. The certificate keeps the key usages the CSR asks for: the role's `key_usages` are not applied (see [Limitations](#limitations)).
+The engine checks the CSR against the role. Each refusal answers `400`:
+
+- **Key.** For an `ecdsa-p256` role, the key must be a P-256 key in uncompressed form, and the CSR signed with ECDSA and SHA-256 or SHA-384. Other curves, Ed25519, RSA, compressed points and ECDSA with SHA-512 are refused.
+- **Proof of possession.** The CSR's signature must verify with the CSR's own key, which shows that the caller holds the private key.
+- **Common name.** Exactly one, as a UTF8String, PrintableString, IA5String or NumericString. It must be a hostname the role allows (see [Issue a certificate](#issue-a-certificate)). A CSR without one is refused.
+- **Subject alternative names.** Every DNS name must be a hostname the role allows. IP addresses (v4 or v6) need `allow_ip_sans`. Any other kind, such as a URI or an email address, is refused.
+
+The certificate takes only the CSR's public key, as it is. Its subject is the common name alone, its subject alternative names are the ones checked, its usages are the role's `key_usages`, and it is never a CA. Anything else the CSR asks for, such as extensions, is ignored. The common name is not added as a subject alternative name, so list it in the CSR, as in the example, for clients that read only those. As with `issue`, a certificate that could not be recorded is not returned (`500`).
 
 ## Revoke a certificate
 
@@ -165,7 +188,7 @@ curl -sS "$VAULT_ADDR/v1/pki/crl" -H "Authorization: Bearer $VAULT_TOKEN" -o acm
 openssl crl -in acme.crl.pem -noout -text
 ```
 
-The CRL is PEM (`Content-Type: application/x-pem-file`), signed by the tenant's CA and built on each request, with a next update 24 hours ahead. The endpoint needs a token, so relying parties cannot fetch it anonymously: publish it on a schedule to wherever they can reach it.
+The CRL is PEM (`Content-Type: application/x-pem-file`), signed by the tenant's CA and built on each request, with a next update 24 hours ahead. Its CRL number is the time it was built, in unix microseconds, so it grows from one CRL to the next. Its authority key identifier is the CA certificate's own subject key identifier, so verifiers match it to an imported CA as well as a generated one. The endpoint needs a token, so relying parties cannot fetch it anonymously: publish it on a schedule to wherever they can reach it.
 
 ## Policy paths
 
@@ -202,21 +225,28 @@ PKI errors are `{"error": "..."}`:
 
 | Status | When |
 |---|---|
-| 400 | A name or IP address the role does not allow, a CSR that does not parse, an imported `cert_pem` that is not PEM, an invalid role name, or a certificate that could not be generated |
+| 400 | A name that is not a hostname or that the role does not allow, an IP address the role does not allow, an `ip_sans` entry that is not an IP address, an unknown or unsupported `key_type`, an unknown `key_usages` entry, a CSR refused as in [Sign a CSR](#sign-a-csr), an import refused as in [Create the CA](#create-the-ca), an invalid role name, or a certificate that could not be generated |
 | 401 | Missing, invalid, expired or revoked token |
 | 403 | No policy allows the operation |
 | 404 | No CA yet, no such role, or no such certificate |
 | 409 | The tenant already has a CA, or the certificate is already revoked |
-| 500 | The CA key could not be encrypted or decrypted, or another internal error |
+| 500 | The CA key could not be encrypted or decrypted, the certificate could not be recorded (it is not returned), a stored role could not be read, or another internal error |
 | 503 | The policy service could not be reached (requests fail closed) |
+
+The `error` message starts with the kind of refusal:
+
+| Message starts with | When |
+|---|---|
+| `role constraint violated:` | A name, IP address, kind of subject alternative name or CSR key that the role does not allow |
+| `invalid CSR:` | A CSR that does not parse, whose signature does not verify, or that lacks exactly one readable common name |
+| `validation error: <field>:` | A request field that is refused: `key_type`, `key_usages`, `ip_sans`, `name` (not a hostname), `cert_pem` or `key_pem` |
+| `certificate generation failed:` | The engine could not build or sign the certificate |
 
 ## Limitations
 
-- **Only ECDSA P-256 works.** `rsa-2048` and `rsa-4096` are accepted as values but key generation fails with `400` ("certificate generation failed"), because the engine is built without RSA key generation. An unrecognized `key_type` is silently treated as `ecdsa-p256`.
-- **Signing a CSR does not apply the role's `key_usages` or `key_type`.** The certificate gets the key usages the CSR requests, and the CSR's own key. Roles limit names and IP addresses only. Grant `pki/sign/<role>` only to callers you would trust with any usage, or use `issue`.
-- **Unknown `key_usages` are dropped** without an error, and the role response does not echo `key_usages`: check them on an issued certificate.
+- **Generated keys are ECDSA P-256 only.** A CA or role with any other `key_type` is refused with `400`. An imported CA may have an RSA key. A role saved with `rsa-2048` or `rsa-4096` by v1.0.69 or earlier still loads, but cannot issue (`400`). It signs only CSRs with an RSA key of at least its size, signed with RSA PKCS#1 v1.5 and SHA-256, SHA-384 or SHA-512; RSA-PSS and SHA-1 are refused. Save it again as `ecdsa-p256` to issue from it.
+- **Roles saved without `key_usages` by v1.0.69 or earlier hold none,** so their certificates have no extended key usage and are good for any purpose. Set `key_usages` and save each such role again.
 - **No CA deletion or rotation.** To replace a CA, import a new one, which takes over immediately.
 - **No OCSP**, and the CRL needs a token (see [Fetch the CRL](#fetch-the-crl)).
-- **The CRL number is always 1.** Compare `thisUpdate` to tell CRLs apart.
-- **A certificate can be issued without being recorded.** If the database write that records an issued certificate fails, the certificate is still returned (the failure is logged), and its serial cannot be revoked later.
+- **The CRL number comes from the clock.** Replicas whose clocks differ can build CRLs whose numbers go backwards by up to that difference.
 - **CA keys are protected by `PKI_ROOT_KEY`**, not by the vault's seal or crypto-service. Keep that variable as carefully as the vault's own root key.
