@@ -295,7 +295,8 @@ pub async fn clear_failed_codes(
 /// key id).
 ///
 /// Everything else is kept as it is: the replay window (`last_used_step`),
-/// the wrong-code count and lockout, and which recovery codes are spent. A new
+/// the wrong-code count and lockout with the times that order them across
+/// regions (055), and which recovery codes are spent. A new
 /// key must not be a way to reset any of them. A confirmed enrolment is
 /// inserted, so it replicates as one, by the same trigger as a confirmation.
 ///
@@ -310,8 +311,9 @@ pub async fn carry_enrolment(
     let copied = sqlx::query(
         "INSERT INTO shared.mfa_totp
              (api_key_id, tenant_id, wrapped_secret, last_used_step, confirmed_at,
-              failed_attempts, locked_until)
-         SELECT $2, tenant_id, $3, last_used_step, confirmed_at, failed_attempts, locked_until
+              failed_attempts, locked_until, last_failed_at, cleared_at)
+         SELECT $2, tenant_id, $3, last_used_step, confirmed_at, failed_attempts, locked_until,
+                last_failed_at, cleared_at
            FROM shared.mfa_totp
           WHERE api_key_id = $1 AND confirmed_at IS NOT NULL",
     )

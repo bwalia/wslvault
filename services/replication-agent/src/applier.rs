@@ -742,6 +742,15 @@ async fn apply_api_key_upsert(
         .execute(&mut *pool)
         .await?;
 
+    // The enrolment row before the key's, as identity-service takes them (a
+    // rotation, a confirm, a login): in the other order a rotation and this
+    // event deadlock, and one of them fails. A key with no enrolment row here
+    // has nothing to take yet.
+    sqlx::query("SELECT 1 FROM shared.mfa_totp WHERE api_key_id = $1::uuid FOR UPDATE")
+        .bind(&id)
+        .execute(&mut *pool)
+        .await?;
+
     // The name can be taken here by another active key: two regions minted
     // the same name before either heard of the other's key. The key's name is
     // then kept apart here, rather than the event failing for good. Names are
@@ -966,8 +975,8 @@ fn newer_codes(
 /// far as [`decide`] allows.
 ///
 /// The TOTP secret arrives wrapped under a tenant DEK that replicates on its
-/// own (`dek_upsert`), so it is stored as received. `last_used_step` stays
-/// local: each region keeps its own replay window.
+/// own (`dek_upsert`), so it is stored as received. Its replay window and
+/// wrong-code lockout merge with this region's (055): see the merge below.
 ///
 /// A recovery code spent anywhere stays spent. `used_at` is never cleared, or a
 /// late event could hand a used break-glass code back to whoever holds it.
@@ -1012,9 +1021,9 @@ async fn apply_api_key_mfa(
                      this region's; replacing this region's with it"
                 );
             }
-            // A different authenticator starts with its own replay window and
-            // no lockout: failures run up against the one it replaces say
-            // nothing about it.
+            // A different authenticator drops this region's replay window and
+            // lockout: failures run up against the one it replaces say
+            // nothing about it. The merge below brings in the peer's.
             sqlx::query(
                 r#"
                 INSERT INTO shared.mfa_totp (api_key_id, tenant_id, wrapped_secret, confirmed_at)
@@ -1027,7 +1036,11 @@ async fn apply_api_key_mfa(
                     failed_attempts = CASE WHEN shared.mfa_totp.wrapped_secret = EXCLUDED.wrapped_secret
                                            THEN shared.mfa_totp.failed_attempts ELSE 0 END,
                     locked_until    = CASE WHEN shared.mfa_totp.wrapped_secret = EXCLUDED.wrapped_secret
-                                           THEN shared.mfa_totp.locked_until END
+                                           THEN shared.mfa_totp.locked_until END,
+                    last_failed_at  = CASE WHEN shared.mfa_totp.wrapped_secret = EXCLUDED.wrapped_secret
+                                           THEN shared.mfa_totp.last_failed_at END,
+                    cleared_at      = CASE WHEN shared.mfa_totp.wrapped_secret = EXCLUDED.wrapped_secret
+                                           THEN shared.mfa_totp.cleared_at END
                 "#,
             )
             .bind(key_id)
@@ -1040,6 +1053,35 @@ async fn apply_api_key_mfa(
         }
         Enrolment::Keep { same: true } => true,
     };
+
+    // The replay window and lockout (055): never weaker than either side's.
+    // A side's failures and lock count unless the other side saw a correct
+    // code after its last failure, as a correct code clears them in one
+    // region. A field the peer does not send (it predates 055) is NULL, which
+    // changes nothing here. In SQL, not serde: a lock set by hand is
+    // 'infinity', which Postgres reads and chrono does not.
+    sqlx::query(
+        r#"
+        UPDATE shared.mfa_totp t SET
+            last_used_step  = GREATEST(t.last_used_step, p.last_used_step),
+            failed_attempts = GREATEST(
+                CASE WHEN t.last_failed_at <= p.cleared_at THEN 0 ELSE t.failed_attempts END,
+                CASE WHEN p.last_failed_at <= t.cleared_at THEN 0 ELSE p.failed_attempts END),
+            locked_until    = GREATEST(
+                CASE WHEN t.last_failed_at <= p.cleared_at THEN NULL ELSE t.locked_until END,
+                CASE WHEN p.last_failed_at <= t.cleared_at THEN NULL ELSE p.locked_until END),
+            last_failed_at  = GREATEST(t.last_failed_at, p.last_failed_at),
+            cleared_at      = GREATEST(t.cleared_at, p.cleared_at)
+        FROM jsonb_to_record($2::jsonb) AS p(
+            last_used_step bigint, failed_attempts integer, locked_until timestamptz,
+            last_failed_at timestamptz, cleared_at timestamptz)
+        WHERE t.api_key_id = $1::uuid
+        "#,
+    )
+    .bind(key_id)
+    .bind(&mfa)
+    .execute(&mut *pool)
+    .await?;
 
     // A different authenticator brings its own codes. For the same one, the
     // set generated last wins.
@@ -2955,5 +2997,654 @@ mod enrolment_tests {
         // empty one.
         assert!(newer_codes(&set(None), None));
         assert!(!newer_codes(&set(None), Some(at(100))));
+    }
+}
+
+#[cfg(test)]
+mod mfa_state_tests {
+    //! 055: a key's replay window and lockout cross regions, and a peer's
+    //! event takes the key's enrolment row before the key's. Need Postgres;
+    //! skipped when DATABASE_URL is unset. Every row goes through a scope, so
+    //! they pass as the RLS-bound app role too.
+    use super::*;
+    use wslvault_storage::mfa_store;
+
+    /// Times in a test are seconds past this, in 2030: ahead of the clock.
+    const BASE: f64 = 1_900_000_000.0;
+
+    /// An enrolment's replay window and lockout.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    struct State {
+        step: i64,
+        failed: i32,
+        locked: Option<f64>,
+        failed_at: Option<f64>,
+        cleared: Option<f64>,
+    }
+
+    const CLEAR: State = State {
+        step: 0,
+        failed: 0,
+        locked: None,
+        failed_at: None,
+        cleared: None,
+    };
+
+    fn time(secs: Option<f64>) -> serde_json::Value {
+        match secs {
+            None => serde_json::Value::Null,
+            Some(s) if s.is_infinite() => "infinity".into(),
+            Some(s) => chrono::DateTime::from_timestamp((BASE + s) as i64, 0)
+                .unwrap()
+                .to_rfc3339()
+                .into(),
+        }
+    }
+
+    /// A peer's `mfa` for `secret`, confirmed at `confirmed`, with `state` as
+    /// 055 sends it, or none as a peer before 055.
+    fn peer_mfa(secret: &str, confirmed: f64, state: Option<State>) -> serde_json::Value {
+        let mut mfa = serde_json::json!({
+            "wrapped_secret": secret,
+            "confirmed_at": time(Some(confirmed)),
+            "recovery_codes": [],
+        });
+        if let Some(s) = state {
+            mfa["last_used_step"] = s.step.into();
+            mfa["failed_attempts"] = s.failed.into();
+            mfa["locked_until"] = time(s.locked);
+            mfa["last_failed_at"] = time(s.failed_at);
+            mfa["cleared_at"] = time(s.cleared);
+        }
+        mfa
+    }
+
+    fn from_peer(payload: serde_json::Value) -> ReplicationEvent {
+        ReplicationEvent {
+            id: uuid::Uuid::now_v7(),
+            event_type: "api_key_upsert".into(),
+            source_region: "peer".into(),
+            payload,
+            vector_clock: serde_json::json!({}),
+            created_at: chrono::Utc::now(),
+            txid: None,
+            seq: None,
+        }
+    }
+
+    /// A peer's api_key_upsert for `key`: a copy of its fields, and `mfa`.
+    fn upsert(tenant: uuid::Uuid, key: uuid::Uuid, mfa: serde_json::Value) -> ReplicationEvent {
+        use base64::Engine as _;
+        from_peer(serde_json::json!({
+            "id": key.to_string(),
+            "tenant_id": tenant.to_string(),
+            "name": "k",
+            "key_hash_b64": base64::engine::general_purpose::STANDARD.encode(key.as_bytes()),
+            "key_prefix": "wslv_mfa",
+            "created_by": "test",
+            "updated_at": null,
+            "mfa": mfa,
+        }))
+    }
+
+    async fn apply(pool: &DbPool, event: ReplicationEvent) -> anyhow::Result<()> {
+        apply_event(pool, &event, "lww", "local").await
+    }
+
+    async fn pool() -> Option<DbPool> {
+        let url = std::env::var("DATABASE_URL").ok()?;
+        let config = wslvault_core::config::DatabaseConfig {
+            url,
+            ..Default::default()
+        };
+        Some(
+            DbPool::connect(&config)
+                .await
+                .expect("DATABASE_URL is set but unreachable"),
+        )
+    }
+
+    /// A tenant, and a key in it enrolled with `secret`: confirmed at
+    /// `confirmed`, or pending.
+    async fn enrolled(
+        pool: &DbPool,
+        secret: &str,
+        confirmed: Option<f64>,
+    ) -> (uuid::Uuid, uuid::Uuid) {
+        let (tenant, key) = (uuid::Uuid::now_v7(), uuid::Uuid::now_v7());
+        let mut setup = pool.begin_cross_tenant("test setup").await.unwrap();
+        sqlx::query(
+            "INSERT INTO system.tenants (id, slug, display_name, tier, root_key_id)
+             VALUES ($1, $2, 'mfa state test', 'shared', 'test')",
+        )
+        .bind(tenant)
+        .bind(format!("mfa-state-{tenant}"))
+        .execute(setup.conn())
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO shared.api_keys (id, tenant_id, name, key_hash, key_prefix, created_by)
+             VALUES ($1, $2, 'k', $3, 'wslv_mfa', 'test')",
+        )
+        .bind(key)
+        .bind(tenant)
+        .bind(key.as_bytes().to_vec())
+        .execute(setup.conn())
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO shared.mfa_totp (api_key_id, tenant_id, wrapped_secret, confirmed_at)
+             VALUES ($1, $2, $3, to_timestamp($4 + $5))",
+        )
+        .bind(key)
+        .bind(tenant)
+        .bind(secret)
+        .bind(confirmed)
+        .bind(BASE)
+        .execute(setup.conn())
+        .await
+        .unwrap();
+        setup.commit().await.unwrap();
+        (tenant, key)
+    }
+
+    async fn remove(pool: &DbPool, tenant: uuid::Uuid) {
+        let mut cleanup = pool.begin_cross_tenant("test cleanup").await.unwrap();
+        for sql in [
+            "DELETE FROM shared.api_keys WHERE tenant_id = $1",
+            "DELETE FROM system.tenants WHERE id = $1",
+        ] {
+            sqlx::query(sql)
+                .bind(tenant)
+                .execute(cleanup.conn())
+                .await
+                .unwrap();
+        }
+        cleanup.commit().await.unwrap();
+    }
+
+    /// Set the enrolment's state as the applier writes it: unstamped, and
+    /// announced to no one.
+    async fn set_state(pool: &DbPool, key: uuid::Uuid, s: State) {
+        let mut scope = pool.begin_cross_tenant("test setup").await.unwrap();
+        sqlx::query("SET LOCAL app.replication_agent = 'true'")
+            .execute(scope.conn())
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE shared.mfa_totp
+                SET last_used_step = $2, failed_attempts = $3,
+                    locked_until = to_timestamp($4 + $7),
+                    last_failed_at = to_timestamp($5 + $7),
+                    cleared_at = to_timestamp($6 + $7)
+              WHERE api_key_id = $1",
+        )
+        .bind(key)
+        .bind(s.step)
+        .bind(s.failed)
+        .bind(s.locked)
+        .bind(s.failed_at)
+        .bind(s.cleared)
+        .bind(BASE)
+        .execute(scope.conn())
+        .await
+        .unwrap();
+        scope.commit().await.unwrap();
+    }
+
+    async fn state(pool: &DbPool, key: uuid::Uuid) -> State {
+        let mut scope = pool.begin_cross_tenant("test read").await.unwrap();
+        let (step, failed, locked, failed_at, cleared) =
+            sqlx::query_as::<_, (i64, i32, Option<f64>, Option<f64>, Option<f64>)>(
+                "SELECT last_used_step, failed_attempts,
+                        extract(epoch FROM locked_until)::float8 - $2,
+                        extract(epoch FROM last_failed_at)::float8 - $2,
+                        extract(epoch FROM cleared_at)::float8 - $2
+                   FROM shared.mfa_totp WHERE api_key_id = $1",
+            )
+            .bind(key)
+            .bind(BASE)
+            .fetch_one(scope.conn())
+            .await
+            .unwrap();
+        scope.commit().await.unwrap();
+        State {
+            step,
+            failed,
+            locked,
+            failed_at,
+            cleared,
+        }
+    }
+
+    async fn secret(pool: &DbPool, key: uuid::Uuid) -> String {
+        let mut scope = pool.begin_cross_tenant("test read").await.unwrap();
+        let secret =
+            sqlx::query_scalar("SELECT wrapped_secret FROM shared.mfa_totp WHERE api_key_id = $1")
+                .bind(key)
+                .fetch_one(scope.conn())
+                .await
+                .unwrap();
+        scope.commit().await.unwrap();
+        secret
+    }
+
+    /// The key's api_key_upsert payloads, oldest first.
+    async fn sent(pool: &DbPool, key: uuid::Uuid) -> Vec<serde_json::Value> {
+        sqlx::query_scalar(
+            "SELECT payload FROM system.replication_events
+             WHERE event_type = 'api_key_upsert' AND payload->>'id' = $1
+             ORDER BY created_at, id",
+        )
+        .bind(key.to_string())
+        .fetch_all(pool.inner())
+        .await
+        .unwrap()
+    }
+
+    /// A local state, then a peer's event for the same authenticator.
+    async fn merged(pool: &DbPool, here: State, peer: Option<State>) -> State {
+        let (tenant, key) = enrolled(pool, "dek:w", Some(0.0)).await;
+        set_state(pool, key, here).await;
+        apply(pool, upsert(tenant, key, peer_mfa("dek:w", 0.0, peer)))
+            .await
+            .unwrap();
+        let after = state(pool, key).await;
+        remove(pool, tenant).await;
+        after
+    }
+
+    /// A login's step, a wrong code's count and lock, and a correct code's
+    /// clear each announce the key once, and a peer applying the events ends
+    /// in the same state, as a key it never held (a rotation's) too. A
+    /// pending enrolment's attempts announce nothing.
+    #[tokio::test]
+    async fn a_logins_replay_window_and_lockout_reach_the_peer() {
+        let Some(pool) = pool().await else {
+            return;
+        };
+        let (tenant, key) = enrolled(&pool, "dek:w", Some(0.0)).await;
+        let tid = TenantId(tenant);
+        let before = sent(&pool, key).await.len();
+
+        // One transaction each, as identity-service commits them.
+        let mut scope = pool.begin_tenant(&tid).await.unwrap();
+        assert!(mfa_store::try_consume_step(scope.conn(), key, 100)
+            .await
+            .unwrap());
+        scope.commit().await.unwrap();
+        let mut scope = pool.begin_tenant(&tid).await.unwrap();
+        for _ in 0..5 {
+            mfa_store::record_failed_code(scope.conn(), key, 5, 900, 86_400)
+                .await
+                .unwrap();
+        }
+        scope.commit().await.unwrap();
+        let locked = state(&pool, key).await;
+        let mut scope = pool.begin_tenant(&tid).await.unwrap();
+        mfa_store::clear_failed_codes(scope.conn(), key)
+            .await
+            .unwrap();
+        scope.commit().await.unwrap();
+        let cleared = state(&pool, key).await;
+
+        assert_eq!(locked.failed, 5);
+        assert!(locked.locked.is_some() && locked.failed_at.is_some() && locked.cleared.is_none());
+        assert_eq!((cleared.failed, cleared.locked), (0, None));
+        assert!(
+            cleared.cleared > locked.failed_at,
+            "a correct code is stamped after the failures it clears: {cleared:?}"
+        );
+        let sent_here = sent(&pool, key).await;
+        assert_eq!(sent_here.len(), before + 3, "one event per transaction");
+        let [login, wrong, right] = [0, 1, 2].map(|i| sent_here[before + i]["mfa"].clone());
+        assert_eq!(login["last_used_step"], 100);
+        assert_eq!(wrong["failed_attempts"], 5);
+        assert!(wrong["locked_until"].is_string() && wrong["last_failed_at"].is_string());
+        assert_eq!(right["failed_attempts"], 0);
+        assert!(right["locked_until"].is_null() && right["cleared_at"].is_string());
+
+        // The peer: the key's copy, under an id it never held.
+        let copy = uuid::Uuid::now_v7();
+        let as_copy = |i: usize| {
+            use base64::Engine as _;
+            let mut payload = sent_here[before + i].clone();
+            payload["id"] = copy.to_string().into();
+            payload["name"] = "copy".into();
+            payload["key_hash_b64"] = base64::engine::general_purpose::STANDARD
+                .encode(copy.as_bytes())
+                .into();
+            from_peer(payload)
+        };
+        apply(&pool, as_copy(1)).await.unwrap();
+        let copy_locked = state(&pool, copy).await;
+        apply(&pool, as_copy(2)).await.unwrap();
+        let copy_cleared = state(&pool, copy).await;
+        let echoes = sent(&pool, copy).await.len();
+
+        // A pending enrolment's attempts stay where it was started.
+        let (other, pending) = enrolled(&pool, "dek:pending", None).await;
+        let quiet = sent(&pool, pending).await.len();
+        let mut scope = pool.begin_tenant(&TenantId(other)).await.unwrap();
+        mfa_store::record_failed_code(scope.conn(), pending, 5, 900, 86_400)
+            .await
+            .unwrap();
+        assert!(mfa_store::try_consume_step(scope.conn(), pending, 7)
+            .await
+            .unwrap());
+        scope.commit().await.unwrap();
+        let mut scope = pool.begin_tenant(&TenantId(other)).await.unwrap();
+        mfa_store::clear_failed_codes(scope.conn(), pending)
+            .await
+            .unwrap();
+        scope.commit().await.unwrap();
+        let pending_sent = sent(&pool, pending).await.len();
+
+        remove(&pool, tenant).await;
+        remove(&pool, other).await;
+        assert_eq!(copy_locked, locked, "the peer is locked as this region is");
+        assert_eq!(copy_cleared, cleared, "and cleared by the correct code");
+        assert_eq!(echoes, 0, "applying announces nothing back");
+        assert_eq!(
+            pending_sent, quiet,
+            "a pending enrolment's attempts announce nothing"
+        );
+    }
+
+    /// A peer raises this region's replay window and lockout, and clears
+    /// failures only with a correct code entered after them. A re-delivered,
+    /// late or pre-055 event weakens nothing.
+    #[tokio::test]
+    async fn a_peer_never_weakens_the_replay_window_or_lockout() {
+        let Some(pool) = pool().await else {
+            return;
+        };
+        let here = State {
+            step: 100,
+            failed: 6,
+            locked: Some(5000.0),
+            failed_at: Some(10.0),
+            cleared: Some(1.0),
+        };
+        let late = State {
+            step: 90,
+            failed: 2,
+            locked: None,
+            failed_at: Some(5.0),
+            cleared: Some(1.0),
+        };
+        assert_eq!(merged(&pool, here, Some(late)).await, here, "a late event");
+        assert_eq!(merged(&pool, here, None).await, here, "an event before 055");
+
+        let busier = State {
+            step: 120,
+            failed: 7,
+            locked: Some(9000.0),
+            failed_at: Some(12.0),
+            cleared: Some(1.0),
+        };
+        assert_eq!(merged(&pool, here, Some(busier)).await, busier);
+
+        // A correct code the peer took after the failures here clears them...
+        let right = State {
+            step: 130,
+            failed: 0,
+            locked: None,
+            failed_at: Some(5.0),
+            cleared: Some(20.0),
+        };
+        assert_eq!(
+            merged(&pool, here, Some(right)).await,
+            State {
+                step: 130,
+                failed_at: Some(10.0),
+                ..right
+            }
+        );
+        // ...but not failures here after it.
+        let since = State {
+            failed_at: Some(30.0),
+            ..here
+        };
+        assert_eq!(
+            merged(&pool, since, Some(right)).await,
+            State {
+                step: 130,
+                cleared: Some(20.0),
+                ..since
+            }
+        );
+
+        // A correct code here drops the peer's failures before it, not after.
+        let cleared_here = State {
+            step: 100,
+            failed: 0,
+            locked: None,
+            failed_at: Some(10.0),
+            cleared: Some(20.0),
+        };
+        let earlier = State {
+            step: 50,
+            failed: 5,
+            locked: Some(5000.0),
+            failed_at: Some(15.0),
+            cleared: None,
+        };
+        assert_eq!(
+            merged(&pool, cleared_here, Some(earlier)).await,
+            State {
+                failed_at: Some(15.0),
+                ..cleared_here
+            }
+        );
+        let later = State {
+            failed_at: Some(25.0),
+            ..earlier
+        };
+        assert_eq!(
+            merged(&pool, cleared_here, Some(later)).await,
+            State {
+                failed: 5,
+                locked: Some(5000.0),
+                failed_at: Some(25.0),
+                ..cleared_here
+            }
+        );
+
+        // A lock set by hand to 'infinity' reaches the peer.
+        let forever = State {
+            locked: Some(f64::INFINITY),
+            failed_at: Some(12.0),
+            ..here
+        };
+        assert_eq!(merged(&pool, here, Some(forever)).await, forever);
+    }
+
+    /// The state goes with the authenticator. One the peer confirmed first
+    /// replaces this region's, with the peer's state for it; one it confirmed
+    /// later is not taken, and neither is its state.
+    #[tokio::test]
+    async fn a_different_authenticator_brings_its_own_state() {
+        let Some(pool) = pool().await else {
+            return;
+        };
+        let (tenant, key) = enrolled(&pool, "dek:mine", Some(100.0)).await;
+        // A correct code here after the peer's failures with its own.
+        set_state(
+            &pool,
+            key,
+            State {
+                step: 500,
+                failed: 0,
+                locked: None,
+                failed_at: Some(50.0),
+                cleared: Some(70.0),
+            },
+        )
+        .await;
+        let theirs = State {
+            step: 300,
+            failed: 1,
+            locked: None,
+            failed_at: Some(60.0),
+            cleared: None,
+        };
+        apply(
+            &pool,
+            upsert(tenant, key, peer_mfa("dek:theirs", 10.0, Some(theirs))),
+        )
+        .await
+        .unwrap();
+        let took = (secret(&pool, key).await, state(&pool, key).await);
+
+        let another = State {
+            step: 999,
+            failed: 5,
+            locked: Some(5000.0),
+            failed_at: Some(80.0),
+            cleared: None,
+        };
+        apply(
+            &pool,
+            upsert(tenant, key, peer_mfa("dek:another", 200.0, Some(another))),
+        )
+        .await
+        .unwrap();
+        let kept = (secret(&pool, key).await, state(&pool, key).await);
+        remove(&pool, tenant).await;
+
+        assert_eq!(took, ("dek:theirs".to_string(), theirs));
+        assert_eq!(kept, took);
+    }
+
+    /// A wrong code here after a correct code merged from a peer whose clock
+    /// runs ahead still counts as after it. The applier's writes keep the
+    /// peer's times.
+    #[tokio::test]
+    async fn a_wrong_code_here_counts_after_a_peers_correct_one() {
+        let Some(pool) = pool().await else {
+            return;
+        };
+        let (tenant, key) = enrolled(&pool, "dek:w", Some(0.0)).await;
+        let long_ago = State {
+            failed: 2,
+            failed_at: Some(-200_000_000.0),
+            ..CLEAR
+        };
+        set_state(&pool, key, long_ago).await;
+        let peer = State {
+            cleared: Some(0.0),
+            ..CLEAR
+        };
+        apply(
+            &pool,
+            upsert(tenant, key, peer_mfa("dek:w", 0.0, Some(peer))),
+        )
+        .await
+        .unwrap();
+        let merged = state(&pool, key).await;
+        let mut scope = pool.begin_tenant(&TenantId(tenant)).await.unwrap();
+        mfa_store::record_failed_code(scope.conn(), key, 5, 900, 86_400)
+            .await
+            .unwrap();
+        scope.commit().await.unwrap();
+        let failed = state(&pool, key).await;
+        remove(&pool, tenant).await;
+
+        assert_eq!(
+            merged,
+            State {
+                failed: 0,
+                cleared: Some(0.0),
+                ..long_ago
+            }
+        );
+        assert_eq!(failed.failed, 1);
+        assert!(
+            failed.failed_at > failed.cleared,
+            "the failure is stamped after the correct code: {failed:?}"
+        );
+    }
+
+    /// identity-service takes a key's enrolment row before the key's row (a
+    /// rotation, a confirm). A peer's event for the key does too: it waits
+    /// for a rotation in flight, which goes on to revoke the key and commits,
+    /// and then applies. In the other order the two deadlocked, and one of
+    /// them failed.
+    #[tokio::test]
+    async fn a_peers_event_waits_for_a_rotation_instead_of_deadlocking() {
+        let Some(pool) = pool().await else {
+            return;
+        };
+        let (tenant, key) = enrolled(&pool, "dek:w", Some(0.0)).await;
+        let mut rotation = pool.begin_tenant(&TenantId(tenant)).await.unwrap();
+        sqlx::query("SELECT 1 FROM shared.mfa_totp WHERE api_key_id = $1 FOR UPDATE")
+            .bind(key)
+            .execute(rotation.conn())
+            .await
+            .unwrap();
+        let holder: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(rotation.conn())
+            .await
+            .unwrap();
+
+        let event = upsert(
+            tenant,
+            key,
+            peer_mfa(
+                "dek:w",
+                0.0,
+                Some(State {
+                    failed: 3,
+                    failed_at: Some(1.0),
+                    ..CLEAR
+                }),
+            ),
+        );
+        let applying = {
+            let pool = pool.clone();
+            tokio::spawn(async move { apply(&pool, event).await })
+        };
+        // Until the event is seen waiting on the rotation (or 5 s pass).
+        let mut waited = false;
+        for _ in 0..50 {
+            waited = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+                  WHERE $1 = ANY (pg_blocking_pids(pid)))",
+            )
+            .bind(holder)
+            .fetch_one(pool.inner())
+            .await
+            .unwrap();
+            if waited || applying.is_finished() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+
+        // The rotation revokes the key, as `replace_in_db` does next.
+        sqlx::query("SET LOCAL lock_timeout = '3s'")
+            .execute(rotation.conn())
+            .await
+            .unwrap();
+        let revoked = sqlx::query("UPDATE shared.api_keys SET revoked_at = now() WHERE id = $1")
+            .bind(key)
+            .execute(rotation.conn())
+            .await;
+        let committed = match &revoked {
+            Ok(_) => rotation.commit().await.map_err(|e| e.to_string()),
+            Err(e) => {
+                let _ = rotation.rollback().await;
+                Err(e.to_string())
+            }
+        };
+        let applied = applying.await.unwrap();
+        let after = state(&pool, key).await;
+        remove(&pool, tenant).await;
+
+        assert!(waited, "the event waited for the rotation's enrolment row");
+        assert!(committed.is_ok(), "the rotation committed: {committed:?}");
+        assert!(applied.is_ok(), "and the event applied: {applied:?}");
+        assert_eq!(after.failed, 3);
     }
 }
