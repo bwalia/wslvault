@@ -1,0 +1,123 @@
+# INT: the integration environment, where a release is meant to run before
+# either production region. It is not Ring Promoter's `int` ring, which deploys
+# production region-a. INT is a single region with its own PostgreSQL, its own
+# keys, and no peers: nothing replicates between INT and production, and INT's
+# keys cannot decrypt production data.
+#
+# Namespace: wslvault-int on k3s1
+# Host: https://int-vault.workstation.co.uk, once its edge proxy route and DNS
+# record exist (pending).
+#
+# Kept outside regions/ on purpose: everything there is a member of the
+# production mesh, and scripts/validate-gitops.sh checks those files share one
+# peer roster.
+#
+# Secrets, created by hand in wslvault-int (never in git):
+#   wslvault-mesh-keys  root-key, jwt-secret, pki-root-key, audit-signing-key,
+#                       replication-peer-token, internal-token, admin-token
+#   wslvault-db-auth    postgres-password, password
+global:
+  region:
+    id: int
+    displayName: INT
+    endpoint: https://int-vault.workstation.co.uk
+    peers: []
+  security:
+    allowInsecureImages: true
+  # INT runs on the edge node vps003, which hosts neither production region
+  # (cloud001, cloud003), so it never takes their CPU or pod slots. The edge proxy
+  # delivers INT's traffic to vps003's traefik-edge, and the whole release lives
+  # on that node.
+  scheduling:
+    nodeSelector:
+      kubernetes.io/hostname: vps003
+    tolerations:
+      - key: node-role.kubernetes.io/edge
+        operator: Exists
+        effect: NoSchedule
+    affinity: {}
+  edgeHostCidrs: &intEdgeCidrs
+    - 10.42.15.0/31  # vps003
+
+networkPolicies:
+  enabled: true
+  wslproxyHostIngress:
+    cidrs: *intEdgeCidrs
+    ports: [8081, 8082, 8083, 8084, 8086, 8087, 8088, 8091, 8092]
+
+# The edge proxy serves one public host, int-vault.workstation.co.uk. It sends
+# the API paths there with the Host unchanged and everything else to the UI
+# with Host int-vault-ui.workstation.co.uk, which only Traefik sees: it needs
+# no DNS record.
+ui:
+  enabled: true
+  host: int-vault-ui.workstation.co.uk
+  ingressClassName: traefik-edge
+  entrypoint: web,websecure
+  wslproxyIngress:
+    cidrs: *intEdgeCidrs
+
+edgeIngress:
+  enabled: true
+  ingressClassName: traefik-edge
+  entrypoint: web,websecure
+  host: int-vault.workstation.co.uk
+  extraHosts: []
+  # The edge proxy terminates TLS and reaches Traefik on :80, so this Secret
+  # need not exist (region-b has none either).
+  tls:
+    secretName: wslvault-gateway-tls
+    hosts:
+      - int-vault.workstation.co.uk
+
+postgresql:
+  enabled: true
+  image:
+    registry: docker.io
+    repository: bitnamilegacy/postgresql
+  auth:
+    database: wslvault
+    username: wslvault
+    existingSecret: wslvault-db-auth
+    secretKeys:
+      adminPasswordKey: postgres-password
+      userPasswordKey: password
+  primary:
+    # The chart has its own NetworkPolicy of this name. Charts before v1.0.41
+    # leave the subchart's on, which makes a fresh install fail.
+    networkPolicy:
+      enabled: false
+    persistence:
+      storageClass: local-path
+    nodeSelector:
+      kubernetes.io/hostname: vps003
+    tolerations:
+      - key: node-role.kubernetes.io/edge
+        operator: Exists
+        effect: NoSchedule
+
+gateway:
+  enabled: false
+
+# No SMTP: an invitation returns its link for the operator to deliver.
+identityService:
+  replicaCount: 1
+  publicUrl: "https://int-vault.workstation.co.uk"
+
+cryptoService:
+  replicaCount: 1
+
+# No peers, so nothing replicates. The agent still runs: from v1.0.66 its leader
+# is the only pruner of the replication outbox (057), which every secret, key
+# and tenant write appends to. Without it the outbox grows forever.
+replicationAgent:
+  enabled: true
+  replicaCount: 1
+
+secrets:
+  existingSecret: wslvault-mesh-keys
+
+# Same as production while it rolls out the internal token. Switch to true once
+# wslvault_internal_calls_unverified_total stays flat.
+internalAuth:
+  enforce: false
