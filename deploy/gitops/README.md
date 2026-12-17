@@ -35,18 +35,34 @@ a release through four rings, like every other app on k3s1:
 1. A release tag `vX.Y.Z` is seeded into the `int` ring. The CI `auto-tag` job
    does this, or you can seed manually, as `deploy/ring-promoter/README.md`
    shows.
-2. A Ring Promoter Job clones `bwalia/wslvault` **at that tag** and runs
+2. A Ring Promoter Job clones `bwalia/wslvault` **at that tag**. It runs the
+   release's migrations Job and waits for it, then runs
    `helm upgrade --install` against `deploy/helm/wslvault` with that ring's
-   values file. It overrides every image tag with the release version, then
+   values file, every image tag overridden with the release version. Then it
    checks that every WSLVault image in the namespace runs that version.
 3. For `prod` the Job does this for region-a, and only then for region-b. A
    release that fails in region-a never reaches region-b.
 4. Each ring is healthy once `/api/version` on its host reports the tag just
    deployed, so every card in Ring Promoter shows the tag it runs.
 
-The Job refuses anything but a `vX.Y.Z` tag, and any release older than
-v1.0.60, a rollback included: those predate migrations 040–053, which every
-database now has.
+The Job refuses:
+
+- anything but a `vX.Y.Z` tag;
+- any release older than v1.0.60, the oldest any environment runs (a
+  replication-agent older than v1.0.40 breaks replication once migration 040
+  is applied);
+- any release that lacks a migration the namespace has already applied, a
+  rollback included. Code older than its database is never deployed: roll
+  forward instead. In `prod` both regions are checked before either is
+  touched.
+
+**Rollback.** Ring Promoter's Rollback, manual or automatic, redeploys the
+ring's previous version **without** asking for the production password; in
+`prod` it redeploys both regions. Across a release that added a migration the
+Job refuses it, as above. If a `prod` deploy fails part-way (region-a upgraded
+and region-b not, or region-a's upgrade failed), **do not press Rollback**:
+fix the cause and promote the same tag from `acc` again. The Job can be re-run:
+it reuses a migrations Job that already exists and upgrades each region again.
 
 Consequences worth knowing:
 
@@ -58,13 +74,16 @@ Consequences worth knowing:
   Promoter deploy overwrites it.
 - **Image tags in the values files are overridden** by the release version at
   deploy time. Bumping them by hand does not pin anything.
-- **New pods start only once the migrations Job has applied every migration
-  in the chart.** Until then they wait in the `wait-for-migrations` init
-  container, and the old pods keep serving. So:
-  - A migration that runs longer than the deploy's 15-minute `--wait` fails
-    the deploy, so the Job stops before the next region or ring, although the
-    rollout still finishes in the cluster.
-  - A failed Job (6 retries) holds the rollout, and redeploying the same tag
+- **Migrations run before the upgrade.** The deploy creates the release's
+  migrations Job (the chart's own, which `helm upgrade` then adopts) and waits
+  up to 10 minutes for it before any pod is replaced. Running it first keeps
+  the new pods from taking the CPU the Job's pod needs on a full node. New pods
+  also wait for every migration in their `wait-for-migrations` init container,
+  and the old pods keep serving meanwhile. So:
+  - A migration that runs longer than 10 minutes fails the deploy before
+    anything is upgraded. The Job keeps running in the cluster, and
+    redeploying the same tag waits for it again.
+  - A failed Job (6 retries) fails the deploy, and redeploying the same tag
     does not re-run it: the Job keeps its name until its SQL or the region
     roster changes. Fix the cause, delete the Job, then redeploy:
     `kubectl -n <namespace> delete job -l app.kubernetes.io/name=migrations,app.kubernetes.io/instance=wslvault`.
@@ -146,9 +165,11 @@ To add one:
 3. Add its values file, its vhost and rules under `.github/wslproxy/data/`, and
    its ring in `deploy/ring-promoter/wslvault.yaml` (and in Ring Promoter's
    ConfigMap, `bwalia/ring-promoter` `deploy/k8s/configmap.yaml`).
-4. Install it once by hand, the way the Ring Promoter Job does, from a
-   checkout of a release that has its values file. Ring Promoter upgrades it
-   from then on.
+4. Install it once by hand, the way the Ring Promoter Job does. Ring
+   Promoter upgrades it from then on, but only with a release that contains
+   its values file: the Job refuses the others. To install a release from
+   before the file existed, check out that release and pass the file from
+   `main` instead, e.g. `-f /tmp/$env.values.yaml`.
 
 ```bash
 export KUBECONFIG=~/.kube/k3s1.yaml

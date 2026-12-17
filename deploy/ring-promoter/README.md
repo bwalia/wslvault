@@ -38,10 +38,12 @@ deploy. **Do not** append `wslvault-www` until `RP_GITHUB_TOKEN` is
 on the Secret — RP validates github-deployer apps at startup and CrashLoops
 if that env is empty.
 
-```sh
-kubectl apply -f <path-to-updated-configmap>
-kubectl rollout restart deploy/ring-promoter -n workstation-ring-promoter
-```
+CI seeds the `int` ring only while the repo variable `CI_SEED_RING_PROMOTER`
+is `true`. Set it only once Ring Promoter runs the config in
+[`wslvault.yaml`](wslvault.yaml): seeding a different layout's `int` ring
+deploys wherever that layout points it. After switching the config, seed
+`int` once by hand (below), so every ring's card reflects a deploy made under
+the new layout.
 
 ### GitHub token for www (required before registering `wslvault-www`)
 
@@ -62,12 +64,15 @@ kubectl rollout restart deploy/ring-promoter -n workstation-ring-promoter
 ## Vault (`wslvault`)
 
 1. Ring Promoter creates Job `rp-wslvault-<ring>-…` in `ring-exec`.
-2. The Job refuses anything but a `vX.Y.Z` tag, and any release older than
-   v1.0.60 (a rollback included): those predate migrations 040–053.
-3. It clones `bwalia/wslvault` at `RP_VERSION` and `helm upgrade --install`s
-   `deploy/helm/wslvault` with the ring's values file, every image tag `--set`
-   to `RP_VERSION`. Then it checks that every WSLVault image in the namespace
-   runs that tag.
+2. The Job refuses anything but a `vX.Y.Z` tag, any release older than
+   v1.0.60, and any release that lacks a migration the namespace has already
+   applied (a rollback included). See
+   [`deploy/gitops/README.md`](../gitops/README.md#how-a-release-is-deployed),
+   which also says what to do when a `prod` deploy fails part-way.
+3. It clones `bwalia/wslvault` at `RP_VERSION`, runs the release's migrations
+   Job and waits for it, then `helm upgrade --install`s `deploy/helm/wslvault`
+   with the ring's values file, every image tag `--set` to `RP_VERSION`. Then
+   it checks that every WSLVault image in the namespace runs that tag.
 4. For `prod` it does that for region-a, then region-b; a failure in region-a
    stops it before region-b.
 5. Health is `GET /api/version` on the ring's host, requiring the JSON
@@ -96,10 +101,10 @@ Ring Promoter path (optional / tracked in the RP UI):
 3. Health is `GET https://www.wslvault.org/version.json` with
    `health_version_field: version`.
 
-| Ring | `target_env` | Pipeline label | Health | Auto-promote |
-|------|--------------|----------------|--------|--------------|
-| `int` | `www` | `www.wslvault.org · int` | `/version.json` | yes |
-| `test` | `www` | `www.wslvault.org` | `/version.json` | no |
+| Ring | `target_env` | Health | Auto-promote |
+|------|--------------|--------|--------------|
+| `int` | `www` | `/version.json` | yes |
+| `test` | `www` | `/version.json` | no |
 
 There is a single live hostname; both rings deploy it. `int` auto-promotes to
 `test` (the next consecutive ring — RP cannot skip to `prod`).

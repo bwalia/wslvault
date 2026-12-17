@@ -569,7 +569,8 @@ jobs:
     needs: [compute-version, auto-tag, edge]
     if: needs.auto-tag.outputs.tag_ready == 'true' && vars.CI_SEED_RING_PROMOTER == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    # The Job may take 55 min (migrations, then the upgrade); waits a little longer.
+    timeout-minutes: 60
     permissions:
       contents: read
     steps:
@@ -611,7 +612,7 @@ jobs:
 
           rp, token, job_id, tag = sys.argv[1:5]
           url = f"{rp}/api/apps/wslvault/jobs/{job_id}"
-          deadline = time.time() + 40 * 60
+          deadline = time.time() + 57 * 60
           last = None
 
           def dump_logs(body):
@@ -632,9 +633,10 @@ jobs:
                   time.sleep(15)
                   continue
               status = (body.get("status") or "").lower()
-              if body != last:
+              seen = {k: body.get(k) for k in ("status", "finished_at")}
+              if seen != last:
                   print(f"RP job {job_id} status={status}")
-                  last = {k: body.get(k) for k in ("status", "finished_at")}
+                  last = seen
               if status == "success":
                   result = body.get("result") or {}
                   state = result.get("state") or {}
@@ -644,7 +646,7 @@ jobs:
                       print("::error::RP job marked success but result.success is false")
                       sys.exit(1)
                   if current and current != tag:
-                      print(f"::error::int current_version={current} != seeded {tag}")
+                      print(f"::error::INT reports {current} after the deploy of {tag}")
                       sys.exit(1)
                   if not current:
                       print("::warning::RP did not return current_version; trusting job success")
