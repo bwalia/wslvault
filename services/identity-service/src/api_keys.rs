@@ -1070,6 +1070,11 @@ impl ApiKeyManager {
             .await
             .map_err(store_err)?
             .ok_or(ApiKeyError::KeyNotFound)?;
+        // Before any crypto call, so a revoked key is refused even with the
+        // crypto-service down. `replace_in_db` checks again, under the lock.
+        if old.revoked_at.is_some() {
+            return Err(ApiKeyError::KeyRevoked);
+        }
         let enrolment = mfa_store::find(scope.conn(), key_id)
             .await
             .map_err(store_err)?
@@ -4652,6 +4657,25 @@ mod rotation_tests {
         }
         assert!(mgr.validate_key(&old.key).await.is_ok());
 
+        // A secret the crypto-service refuses to unwrap (here: wrapped for
+        // another key) is not a 503, which would invite a retry: 500.
+        let broken = mgr
+            .create_key(key_request(tenant, "broken", false), "op")
+            .await
+            .unwrap();
+        let mut scope = scope_of().await.unwrap();
+        mfa_store::upsert_pending(scope.conn(), broken.id, tenant, &wrapped)
+            .await
+            .unwrap();
+        mfa_store::confirm(scope.conn(), broken.id, &wrapped, used_step)
+            .await
+            .unwrap();
+        scope.commit().await.unwrap();
+        let (status, body) = rotate_route(&state, tenant, broken.id).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+        assert_eq!(body["code"], "storage_error");
+        assert!(mgr.validate_key(&broken.key).await.is_ok());
+
         // Through the route, with the crypto-service it is given.
         let (status, body) = rotate_route(&state, tenant, old.id).await;
         assert_eq!(status, StatusCode::OK, "{body}");
@@ -4663,10 +4687,16 @@ mod rotation_tests {
         ));
         let validated = mgr.validate_key(&new_key).await.unwrap();
         assert!(validated.mfa_required && validated.is_superuser);
-        // A revoked key is not rotated again.
+        // A revoked key is not rotated again: 401 before any crypto call, so
+        // also with the crypto-service down.
+        let (status, body) = rotate_route(&state_with(&pool, None), tenant, old.id).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+        assert_eq!(body["code"], "key_revoked");
+        // The transaction checks too, for a rotation that read the key before
+        // another revoked it.
+        let (_, again) = ApiKeyManager::mint_row(tenant, "ci-again", vec![], "op", true);
         assert!(matches!(
-            mgr.rotate_key(old.id, &tenant.to_string(), Some(&crypto))
-                .await,
+            ApiKeyManager::replace_in_db(&pool, old.id, &again, None).await,
             Err(ApiKeyError::KeyRevoked)
         ));
 
@@ -4858,6 +4888,7 @@ mod rotation_tests {
             tokio::spawn(async move { mgr.rotate_key(id, &tenant.to_string(), None).await })
         };
         // Until the rotation is seen waiting for the row (or 5 s pass).
+        let mut waited = false;
         for _ in 0..50 {
             let waiting: bool = sqlx::query_scalar(
                 "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
@@ -4868,6 +4899,7 @@ mod rotation_tests {
             .await
             .unwrap();
             if waiting || rotation.is_finished() {
+                waited = waiting;
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
@@ -4891,11 +4923,145 @@ mod rotation_tests {
                 .unwrap();
         }
         cleanup.commit().await.unwrap();
+        assert!(waited, "the rotation waited for the confirm's row lock");
         assert!(rotated.is_err(), "the rotation saw the confirm and failed");
         assert!(
             validated.unwrap().mfa_required,
             "the old key is live and confirmed"
         );
+    }
+
+    /// A confirm, and a recovery-code reissue, that wait for the enrolment
+    /// row while a rotation holds it and revokes the key answer 401
+    /// `key_revoked`. Needs Postgres.
+    #[tokio::test]
+    async fn a_confirm_or_reissue_that_waited_for_a_rotation_is_refused() {
+        let Ok(url) = std::env::var("DATABASE_URL") else {
+            return;
+        };
+        let config = wslvault_core::config::DatabaseConfig {
+            url,
+            ..Default::default()
+        };
+        let pool = DbPool::connect(&config).await.expect("connect");
+        let tenant = Uuid::now_v7();
+        let mut setup = pool.begin_cross_tenant("test setup").await.unwrap();
+        sqlx::query(
+            "INSERT INTO system.tenants (id, slug, display_name, tier, root_key_id)
+             VALUES ($1, $2, 'revoked meanwhile', 'shared', 'test')",
+        )
+        .bind(tenant)
+        .bind(format!("revoked-meanwhile-{tenant}"))
+        .execute(setup.conn())
+        .await
+        .unwrap();
+        setup.commit().await.unwrap();
+        let tid = TenantId(tenant);
+        let crypto = crate::crypto_client::fake().await;
+        let state = state_with(&pool, Some(crypto.clone()));
+
+        let mut outcomes = Vec::new();
+        for reissue in [false, true] {
+            let name = if reissue { "reissue" } else { "confirm" };
+            let key = state
+                .manager
+                .create_key(key_request(tenant, name, false), "op")
+                .await
+                .unwrap();
+            let secret = crate::mfa::generate_secret().unwrap();
+            let wrapped = crypto
+                .wrap(tenant.to_string(), secret.as_bytes(), totp_aad(key.id))
+                .await
+                .unwrap();
+            let mut scope = pool.begin_tenant(&tid).await.unwrap();
+            mfa_store::upsert_pending(scope.conn(), key.id, tenant, &wrapped)
+                .await
+                .unwrap();
+            if reissue {
+                mfa_store::confirm(scope.conn(), key.id, &wrapped, 1)
+                    .await
+                    .unwrap();
+            }
+            scope.commit().await.unwrap();
+
+            // As a rotation does: the enrolment row first, then the revoke.
+            let mut rotating = pool.begin_tenant(&tid).await.unwrap();
+            let holder: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+                .fetch_one(rotating.conn())
+                .await
+                .unwrap();
+            sqlx::query("SELECT 1 FROM shared.mfa_totp WHERE api_key_id = $1 FOR UPDATE")
+                .bind(key.id)
+                .execute(rotating.conn())
+                .await
+                .unwrap();
+            assert!(api_key_store::revoke(rotating.conn(), key.id, tenant)
+                .await
+                .unwrap());
+
+            let req = MfaConfirmRequest {
+                api_key: key.key.clone(),
+                code: "000000".into(),
+            };
+            let call = {
+                let state = state.clone();
+                tokio::spawn(async move {
+                    let resp = if reissue {
+                        handle_mfa_recovery_codes(State(state), Json(req))
+                            .await
+                            .into_response()
+                    } else {
+                        handle_mfa_confirm(State(state), Json(req))
+                            .await
+                            .into_response()
+                    };
+                    let status = resp.status();
+                    let body = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+                        .await
+                        .unwrap();
+                    (
+                        status,
+                        serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+                    )
+                })
+            };
+            // Until the request is seen waiting for the row (or 5 s pass).
+            let mut waited = false;
+            for _ in 0..50 {
+                waited = sqlx::query_scalar(
+                    "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+                      WHERE $1 = ANY (pg_blocking_pids(pid)))",
+                )
+                .bind(holder)
+                .fetch_one(pool.inner())
+                .await
+                .unwrap();
+                if waited || call.is_finished() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            rotating.commit().await.unwrap();
+            outcomes.push((name, waited, call.await.unwrap()));
+        }
+
+        let mut cleanup = pool.begin_cross_tenant("test cleanup").await.unwrap();
+        for sql in [
+            "DELETE FROM shared.api_keys WHERE tenant_id = $1",
+            "DELETE FROM system.tenants WHERE id = $1",
+        ] {
+            sqlx::query(sql)
+                .bind(tenant)
+                .execute(cleanup.conn())
+                .await
+                .unwrap();
+        }
+        cleanup.commit().await.unwrap();
+        for (name, waited, (status, body)) in outcomes {
+            assert!(waited, "{name} waited for the row");
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{name}: {body}");
+            assert_eq!(body["code"], "key_revoked", "{name}");
+        }
     }
 }
 
