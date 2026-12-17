@@ -53,7 +53,8 @@ impl std::str::FromStr for KeyType {
 // Key usage flags
 // ---------------------------------------------------------------------------
 
-/// X.509 extended key usage values that may be included in a role or certificate.
+/// The usages a role gives its certificates: extended key usages (the
+/// first six) and key usages (the last two), in one list.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum KeyUsage {
@@ -63,6 +64,19 @@ pub enum KeyUsage {
     EmailProtection,
     TimeStamping,
     OcspSigning,
+    DigitalSignature,
+    KeyEncipherment,
+}
+
+impl KeyUsage {
+    /// What a role created without `key_usages` gets: Vault's defaults.
+    /// Without any, a certificate would be good for every usage.
+    pub const DEFAULTS: [KeyUsage; 4] = [
+        KeyUsage::ServerAuth,
+        KeyUsage::ClientAuth,
+        KeyUsage::DigitalSignature,
+        KeyUsage::KeyEncipherment,
+    ];
 }
 
 // ---------------------------------------------------------------------------

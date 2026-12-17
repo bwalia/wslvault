@@ -78,7 +78,7 @@ custody, and durable revocation).
 | `crypto-service` | **Partial — 55%** | 3-tier envelope KMS works. No seal/unseal. Rotation destroys old DEKs. |
 | `secret-engine` | **Partial — 65%** | KV v2 only; no undelete, no patch, no metadata config, no dynamic secrets. |
 | `transit-engine` | **Weak — 35%** | AES-256-GCM only. Postgres backend does not persist key material. |
-| `pki-engine` | **Partial — 50%** | Single-level ECDSA CA, issue/sign/revoke/CRL. No intermediate CA, no OCSP/ACME. RSA is refused: the engine cannot generate RSA keys. |
+| `pki-engine` | **Partial — 50%** | Single-level ECDSA CA, issue/sign/revoke/CRL. No intermediate CA, no OCSP/ACME. RSA generation is refused: the engine cannot generate RSA keys. An imported RSA CA works. |
 | `identity-service` | **Mixed — auth 75% / tokens 20%** | Excellent auth-method coverage; token model is a bare JWT with no leases, renewal, or durable revocation. |
 | `policy-engine` | **Partial — 45%** | Deny-wins ACL works. **HTTP authorize endpoint has an authz bypass.** No sudo, no templating. |
 | `audit-service` | **Weak — 35%** | Per-record HMAC only. No hash chain, signatures never verified, write failures swallowed. |
@@ -273,7 +273,7 @@ limiting, quota enforcement, the `X-Gateway-Auth` shared secret that stops clien
 | **Intermediate CA** (`/intermediate/generate`, `/set-signed`) | ❌ Absent. Single-level self-signed roots only |
 | OCSP | ❌ Absent |
 | ACME | ❌ Absent |
-| RSA key types | ❌ Refused (`400`) when a CA or role is created: rcgen uses `ring`, which cannot generate RSA keys. A role stored earlier with an RSA `key_type` still loads; it cannot issue, and signs only RSA CSRs of at least its size |
+| RSA key types | ❌ Refused (`400`) when a CA or role is created: rcgen uses `ring`, which cannot generate RSA keys. An imported RSA CA works. A role stored earlier with an RSA `key_type` still loads; it cannot issue, and signs only RSA CSRs of at least its size |
 | Ed25519 | ❌ Absent |
 | `/tidy`, `/config/urls`, `/cert/:serial`, list certs | ❌ Absent (`list_active_certs` exists but is wired to no route) |
 | Rich role constraints (`allowed_uri_sans`, `enforce_hostnames`, `require_cn`, EKU flags…) | ⚠️ Partial — 8 of ~25 |
@@ -361,7 +361,7 @@ dirs in the repo. Nothing exercises a real database, a real gRPC call, or a real
 | crypto-service | 21 | Good. KMS test `#[ignore]`d |
 | policy-engine | 19 | **0 in `http.rs`** — which is why P0-3 survives |
 | mcp-server | 18 | All in `jsonrpc.rs`; `tools.rs` untested |
-| pki-engine | 28 | `ca.rs`, the handlers in `http.rs` (behind a test policy-engine) and the stores (2 against Postgres). RSA test ignored |
+| pki-engine | 34 | `ca.rs`, the handlers in `http.rs` (behind a test policy-engine) and the stores (2 against Postgres). RSA test ignored |
 | replication-agent | 14 | All in `conflict.rs`; applier/consumer/producer untested |
 | k8s-operator | 13 | All in `policy_controller.rs` |
 | secret-engine | 10 | Store only; **no rotation, HTTP, or gRPC tests** |
