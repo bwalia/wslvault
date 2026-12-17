@@ -1,8 +1,8 @@
-# INT: the integration environment, where a release is meant to run before
-# either production region. It is not Ring Promoter's `int` ring, which deploys
-# production region-a. INT is a single region with its own PostgreSQL, its own
-# keys, and no peers: nothing replicates between INT and production, and INT's
-# keys cannot decrypt production data.
+# INT: the integration environment, Ring Promoter's `int` ring, where every
+# release runs first; it goes on to TEST, ACC and then production. INT is a
+# single region with its own PostgreSQL, its own keys, and no peers: nothing
+# replicates between INT and production, and INT's keys cannot decrypt
+# production data.
 #
 # Namespace: wslvault-int on k3s1
 # Host: https://int-vault.workstation.co.uk. Its DNS record and edge vhost are

@@ -8,10 +8,11 @@ name: Edge (DNS and WSL Proxy)
 #   1. dns       a DNS-only CNAME <server_name> -> <dns_cname_target>
 #                (scripts/edge-dns.sh: creates it if missing, corrects it if
 #                it differs, and refuses a name holding any other record type)
-#   2. wslproxy  on each edge, every rule and vhost whose live copy differs
-#                from Git in any field Git sets is imported, then every record
-#                is read back and compared again. The import answers 200 even
-#                for a record it did not save, so only the read-back counts.
+#   2. wslproxy  on each edge, every rule and vhost is compared with Git in
+#                every field Git sets. If any differs, all of them are imported
+#                (importing an unchanged record changes nothing), then read
+#                back and compared again. The import answers 200 even for a
+#                record it did not save, so only the read-back counts.
 #
 # It runs when these files change, before every Ring Promoter deploy (ci.yml),
 # and by hand. A dry run reports what differs and changes nothing. Only main
@@ -21,8 +22,9 @@ name: Edge (DNS and WSL Proxy)
 # STANDBY_GATEWAYS keep the same config for a failover of edge.pop0.uk: a
 # failure there is a warning, so a standby outage does not block a deploy.
 #
-# Origins stay out of this public repository. A rule names ${ORIGIN_INT}, and
-# the import fills it from the WSLPROXY_ORIGIN_INT secret.
+# Origins stay out of this public repository. A rule names the node it goes to,
+# as ${ORIGIN_VPS003}, and the import fills it from the WSLPROXY_ORIGIN_VPS003
+# secret.
 
 on:
   push:
@@ -36,7 +38,7 @@ on:
       CLOUDFLARE_API_TOKEN: {required: true}
       WSLPROXY_ADMIN_EMAIL: {required: true}
       WSLPROXY_ADMIN_PASSWORD: {required: true}
-      WSLPROXY_ORIGIN_INT: {required: true}
+      WSLPROXY_ORIGIN_VPS003: {required: true}
   workflow_dispatch:
     inputs:
       dry_run:
@@ -78,8 +80,9 @@ jobs:
             [ "$(jq -r .dns_record_type "$f")" = CNAME ] ||
               { echo "::error::$f: dns_record_type must be CNAME"; exit 1; }
             # -e: a missing field fails here instead of reading as "null".
-            name=$(jq -er .server_name "$f")
-            target=$(jq -er .dns_cname_target "$f")
+            name=$(jq -er .server_name "$f") || { echo "::error::$f: no server_name"; exit 1; }
+            target=$(jq -er .dns_cname_target "$f") ||
+              { echo "::error::$f: no dns_cname_target"; exit 1; }
             ./scripts/edge-dns.sh "$name" "$target" "${args[@]}"
           done
 
@@ -93,17 +96,17 @@ jobs:
         env:
           EMAIL: ${{ secrets.WSLPROXY_ADMIN_EMAIL }}
           PW: ${{ secrets.WSLPROXY_ADMIN_PASSWORD }}
-          ORIGIN_INT: ${{ secrets.WSLPROXY_ORIGIN_INT }}
+          ORIGIN_VPS003: ${{ secrets.WSLPROXY_ORIGIN_VPS003 }}
         run: |
           set -euo pipefail
           if [ "$DRY_RUN" != true ] && [ "$GITHUB_REF" != refs/heads/main ]; then
             echo "::error::only main may change the edges; use a dry run on $GITHUB_REF"; exit 1
           fi
-          for v in EMAIL PW ORIGIN_INT; do
+          for v in EMAIL PW ORIGIN_VPS003; do
             [ -n "${!v}" ] || { echo "::error::the secret behind $v is not set"; exit 1; }
           done
           fill() {
-            jq -s 'walk(if type == "string" then gsub("\\$\\{ORIGIN_INT\\}"; env.ORIGIN_INT) else . end)' "$@"
+            jq -s 'walk(if type == "string" then gsub("\\$\\{ORIGIN_VPS003\\}"; env.ORIGIN_VPS003) else . end)' "$@"
           }
           rules=$(fill "$DATA"/rules/prod/*.json)
           # config_status=true makes the edge write the vhost and serve it.

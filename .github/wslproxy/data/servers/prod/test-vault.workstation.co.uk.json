@@ -1,0 +1,35 @@
+{
+  "id": "host:test-vault.workstation.co.uk",
+  "server_name": "test-vault.workstation.co.uk",
+  "profile_id": "prod",
+  "pop_ids": [
+    "pop0"
+  ],
+  "rules": [
+    "wslvault-test-api-v1",
+    "wslvault-test-api-health",
+    "wslvault-test-api-readyz",
+    "wslvault-test-dashboard"
+  ],
+  "listens": [
+    {
+      "listen": "80"
+    }
+  ],
+  "root": "/var/www/html",
+  "index": "index.html",
+  "access_log": "logs/access.log",
+  "error_log": "logs/error.log",
+  "config_status": true,
+  "ssl_enabled": true,
+  "ssl_auto_renew": true,
+  "ssl_force_https": true,
+  "ssl_staging": false,
+  "dns_record_type": "CNAME",
+  "dns_cname_target": "edge.pop0.uk",
+  "cache_enabled": false,
+  "waf_enabled": false,
+  "rate_limit_enabled": false,
+  "match_cases": {},
+  "custom_headers": {}
+}
