@@ -563,7 +563,11 @@ fn parse_and_validate_csr(role: &PkiRole, csr_pem: &str) -> Result<CheckedCsr, P
 
     // Before the signature, so that a key too small for ring to verify is
     // refused for its size.
-    check_csr_key_type(role, &csr.certification_request_info.subject_pki)?;
+    check_csr_key_type(
+        role,
+        &csr.certification_request_info.subject_pki,
+        &csr.signature_algorithm.algorithm,
+    )?;
 
     csr.verify_signature()
         .map_err(|e| invalid(format!("CSR signature verification failed: {e}")))?;
@@ -637,23 +641,48 @@ fn parse_and_validate_csr(role: &PkiRole, csr_pem: &str) -> Result<CheckedCsr, P
     })
 }
 
-/// Refuse a CSR whose public key is not of the role's key type. An RSA role
-/// (only stored ones exist; see `KeyType`) takes RSA keys of at least its size.
+/// Refuse a CSR whose public key is not of the role's key type, or is not
+/// signed the way that key type signs. The SPKI's OIDs alone prove nothing:
+/// the signature is checked with whatever verifier the CSR's signature OID
+/// names. So an `ecdsa-p256` role takes a valid P-256 point signed with
+/// ECDSA, and an RSA role (only stored ones exist; see `KeyType`) an RSA key
+/// of at least its size signed with RSA PKCS#1.
 fn check_csr_key_type(
     role: &PkiRole,
     spki: &x509_parser::x509::SubjectPublicKeyInfo,
+    signature_algorithm: &x509_parser::oid_registry::Oid,
 ) -> Result<(), PkiError> {
-    use x509_parser::oid_registry::OID_EC_P256;
+    use x509_parser::oid_registry::*;
     use x509_parser::public_key::PublicKey;
 
+    let ecdsa = [
+        OID_SIG_ECDSA_WITH_SHA256,
+        OID_SIG_ECDSA_WITH_SHA384,
+        OID_SIG_ECDSA_WITH_SHA512,
+    ];
+    let rsa = [
+        OID_PKCS1_SHA256WITHRSA,
+        OID_PKCS1_SHA384WITHRSA,
+        OID_PKCS1_SHA512WITHRSA,
+    ];
     let allowed = match (&role.key_type, spki.parsed()) {
-        (KeyType::EcdsaP256, Ok(PublicKey::EC(_))) => spki
-            .algorithm
-            .parameters
-            .as_ref()
-            .is_some_and(|p| p.as_oid().is_ok_and(|curve| curve == OID_EC_P256)),
-        (KeyType::Rsa2048, Ok(PublicKey::RSA(key))) => key.key_size() >= 2048,
-        (KeyType::Rsa4096, Ok(PublicKey::RSA(key))) => key.key_size() >= 4096,
+        (KeyType::EcdsaP256, Ok(PublicKey::EC(point))) => {
+            ecdsa.iter().any(|o| o == signature_algorithm)
+                && spki
+                    .algorithm
+                    .parameters
+                    .as_ref()
+                    .is_some_and(|p| p.as_oid().is_ok_and(|curve| curve == OID_EC_P256))
+                && p256::PublicKey::from_sec1_bytes(point.data()).is_ok()
+        }
+        (KeyType::Rsa2048 | KeyType::Rsa4096, Ok(PublicKey::RSA(key))) => {
+            let bits = if role.key_type == KeyType::Rsa2048 {
+                2048
+            } else {
+                4096
+            };
+            rsa.iter().any(|o| o == signature_algorithm) && key.key_size() >= bits
+        }
         _ => false,
     };
     if !allowed {
@@ -710,10 +739,12 @@ fn check_domain_allowed(role: &PkiRole, name: &str) -> Result<(), PkiError> {
     })
 }
 
-/// Refuse a name that is not a hostname, as Vault's `enforce_hostnames` does:
-/// ASCII letter, digit and hyphen labels of 1 to 63 characters, none starting
-/// or ending with a hyphen, 253 characters at most in all. Only the first
-/// label may be `*`. An internationalised name must come as punycode.
+/// Refuse a name that is not a hostname, much as Vault's `enforce_hostnames`
+/// does (but stricter: no trailing dot): ASCII letter, digit and hyphen
+/// labels of 1 to 63 characters, none starting or ending with a hyphen, 253
+/// characters at most in all. Only the first label may be `*`, and then two
+/// labels must follow it (`*.example.com`, not `*.com`). An internationalised
+/// name must come as punycode.
 fn check_hostname(name: &str) -> Result<(), PkiError> {
     let label_ok = |label: &str| {
         (1..=63).contains(&label.len())
@@ -723,9 +754,16 @@ fn check_hostname(name: &str) -> Result<(), PkiError> {
             && !label.starts_with('-')
             && !label.ends_with('-')
     };
-    let mut labels = name.split('.');
-    let first = labels.next().unwrap_or_default();
-    if name.len() > 253 || !(first == "*" || label_ok(first)) || !labels.all(label_ok) {
+    let labels: Vec<&str> = name.split('.').collect();
+    let (first, rest) = labels
+        .split_first()
+        .expect("split yields one label at least");
+    let first_ok = if *first == "*" {
+        rest.len() >= 2
+    } else {
+        label_ok(first)
+    };
+    if name.len() > 253 || !first_ok || !rest.iter().all(|l| label_ok(l)) {
         return Err(PkiError::invalid(
             "name",
             format!("{name:?} is not a valid hostname"),
@@ -997,6 +1035,96 @@ mod tests {
         assert!(!out.serial.is_empty());
     }
 
+    /// CSRs for CN=api.example.com that claim a P-256 key (made by hand or
+    /// with openssl; no keys kept). `WRONG_KEY_CSR` is signed by another
+    /// key, and `GARBAGE_SIG_CSR` has one byte of its signature changed.
+    /// `ED_IN_P256_CSR` holds an Ed25519 key, signed with Ed25519, and
+    /// `RSA_IN_P256_CSR` an RSA key, signed with RSA. `P256_RSA_SIG_CSR` is
+    /// a valid P-256 CSR whose signature is labelled sha256WithRSA.
+    const WRONG_KEY_CSR: &str = "\
+-----BEGIN CERTIFICATE REQUEST-----\n\
+MIHTMHwCAQAwGjEYMBYGA1UEAwwPYXBpLmV4YW1wbGUuY29tMFkwEwYHKoZIzj0C\n\
+AQYIKoZIzj0DAQcDQgAEjn+ULKPS1ar3sBVVFKe2KlT9wKSkIpqld89LAS62F82X\n\
+ujMxvGOR2zkNd4WHT2jeyhVACWukMMNhPLK2l4eZaaAAMAoGCCqGSM49BAMCA0cA\n\
+MEQCIDj8mthYcGnk9vZ3YFvHjEFFzOKgM+vlUbLkNrIDo2NOAiBtFUsqeM9avViL\n\
+iwPTn1EmQsqoqtEsuO+Aa6G/OHAG/A==\n\
+-----END CERTIFICATE REQUEST-----\n";
+    const GARBAGE_SIG_CSR: &str = "\
+-----BEGIN CERTIFICATE REQUEST-----\n\
+MIHUMHwCAQAwGjEYMBYGA1UEAwwPYXBpLmV4YW1wbGUuY29tMFkwEwYHKoZIzj0C\n\
+AQYIKoZIzj0DAQcDQgAEjn+ULKPS1ar3sBVVFKe2KlT9wKSkIpqld89LAS62F82X\n\
+ujMxvGOR2zkNd4WHT2jeyhVACWukMMNhPLK2l4eZaaAAMAoGCCqGSM49BAMCA0gA\n\
+MEUCIDs/PK35u2hER5WHoUKPvwVOP5j7qedtuwN22iN5aUaRAiEA+QC33pUQ8/8U\n\
+1NCAK8kOOCNJeUq4kV6J9o/3XUIJ7r8=\n\
+-----END CERTIFICATE REQUEST-----\n";
+    const ED_IN_P256_CSR: &str = "\
+-----BEGIN CERTIFICATE REQUEST-----\n\
+MIGnMFsCAQAwGjEYMBYGA1UEAwwPYXBpLmV4YW1wbGUuY29tMDgwEwYHKoZIzj0C\n\
+AQYIKoZIzj0DAQcDIQAifRkSlHGSAQKpT7IjxtAj8x6okzcnEAm13aJhPWlWmqAA\n\
+MAUGAytlcANBAJSv2obEAFm8mwCqRT95RkXnRjzm4YmKF2BwCQOcpXBJAVBVCL+B\n\
+yHpzGmHTBYCgIJL0mJWz9VpHTt4HoQ5/3A0=\n\
+-----END CERTIFICATE REQUEST-----\n";
+    const RSA_IN_P256_CSR: &str = "\
+-----BEGIN CERTIFICATE REQUEST-----\n\
+MIICZTCCAU0CAQAwGjEYMBYGA1UEAwwPYXBpLmV4YW1wbGUuY29tMIIBKDATBgcq\n\
+hkjOPQIBBggqhkjOPQMBBwOCAQ8AMIIBCgKCAQEApGLIfQ/r4ND+8xx1YOPjFgTb\n\
+7q/kXJxI8jaDFgSbKU3uRDYWmeWCzigd2ePKArNMz9X4gItBrPUBEnzMBPf4LNe0\n\
+FInHA4LhYZt4i3ZZ0LykjlEwb748ONjiKTHXwq39IEsXglibnwtQmLrjar3lH61H\n\
++ZHo7lC43SIWm44M1dJW9XnOCKFSUFmGkZTmy9LM2cyseN7Kd/gnxN7JXnvxDwZA\n\
+AYd8lsvRkXsyWz4PiVnlSjv8AL0x0Z/IPg9/e+4tuBHT6AbhmNq7hNWQ4tQ5AgLX\n\
+7kX+vV/RIa2Su6JsPUj3rnYTIrFCqP0IOHYgqUi1M4XsDZaPh0xVryhXoTqwgwID\n\
+AQABoAAwDQYJKoZIhvcNAQELBQADggEBADoIvoIn8FMyJg4ZduzIG+qiXvwoZu0N\n\
+6H86nMe7pkr3qqXNGl6/YH4HHa2i0IBYqaNHCn4cCOCEzBh8SgcmIqNe9svN93QG\n\
+HWVPZtE1bYqpT+F9Si0FlK77L3TVjEwSeW+wEumbs/5tYOfLue5Veq+Mqr1UZuaP\n\
+MCzLkyrcDsnMmSMyAVdGTZYq1tKHr5bMpDiLROAYQMN5TRB7x0QtQhQUZLxOB4b/\n\
+uGPGDlrT9vhyOatP5VQe6LeDzlgfRoS7kBP5MMcKoQ5SGZwheetk4mcHw7eGizBe\n\
+XpedyGMyi/z4ZucRlNvJlnSElo8DUz7EuCkxQEVYleT9ZkMSRjGYZg8=\n\
+-----END CERTIFICATE REQUEST-----\n";
+    const P256_RSA_SIG_CSR: &str = "\
+-----BEGIN CERTIFICATE REQUEST-----\n\
+MIHXMHwCAQAwGjEYMBYGA1UEAwwPYXBpLmV4YW1wbGUuY29tMFkwEwYHKoZIzj0C\n\
+AQYIKoZIzj0DAQcDQgAEjn+ULKPS1ar3sBVVFKe2KlT9wKSkIpqld89LAS62F82X\n\
+ujMxvGOR2zkNd4WHT2jeyhVACWukMMNhPLK2l4eZaaAAMA0GCSqGSIb3DQEBCwUA\n\
+A0gAMEUCIDs/PK35u2hER5WHoUKPvwVOP5j7qedtuwN22iN5aUaRAiEA+QC33pUQ\n\
+8/8U1NCAK8kOOCNJeUq4kV6J9o/3XEIJ7r8=\n\
+-----END CERTIFICATE REQUEST-----\n";
+    /// A valid P-256 CSR with one byte of its point changed (off the curve),
+    /// and one with its curve labelled prime239v1 (signatures left as they were).
+    const P256_BAD_POINT_CSR: &str = "\
+-----BEGIN CERTIFICATE REQUEST-----\n\
+MIHUMHwCAQAwGjEYMBYGA1UEAwwPYXBpLmV4YW1wbGUuY29tMFkwEwYHKoZIzj0C\n\
+AQYIKoZIzj0DAQcDQgAEjn+ULKPS1QD3sBVVFKe2KlT9wKSkIpqld89LAS62F82X\n\
+ujMxvGOR2zkNd4WHT2jeyhVACWukMMNhPLK2l4eZaaAAMAoGCCqGSM49BAMCA0gA\n\
+MEUCIDs/PK35u2hER5WHoUKPvwVOP5j7qedtuwN22iN5aUaRAiEA+QC33pUQ8/8U\n\
+1NCAK8kOOCNJeUq4kV6J9o/3XEIJ7r8=\n\
+-----END CERTIFICATE REQUEST-----\n";
+    const P256_OTHER_CURVE_CSR: &str = "\
+-----BEGIN CERTIFICATE REQUEST-----\n\
+MIHUMHwCAQAwGjEYMBYGA1UEAwwPYXBpLmV4YW1wbGUuY29tMFkwEwYHKoZIzj0C\n\
+AQYIKoZIzj0DAQQDQgAEjn+ULKPS1ar3sBVVFKe2KlT9wKSkIpqld89LAS62F82X\n\
+ujMxvGOR2zkNd4WHT2jeyhVACWukMMNhPLK2l4eZaaAAMAoGCCqGSM49BAMCA0gA\n\
+MEUCIDs/PK35u2hER5WHoUKPvwVOP5j7qedtuwN22iN5aUaRAiEA+QC33pUQ8/8U\n\
+1NCAK8kOOCNJeUq4kV6J9o/3XEIJ7r8=\n\
+-----END CERTIFICATE REQUEST-----\n";
+    /// `RSA_2048_CSR` with its signature labelled ecdsa-with-SHA256.
+    const RSA_ECDSA_SIG_CSR: &str = "\
+-----BEGIN CERTIFICATE REQUEST-----\n\
+MIICiTCCAXQCAQAwGjEYMBYGA1UEAwwPYXBpLmV4YW1wbGUuY29tMIIBIjANBgkq\n\
+hkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAtynEGx6h6NniyvZYlRkKVMxVHU7+aGax\n\
+VquStMVtJC46TgTniYtjVaCxv5c3vXqZgxCnQ40IW8fz6ccUdipAxQyEsht/Rvjq\n\
+4TxdvFiBsAdZUzXHd59TO5iGBoTORuhzAll66SodmzMm37dm8BqaO8m5uvBA10Xs\n\
+jOZkpq3emsN3zIi0ubJoZy00wksQa52Zh8pwuueNzbo8WK102UH7zeNYpUvCQKYs\n\
+BoJf/x0e6nmDKzgtqkiGthMaAbqiVYBjuK3kBRpdMG/c6iGgSJZ4CX21sp/1d8D/\n\
+LDkHOw1XLjU4sNEGrYTuqjLlwgifwAAJF6AkgafIsb26DA/VI28kawIDAQABoC0w\n\
+KwYJKoZIhvcNAQkOMR4wHDAaBgNVHREEEzARgg9hcGkuZXhhbXBsZS5jb20wCgYI\n\
+KoZIzj0EAwIDggEBABnUU96+arbs0XENQ+0xGLda5A8OXR3PgVAP2yQbt9pqE4dT\n\
+MhTTxXdQR/izCq3xD7l0J9OhiuE3mLHEqHguJWGvfq1o/QsrZcK4WTRNCaeU1aSp\n\
+gBjKUbnoK7k5KPh0sC+PgMxi1zXGhSlWBb8lVNHAfaZZpMfPZuoc5eUUOiRbow9z\n\
+33IlVjJmlejzbi0jZddAPkBsv7g8VQbIcYzFFJq/+eRUSmq6JE0KJMbn/uNzlEoQ\n\
+3uYNUqBiuTPEn+q+Hvs5Gei057KG17RkANk6YVtfgcRUZ0BtbwA3uIkLMPVq9JYx\n\
+pq83smOCF/cFOpZzbF9hmHph/g0hjeFaPH8SO3c=\n\
+-----END CERTIFICATE REQUEST-----\n";
+
     /// A CSR for CN=api.example.com with a P-256 key, signed with
     /// ecdsa-with-SHA384 (made with `openssl req -sha384`; the key was discarded).
     const P256_SHA384_CSR: &str = "\
@@ -1112,6 +1240,49 @@ pPuEiSYgcsfKYQ==\n\
 
         role.key_type = KeyType::Rsa4096;
         assert!(refused(sign(&role, RSA_2048_CSR)));
+    }
+
+    /// A CSR's signature must verify with its own key: proof that the
+    /// caller holds the private key.
+    #[test]
+    fn sign_csr_requires_proof_of_possession() {
+        let (ca_cert, ca_key) = setup_ca();
+        let role = test_role(vec!["example.com"], true, true);
+        for (what, csr) in [
+            ("signed by another key", WRONG_KEY_CSR),
+            ("a corrupted signature", GARBAGE_SIG_CSR),
+        ] {
+            assert!(
+                matches!(
+                    sign_csr(&ca_cert, &ca_key, &role, csr, 3600),
+                    Err(PkiError::InvalidCsr { .. })
+                ),
+                "{what}"
+            );
+        }
+    }
+
+    /// A key is what the role asks for only if it is one, and is signed that
+    /// way: the SPKI's OIDs alone do not make an Ed25519 or RSA key a P-256
+    /// one, and the CSR's signature algorithm must be the key type's. Each is
+    /// refused for its key, before (and whatever) its signature.
+    #[test]
+    fn sign_csr_refuses_a_key_that_is_not_what_its_oids_say() {
+        let (ca_cert, ca_key) = setup_ca();
+        let mut role = test_role(vec!["example.com"], true, true);
+        let refused = |role: &PkiRole, csr: &str| {
+            matches!(
+                sign_csr(&ca_cert, &ca_key, role, csr, 3600),
+                Err(PkiError::RoleConstraintViolated { .. })
+            )
+        };
+        assert!(refused(&role, ED_IN_P256_CSR), "Ed25519 key");
+        assert!(refused(&role, RSA_IN_P256_CSR), "RSA key");
+        assert!(refused(&role, P256_RSA_SIG_CSR), "RSA signature");
+        assert!(refused(&role, P256_BAD_POINT_CSR), "a point off the curve");
+        assert!(refused(&role, P256_OTHER_CURVE_CSR), "another curve");
+        role.key_type = KeyType::Rsa2048;
+        assert!(refused(&role, RSA_ECDSA_SIG_CSR), "ECDSA signature");
     }
 
     /// A role constrains DNS names and IP addresses; other SANs it cannot
@@ -1395,6 +1566,8 @@ pPuEiSYgcsfKYQ==\n\
             "bücher.example.com",
             "a.*.example.com",
             "*a.example.com",
+            "*",
+            "*.com",
             &long_label,
             &long_name,
         ] {
