@@ -1,5 +1,7 @@
 const GITHUB = "https://github.com/bwalia/wslvault";
-const DOCS = `${GITHUB}/tree/main/docs`;
+/** Site paths; NEXT_PUBLIC_BASE_PATH is set when served from a GitHub project page. */
+const DOCS = `${process.env.NEXT_PUBLIC_BASE_PATH ?? ""}/docs/`;
+const RELEASES = `${process.env.NEXT_PUBLIC_BASE_PATH ?? ""}/releases/`;
 /** Baked at Pages build time (git tag / describe / short SHA). Local default: dev. */
 const SITE_VERSION = process.env.NEXT_PUBLIC_SITE_VERSION || "dev";
 const SITE_SHA = process.env.NEXT_PUBLIC_SITE_SHA || "";
@@ -61,6 +63,7 @@ export default function Page() {
             <a className="hide-sm" href="#architecture">Architecture</a>
             <a className="hide-sm" href="#security">Security</a>
             <a className="hide-sm" href={DOCS}>Docs</a>
+            <a className="hide-sm" href={RELEASES}>Release notes</a>
             <a className="nav-cta" href={GITHUB}>GitHub</a>
           </nav>
         </div>
@@ -285,6 +288,7 @@ password = `}<span className="c-str">s3cr3t</span>{`   `}<span className="c-ok">
             <a href="#architecture">Architecture</a>
             <a href="#security">Security</a>
             <a href={DOCS}>Docs</a>
+            <a href={RELEASES}>Release notes</a>
             <a href={GITHUB}>GitHub</a>
           </nav>
           <div className="foot-meta">

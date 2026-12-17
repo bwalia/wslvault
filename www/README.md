@@ -14,7 +14,19 @@ npm install
 npm run dev              # http://localhost:3000
 npm run build:static     # static export into www/out
 npm run preview:static   # serve the exported site
+npm test                 # checks the docs Markdown renderer
 ```
+
+## Docs and release notes
+
+- `/docs` and `/docs/<slug>` render `content/docs/<slug>.md` (`index.md` is `/docs`).
+  The sidebar order, groups and titles live in `src/components/docs/nav.ts`; a new
+  page needs both its file and an entry there, or the build fails.
+- `/releases` renders the repository's root `CHANGELOG.md`.
+- Markdown is GitHub-flavoured, with exactly one `# ` title; the first paragraph is
+  the page description. Raw HTML is shown as text, never rendered. Link to other
+  pages as `/docs/<slug>#<heading-id>`; a link to a missing docs page, or a
+  relative link, fails the build.
 
 The footer shows `NEXT_PUBLIC_SITE_VERSION` (defaults to `dev` locally). Pages CI
 bakes the git tag / `git describe` / short SHA into that value.
