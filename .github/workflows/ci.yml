@@ -569,7 +569,8 @@ jobs:
     needs: [compute-version, auto-tag, edge]
     if: needs.auto-tag.outputs.tag_ready == 'true' && vars.CI_SEED_RING_PROMOTER == 'true'
     runs-on: ubuntu-latest
-    # The Job may take 55 min (migrations, then the upgrade); waits a little longer.
+    # One Ring Promoter operation: INT, then TEST and ACC as each promotes
+    # itself. Usually minutes; each Job can take ~27 min (migrations, upgrade).
     timeout-minutes: 60
     permissions:
       contents: read
@@ -641,16 +642,17 @@ jobs:
                   result = body.get("result") or {}
                   state = result.get("state") or {}
                   current = state.get("current_version") or ""
+                  last = result.get("ring") or "int"
                   dump_logs(body)
                   if result.get("success") is False:
                       print("::error::RP job marked success but result.success is false")
                       sys.exit(1)
                   if current and current != tag:
-                      print(f"::error::INT reports {current} after the deploy of {tag}")
+                      print(f"::error::ring {last} runs {current} after the deploy of {tag}")
                       sys.exit(1)
                   if not current:
                       print("::warning::RP did not return current_version; trusting job success")
-                  print(f"Deployed {tag} to INT; auto_promote carries it to TEST and ACC")
+                  print(f"Deployed {tag} to INT and onward through ring {last}")
                   print(f"current_version={current or tag}")
                   sys.exit(0)
               if status in ("failed", "failure", "error"):

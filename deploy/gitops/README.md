@@ -51,9 +51,11 @@ The Job refuses:
 - any release older than v1.0.60, the oldest any environment runs (a
   replication-agent older than v1.0.40 breaks replication once migration 040
   is applied);
-- any release that lacks a migration the namespace has already applied, a
-  rollback included. Code older than its database is never deployed: roll
-  forward instead. In `prod` both regions are checked before either is
+- any release that lacks a migration the namespace has applied, a rollback
+  included. Code older than its database is never deployed: roll forward
+  instead. The Job reads this from the namespace's `wslvault-migrations-*`
+  ConfigMaps, which list every migration of the releases that ran there, or
+  tried to (below). In `prod` both regions are checked before either is
   touched.
 
 **Rollback.** Ring Promoter's Rollback, manual or automatic, redeploys the
@@ -87,6 +89,11 @@ Consequences worth knowing:
     does not re-run it: the Job keeps its name until its SQL or the region
     roster changes. Fix the cause, delete the Job, then redeploy:
     `kubectl -n <namespace> delete job -l app.kubernetes.io/name=migrations,app.kubernetes.io/instance=wslvault`.
+  - A release whose migrations Job failed leaves its ConfigMap behind, so
+    every release lacking one of its migrations is refused, the one still
+    running included. To give that release up instead, check that none of its
+    new migrations is in `system.schema_migrations`, then delete both:
+    `kubectl -n <namespace> delete job,configmap wslvault-migrations-<hash>`.
   - After restoring the database to a point before the newest migration, a
     pod that restarts waits in the same way: delete the Job and redeploy.
   - `kubectl -n <namespace> logs <pod> -c wait-for-migrations` says what it
