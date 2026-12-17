@@ -63,6 +63,7 @@ Check what is running:
 export KUBECONFIG=~/.kube/k3s1.yaml
 helm -n wslvault   list
 helm -n wslvault-b list
+helm -n wslvault-int list
 kubectl -n wslvault get deploy \
   -o 'custom-columns=NAME:.metadata.name,IMAGE:.spec.template.spec.containers[0].image'
 ```
@@ -105,9 +106,11 @@ workflows are re-enabled.
 
 ## INT
 
-INT (`environments/int.values.yaml`, namespace `wslvault-int`,
-https://int-vault.workstation.co.uk) is where a release runs before either
-production region. It is a single region with its own PostgreSQL, its own
+INT (`environments/int.values.yaml`, namespace `wslvault-int`) is where a
+release is meant to run before either production region. It is **not** Ring
+Promoter's `int` ring: seeding that ring deploys production region-a. INT will
+be served at https://int-vault.workstation.co.uk once its edge proxy route and
+DNS record exist; neither does yet. It is a single region with its own PostgreSQL, its own
 keys and no peers: nothing replicates between INT and production, and INT's
 keys cannot decrypt production data. That is why it lives outside `regions/`:
 the roster, shared-Secret and image checks apply to the production mesh only.
@@ -134,7 +137,11 @@ helm upgrade --install wslvault ./deploy/helm/wslvault -n wslvault-int \
   --wait --timeout 15m
 ```
 
-Use the values file from `main`, not from the tag, when the tag predates it.
+A tag cut before this file existed has no `environments/` directory. Use
+`main`'s copy instead:
+`git show origin/main:deploy/gitops/environments/int.values.yaml > /tmp/int.values.yaml`
+and pass `-f /tmp/int.values.yaml`. It renders against every chart from
+v1.0.34 on.
 
 ## Adding a region
 

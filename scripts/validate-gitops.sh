@@ -106,6 +106,7 @@ helm lint "$CHART" >/dev/null 2>&1 && ok "helm lint" || { bad "helm lint"; helm 
 # roster, shared-Secret and image checks above and below skip it. Every check
 # on the rendered manifests covers it.
 for f in "$GITOPS"/regions/*.values.yaml "$GITOPS"/environments/*.values.yaml; do
+  [ -e "$f" ] || continue   # an empty directory leaves its glob unexpanded
   r="$(basename "$f" .values.yaml)"
   if helm template wslvault "$CHART" -n "wslvault-render-check" -f "$f" >"$OUT/$r.yaml" 2>"$OUT/$r.err"; then
     ok "$r renders ($(grep -c '^---' "$OUT/$r.yaml") documents)"

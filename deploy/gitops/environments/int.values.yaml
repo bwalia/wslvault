@@ -1,9 +1,12 @@
-# INT: the integration environment. Every change reaches INT before either
-# production region. It is a single region with its own PostgreSQL, its own
+# INT: the integration environment, where a release is meant to run before
+# either production region. It is not Ring Promoter's `int` ring, which deploys
+# production region-a. INT is a single region with its own PostgreSQL, its own
 # keys, and no peers: nothing replicates between INT and production, and INT's
 # keys cannot decrypt production data.
 #
-# Namespace: wslvault-int on k3s1   Host: https://int-vault.workstation.co.uk
+# Namespace: wslvault-int on k3s1
+# Host: https://int-vault.workstation.co.uk, once its edge proxy route and DNS
+# record exist (pending).
 #
 # Kept outside regions/ on purpose: everything there is a member of the
 # production mesh, and scripts/validate-gitops.sh checks those files share one
@@ -23,8 +26,8 @@ global:
     allowInsecureImages: true
   # INT runs on the edge node vps003, which hosts neither production region
   # (cloud001, cloud003), so it never takes their CPU or pod slots. The edge proxy
-  # delivers INT's traffic to vps003's traefik-edge (85.190.108.130:80), and
-  # the whole release lives on that node.
+  # delivers INT's traffic to vps003's traefik-edge, and the whole release lives
+  # on that node.
   scheduling:
     nodeSelector:
       kubernetes.io/hostname: vps003
@@ -60,6 +63,8 @@ edgeIngress:
   entrypoint: web,websecure
   host: int-vault.workstation.co.uk
   extraHosts: []
+  # The edge proxy terminates TLS and reaches Traefik on :80, so this Secret
+  # need not exist (region-b has none either).
   tls:
     secretName: wslvault-gateway-tls
     hosts:
@@ -102,9 +107,12 @@ identityService:
 cryptoService:
   replicaCount: 1
 
-# No peers, so nothing to replicate.
+# No peers, so nothing replicates. The agent still runs: its leader is the only
+# pruner of the replication outbox (057), which every secret, key and tenant
+# write appends to. Without it the outbox grows forever.
 replicationAgent:
-  enabled: false
+  enabled: true
+  replicaCount: 1
 
 secrets:
   existingSecret: wslvault-mesh-keys
