@@ -547,9 +547,20 @@ jobs:
   # it: the release is built, published to the registries and tagged, and
   # nothing is deployed. Roll out by hand (Ring Promoter UI or
   # helm) once the release has been checked.
+  # Before a deploy, every public host's DNS record and edge vhost must match
+  # .github/wslproxy/data/ (see edge.yml), so the release is reachable.
+  edge:
+    name: Edge (DNS and WSL Proxy)
+    needs: [auto-tag]
+    if: needs.auto-tag.outputs.tag_ready == 'true' && vars.CI_SEED_RING_PROMOTER == 'true'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/edge.yml
+    secrets: inherit
+
   seed-ring-promoter:
     name: Seed Ring Promoter (int → region-a)
-    needs: [compute-version, auto-tag]
+    needs: [compute-version, auto-tag, edge]
     if: needs.auto-tag.outputs.tag_ready == 'true' && vars.CI_SEED_RING_PROMOTER == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 45

@@ -5,8 +5,8 @@
 # keys cannot decrypt production data.
 #
 # Namespace: wslvault-int on k3s1
-# Host: https://int-vault.workstation.co.uk, once its edge proxy route and DNS
-# record exist (pending).
+# Host: https://int-vault.workstation.co.uk. Its DNS record and edge vhost are
+# kept by .github/workflows/edge.yml, from .github/wslproxy/data/.
 #
 # Kept outside regions/ on purpose: everything there is a member of the
 # production mesh, and scripts/validate-gitops.sh checks those files share one

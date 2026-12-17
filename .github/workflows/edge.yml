@@ -1,0 +1,122 @@
+name: Edge (DNS and WSL Proxy)
+
+# Public hosts are declared once, as WSL Proxy vhosts under
+# .github/wslproxy/data/servers/prod/. Each vhost gives its name, its CNAME
+# target (dns_cname_target) and the rules that route it (rules/prod/). This
+# workflow makes Cloudflare and both edges match those files:
+#
+#   1. dns       a DNS-only CNAME <server_name> -> <dns_cname_target>
+#                (scripts/edge-dns.sh: creates it if missing, corrects it if
+#                it differs, and refuses a name holding any other record type)
+#   2. wslproxy  rules, then vhosts, imported into every edge in GATEWAYS
+#
+# It runs when these files change, before every Ring Promoter deploy (ci.yml),
+# and by hand. Both steps are idempotent: a run with nothing to change changes
+# nothing.
+#
+# Origins stay out of this public repository. A rule names ${ORIGIN_INT}, and
+# the import fills it from the WSLPROXY_ORIGIN_INT secret.
+#
+# Secrets: CLOUDFLARE_API_TOKEN, WSLPROXY_ADMIN_EMAIL, WSLPROXY_ADMIN_PASSWORD,
+# WSLPROXY_ORIGIN_INT.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/wslproxy/**
+      - .github/workflows/edge.yml
+      - scripts/edge-dns.sh
+  workflow_call:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Show what would change, and change nothing
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: edge
+  cancel-in-progress: false
+
+env:
+  DATA: .github/wslproxy/data
+  # lon1 serves edge.pop0.uk today; lon2 (pop0) keeps the same config, so a
+  # failover of edge.pop0.uk to it finds every host.
+  GATEWAYS: https://lon1.pop0.uk https://lon2.pop0.uk
+  DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || false }}
+
+jobs:
+  dns:
+    name: Cloudflare CNAMEs
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Ensure each vhost's CNAME
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: |
+          set -euo pipefail
+          args=()
+          [ "$DRY_RUN" != true ] || args=(--dry-run)
+          for f in "$DATA"/servers/prod/*.json; do
+            ./scripts/edge-dns.sh "$(jq -r .server_name "$f")" "$(jq -r .dns_cname_target "$f")" "${args[@]}"
+          done
+
+  wslproxy:
+    name: WSL Proxy vhosts
+    needs: dns
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Import rules, then vhosts, into every edge
+        env:
+          EMAIL: ${{ secrets.WSLPROXY_ADMIN_EMAIL }}
+          PW: ${{ secrets.WSLPROXY_ADMIN_PASSWORD }}
+          ORIGIN_INT: ${{ secrets.WSLPROXY_ORIGIN_INT }}
+        run: |
+          set -euo pipefail
+          for v in EMAIL PW ORIGIN_INT; do
+            [ -n "${!v}" ] || { echo "::error::the secret behind $v is not set"; exit 1; }
+          done
+          fill() {
+            jq -s 'walk(if type == "string" then gsub("\\$\\{ORIGIN_INT\\}"; env.ORIGIN_INT) else . end)' "$@"
+          }
+          rules=$(fill "$DATA"/rules/prod/*.json)
+          # config_status=true makes the edge write the vhost and serve it.
+          servers=$(fill "$DATA"/servers/prod/*.json | jq 'map(.config_status = true)')
+          if grep -q 'ORIGIN_[A-Z0-9_]*}' <<<"$rules$servers"; then
+            echo "::error::a placeholder has no value"; exit 1
+          fi
+          echo "rules:   $(jq -r 'map(.id) | join(", ")' <<<"$rules")"
+          echo "vhosts:  $(jq -r 'map(.server_name) | join(", ")' <<<"$servers")"
+          [ "$DRY_RUN" != true ] || { echo "dry run: nothing imported"; exit 0; }
+
+          for gw in $GATEWAYS; do
+            token=$(jq -n '{email: env.EMAIL, password: env.PW}' |
+              curl -sS --max-time 30 -A 'Mozilla/5.0' -X POST "$gw/api/user/login" \
+                -H 'Content-Type: application/json' --data-binary @- | jq -r '.data.accessToken // empty')
+            [ -n "$token" ] || { echo "::error::login to $gw failed"; exit 1; }
+            echo "::add-mask::$token"
+            api() { curl -sS --max-time 60 -A 'Mozilla/5.0' -H "Authorization: Bearer $token" \
+              -H 'x-platform: react-admin' -H 'Content-Type: application/json' "$@"; }
+            # Rules first, so the vhosts' rule ids resolve. "servers" is plural:
+            # it is the directory the edge reads vhosts from.
+            for dt in rules servers; do
+              arr=$([ $dt = rules ] && echo "$rules" || echo "$servers")
+              code=$(jq -cn --argjson d "$arr" --arg t "$dt" '{data: $d, dataType: $t}' |
+                api -o /dev/null -w '%{http_code}' -X POST "$gw/api/projects/import?_format=json" --data-binary @-)
+              [ "$code" = 200 ] || { echo "::error::$gw: import of $dt answered $code"; exit 1; }
+            done
+            # Read every vhost back: the import answers 200 even for a record it
+            # did not write.
+            for name in $(jq -r '.[].server_name' <<<"$servers"); do
+              want=$(jq -c --arg n "$name" '.[] | select(.server_name == $n) | .rules' <<<"$servers")
+              got=$(api "$gw/api/servers/host:$name?_format=json&profile_id=prod" | jq -c '(.data // .).rules')
+              [ "$got" = "$want" ] || { echo "::error::$gw: $name reads back rules $got, not $want"; exit 1; }
+            done
+            echo "$gw: $(jq length <<<"$rules") rules, $(jq length <<<"$servers") vhosts"
+          done
