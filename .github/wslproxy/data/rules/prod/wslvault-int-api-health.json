@@ -20,13 +20,13 @@
       "auto_redirect_https": false,
       "is_consul": false,
       "strip_path": false,
-      "redirect_uri": "${ORIGIN_INT}",
+      "redirect_uri": "${ORIGIN_VPS003}",
       "routing": {
         "mode": "least_conn"
       },
       "backends": [
         {
-          "address": "${ORIGIN_INT}",
+          "address": "${ORIGIN_VPS003}",
           "weight": 100,
           "label": "wslvault INT (ns wslvault-int) via vps003 traefik-edge :80"
         }
