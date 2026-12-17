@@ -1875,8 +1875,9 @@ pub async fn confirm_rotation(
 
 /// POST /v1/secret/rollback/*path
 ///
-/// Roll back to a specific previous version (power_admin only). Creates a new
-/// version row with the same ciphertext as the target version, preserving audit trail.
+/// Roll back to a specific previous version (needs write on
+/// `secret/data/<path>`). Creates a new version row with the same ciphertext
+/// as the target version, preserving audit trail.
 #[instrument(skip(state, headers, body), fields(path, tenant_id))]
 pub async fn rollback_secret(
     State(state): State<AppState>,
@@ -1925,11 +1926,13 @@ pub async fn rollback_secret(
         Err(e) => return vault_err_to_response(e),
     };
 
-    // Rollback requires power_admin policy.
+    // A rollback writes a new current version, as a write, rotation or
+    // confirm does, so it needs write on the secret's data. It used to ask
+    // for `rollback`, which no policy can grant: refused for every caller.
     let resource = format!("secret/data/{}", normalized_path);
     if let Err(e) = state
         .policy_client
-        .authorize(&tenant_id, &principal_id, &policies, "rollback", &resource)
+        .authorize(&tenant_id, &principal_id, &policies, "write", &resource)
         .await
     {
         state
@@ -3348,7 +3351,7 @@ mod rotation_schedule_tests {
     }
 
     /// A pool and two new tenants, when `DATABASE_URL` is set.
-    async fn db_tenants() -> Option<(DbPool, uuid::Uuid, uuid::Uuid)> {
+    pub(super) async fn db_tenants() -> Option<(DbPool, uuid::Uuid, uuid::Uuid)> {
         let url = std::env::var("DATABASE_URL").ok()?;
         let pool = DbPool::connect(&wslvault_core::config::DatabaseConfig {
             url,
@@ -3825,5 +3828,130 @@ mod list_tests {
         assert_eq!(body["paths"], serde_json::json!(["app/b"]));
         let (_, body, _) = list(store, "?tag=TEST-TAG").await;
         assert_eq!(body["paths"], serde_json::json!(["app/a"]));
+    }
+}
+
+#[cfg(test)]
+// Holds the shared env lock across `.await`, as `auth_tests` does.
+#[allow(clippy::await_holding_lock)]
+mod rollback_tests {
+    use super::*;
+    use crate::audit_client::audit_proto::EmitEventRequest;
+    use crate::kv_store::KvStore;
+    use crate::policy_client::tests::{serve, Answer, Calls};
+    use axum::body::Body;
+    use axum::http::Request;
+    use tower::ServiceExt;
+    use wslvault_storage::pool::DbPool;
+
+    /// Roll `tenant`'s `app/db` back to version 1 through the router, with a
+    /// policy-engine that gives `answer`. Returns the answer, what
+    /// policy-engine was asked and the audit event.
+    async fn roll_back(
+        store: Arc<dyn SecretStoreBackend>,
+        pool: Option<DbPool>,
+        tenant: &str,
+        answer: Answer,
+    ) -> (StatusCode, serde_json::Value, Calls, EmitEventRequest) {
+        let (policy, asked) = serve(answer, None).await;
+        let (audit, events) = crate::audit_client::tests::serve().await;
+        let unused = "http://127.0.0.1:1".to_string();
+        let router = build_router(
+            store,
+            unused.clone(),
+            AuditClient::new(audit),
+            PolicyClient::new(policy),
+            LeaseClient::new(unused),
+            pool,
+        );
+        let _g = super::auth_tests::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        std::env::set_var("VAULT_TRUST_GATEWAY_HEADERS", "true");
+        let req = Request::builder()
+            .method("POST")
+            .uri("/v1/secret/rollback/app/db")
+            .header("x-tenant-id", tenant)
+            .header("x-principal-id", "tester")
+            .header("x-policies", "writer")
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"target_version":1}"#))
+            .unwrap();
+        let resp = router.oneshot(req).await.unwrap();
+        std::env::remove_var("VAULT_TRUST_GATEWAY_HEADERS");
+        let status = resp.status();
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        // Events are sent from a spawned task: wait for this request's.
+        for _ in 0..200 {
+            if !events.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let event = events.lock().unwrap().pop().expect("an audit event");
+        let body = serde_json::from_slice(&body).unwrap_or_default();
+        (status, body, asked, event)
+    }
+
+    /// A rollback asks for write on the secret's data, in the caller's tenant,
+    /// as a write does. A refusal is a 403, audited as a failed rollback; once
+    /// allowed it reaches the store (the in-memory one cannot roll back). It
+    /// asked for `rollback`, which no policy can grant: policy-engine's
+    /// `write_on_a_secret_lets_its_rollback_through` checks the answer.
+    #[tokio::test]
+    async fn a_rollback_asks_for_write_on_the_secrets_data() {
+        let (status, _, asked, event) = roll_back(KvStore::new(), None, "acme", Answer::Deny).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let asked = asked.lock().unwrap().clone();
+        let asked: Vec<_> = asked
+            .iter()
+            .map(|r| (&*r.tenant_id, &*r.action, &*r.resource))
+            .collect();
+        assert_eq!(asked, [("acme", "write", "secret/data/app/db")]);
+        assert_eq!(
+            (&*event.action, &*event.outcome, &*event.resource),
+            ("secret.rollback", "failure", "app/db"),
+        );
+
+        let (status, _, _, event) = roll_back(KvStore::new(), None, "acme", Answer::Allow).await;
+        assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
+        assert_eq!(event.outcome, "failure");
+    }
+
+    /// In Postgres, allowed: the old value comes back as a new current
+    /// version, and the rollback is audited.
+    #[tokio::test]
+    async fn a_rollback_writes_the_old_value_as_a_new_version() {
+        let Some((pool, tenant, _)) = super::rotation_schedule_tests::db_tenants().await else {
+            return;
+        };
+        let backend = Arc::new(crate::pg_store::PgSecretBackend::new(pool.clone()));
+        let tenant = tenant.to_string();
+        for ciphertext in ["ct-1", "ct-2"] {
+            backend
+                .put(
+                    &tenant,
+                    "app/db",
+                    ciphertext.into(),
+                    "dek".into(),
+                    None,
+                    Default::default(),
+                    None,
+                )
+                .await
+                .unwrap();
+        }
+        let (status, body, _, event) =
+            roll_back(backend.clone(), Some(pool), &tenant, Answer::Allow).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body, serde_json::json!({ "new_version": 3 }));
+        let current = backend.get(&tenant, "app/db", None).await.unwrap();
+        assert_eq!((current.version, &*current.ciphertext), (3, "ct-1"));
+        assert_eq!(
+            (&*event.action, &*event.outcome, &*event.outcome_detail),
+            ("secret.rollback", "success", "target=1 new=3"),
+        );
     }
 }

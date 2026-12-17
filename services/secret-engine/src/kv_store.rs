@@ -131,7 +131,7 @@ pub trait SecretStoreBackend: Send + Sync + std::fmt::Debug {
         confirmed_by: &str,
     ) -> Result<(u32, u32, chrono::DateTime<chrono::Utc>), VaultError>;
 
-    /// Rollback to a previous version (power_admin only). Returns the new version number.
+    /// Rollback to a previous version. Returns the new version number.
     async fn rollback(
         &self,
         tenant_id: &str,

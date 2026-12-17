@@ -967,8 +967,8 @@ def cmd_rollback(a) -> None:
                              {"target_version": e["prior_version"]})
                 ok, how = st in (200, 201), f"rolled back to v{e['prior_version']} content"
                 if not ok and st in (403, 404, 405):
-                    # Rollback endpoint is power_admin only. Restore by re-writing
-                    # the prior version's content, inside this process.
+                    # Older servers refuse every rollback (403). Restore
+                    # by re-writing the prior version's content, inside this process.
                     st2, prior = http("GET", f"{run['secrets']}/v1/secret/data/{q(e['path'])}"
                                       f"?version={e['prior_version']}", h)
                     if st2 == 200:

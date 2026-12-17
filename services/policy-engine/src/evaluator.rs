@@ -511,4 +511,100 @@ mod tests {
         assert!(snapshot.is_fresh_at(now + Duration::from_secs(29)));
         assert!(!snapshot.is_fresh_at(now + Duration::from_secs(30)));
     }
+
+    // --- the actions the services ask for ---
+
+    /// The source of every service that asks this engine to authorize.
+    const CALLERS: [(&str, &str); 4] = [
+        (
+            "secret-engine/src/http.rs",
+            include_str!("../../secret-engine/src/http.rs"),
+        ),
+        (
+            "secret-engine/src/kv2.rs",
+            include_str!("../../secret-engine/src/kv2.rs"),
+        ),
+        (
+            "transit-engine/src/http.rs",
+            include_str!("../../transit-engine/src/http.rs"),
+        ),
+        (
+            "pki-engine/src/http.rs",
+            include_str!("../../pki-engine/src/http.rs"),
+        ),
+    ];
+
+    /// The action each `authorize(` call in `source`, before its tests, passes
+    /// as a literal: the call's first string argument that is not a path. A
+    /// call that passes it in a variable is skipped.
+    fn actions_asked_in(source: &str) -> Vec<&str> {
+        let code = source.split("#[cfg(test)]").next().unwrap_or_default();
+        code.split("authorize(")
+            .skip(1)
+            .filter_map(|call| {
+                let mut depth = 0;
+                let args_end = call.find(|c: char| {
+                    match c {
+                        '(' => depth += 1,
+                        ')' if depth == 0 => return true,
+                        ')' => depth -= 1,
+                        _ => {}
+                    }
+                    false
+                })?;
+                call[..args_end]
+                    .split('"')
+                    .skip(1)
+                    .step_by(2)
+                    .find(|literal| !literal.contains('/'))
+            })
+            .collect()
+    }
+
+    /// An action this engine does not know is refused whatever the caller's
+    /// policies, so a route asking for one is refused for everyone. Secret
+    /// rollback asked for `rollback`, and was.
+    #[test]
+    fn every_action_the_services_ask_for_is_known() {
+        for (file, source) in CALLERS {
+            let actions = actions_asked_in(source);
+            // A scan that finds nothing checks nothing.
+            assert!(!actions.is_empty(), "{file}: no authorize call found");
+            for action in actions {
+                assert!(
+                    Capability::from_action(action).is_some(),
+                    "{file} asks for {action:?}, which no policy can grant"
+                );
+            }
+        }
+    }
+
+    /// A rollback writes a new current version of the secret: write on the
+    /// secret's data lets it through, read alone does not. secret-engine's
+    /// test pins the resource it names.
+    #[test]
+    fn write_on_a_secret_lets_its_rollback_through() {
+        let source = CALLERS[0].1;
+        let handler = source.find("fn rollback_secret(").expect("the handler");
+        let action = actions_asked_in(&source[handler..])[0];
+        let compiled = make_compiled(vec![
+            (
+                "writer",
+                vec![rule(&["secret/data/**"], &[Capability::Write])],
+            ),
+            (
+                "reader",
+                vec![rule(&["secret/data/**"], &[Capability::Read])],
+            ),
+        ]);
+        let ask = |policy: &str| {
+            let policies = [policy.to_string()];
+            evaluate(&compiled, T, &policies, action, "secret/data/app/db")
+        };
+        assert_eq!(ask("writer"), PolicyDecision::Allow, "{action}");
+        assert!(
+            matches!(ask("reader"), PolicyDecision::Deny { .. }),
+            "{action}"
+        );
+    }
 }
