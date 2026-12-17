@@ -71,9 +71,10 @@
 --     retry it.
 --   - A statement inserting many policies takes one advisory lock per row,
 --     held to the end of the transaction. Some 20 000 in one transaction
---     exhaust the lock table at the default max_locks_per_transaction. No
---     product path does this; a migration that bulk-loads policies must
---     batch.
+--     exhaust the shared lock table (max_locks_per_transaction x
+--     max_connections slots, at the defaults). While it is full, lock
+--     requests fail in every session on the cluster, not only the bulk
+--     load's. No product path does this; batch any bulk load of policies.
 --
 --   The backfill scans the outbox, which is never pruned, once. It runs
 --   after the CREATE TRIGGER, whose lock on shared.policies is held until

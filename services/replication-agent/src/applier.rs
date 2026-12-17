@@ -1958,6 +1958,46 @@ mod tests {
         );
     }
 
+    /// A local delete of a peer's write stamped in our future (the peer's
+    /// clock runs ahead) is timed after that write, so the peer's
+    /// `DELETE ... WHERE updated_at <= D` removes it there too, rather than
+    /// keep it live where it was deleted here.
+    #[tokio::test]
+    async fn a_local_delete_follows_a_peers_write_from_its_future() {
+        use chrono::SubsecRound as _;
+        let Some(pool) = db().await else { return };
+        let t = policy_tenant(&pool).await;
+        let ahead = (chrono::Utc::now() + chrono::Duration::hours(1)).trunc_subsecs(6);
+        apply_event(&pool, &policy_update(t, "p", ahead), "lww", "here")
+            .await
+            .unwrap();
+        local_policy_write(
+            &pool,
+            t,
+            "DELETE FROM shared.policies WHERE tenant_id = $1 AND name = $2",
+            "p",
+        )
+        .await;
+
+        let mut scope = pool.begin_cross_tenant("test: read").await.unwrap();
+        let sent: chrono::DateTime<chrono::Utc> = sqlx::query_scalar(
+            "SELECT (payload->>'deleted_at')::timestamptz FROM system.replication_events
+             WHERE event_type = 'policy_delete' AND payload->>'tenant_id' = $1::text",
+        )
+        .bind(t)
+        .fetch_one(scope.conn())
+        .await
+        .unwrap();
+        scope.commit().await.unwrap();
+        let after = ahead + chrono::Duration::microseconds(1);
+        assert_eq!(
+            sent, after,
+            "the delete was timed before the write it removed"
+        );
+        let (row, tomb, _) = policy_state(&pool, t, "p").await;
+        assert_eq!((row, tomb), (None, Some(after)));
+    }
+
     /// A peer's delete leaves a tombstone even before its policy arrives,
     /// and keeps the later of two deletes. It loses to a newer local write,
     /// and leaves no tombstone beside it; a tie goes to the delete.
