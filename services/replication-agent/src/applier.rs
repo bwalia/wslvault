@@ -291,18 +291,23 @@ async fn apply_secret_upsert(
 
     // The local row, locked until the event is applied, so a local write
     // cannot land between the decision and the write and be overwritten.
+    // Last, whether its current version was announced with an id (056).
     type LocalRow = (
         chrono::DateTime<chrono::Utc>,
         serde_json::Value,
         Option<String>,
         i32,
         i32,
+        Option<bool>,
     );
     let local_meta: Option<LocalRow> = sqlx::query_as(
         r#"
-            SELECT updated_at, vector_clock, origin_region, current_version, max_versions
-            FROM shared.secrets
-            WHERE tenant_id = $1::uuid AND path = $2
+            SELECT s.updated_at, s.vector_clock, s.origin_region, s.current_version,
+                   s.max_versions,
+                   (SELECT v.id_shared FROM shared.secret_versions v
+                    WHERE v.secret_id = s.id AND v.version = s.current_version)
+            FROM shared.secrets s
+            WHERE s.tenant_id = $1::uuid AND s.path = $2
             FOR NO KEY UPDATE
             "#,
     )
@@ -318,10 +323,18 @@ async fn apply_secret_upsert(
     // new one.
     let max_versions = local_meta.as_ref().map_or(10, |m| m.4);
 
-    if let Some((local_ts, local_vc_json, origin, _, _)) = local_meta {
+    if let Some((local_ts, local_vc_json, origin, _, _, current_shared)) = local_meta {
         // This very write, delivered again (a re-delivered page or a parked
         // retry). Every apply adds a version, so applying it twice would too.
-        if local_ts == remote_updated_at && origin.as_deref() == Some(&event.source_region) {
+        // A local write leaves origin_region as the last peer write set it,
+        // so a time and origin that match can also be the peer's next write,
+        // made in the same microsecond as one here. A current version with a
+        // shared id is not this write: the applier gives it this write's id,
+        // checked below, and a local write its own.
+        if local_ts == remote_updated_at
+            && origin.as_deref() == Some(&event.source_region)
+            && current_shared != Some(true)
+        {
             debug!(path, "secret_upsert already applied");
             return Ok(());
         }
@@ -2883,10 +2896,12 @@ mod tests {
             )
         );
 
-        // A rollback or a confirmed rotation sets none (null), nor does a
-        // peer that predates 048 (absent): the labels stay.
-        apply(write(now + secs(1), Some(serde_json::Value::Null))).await;
-        apply(write(now + secs(2), None)).await;
+        // A write that sets none (KV v2, a rollback) carries an empty map, a
+        // confirmed rotation null, a peer that predates 048 nothing: the
+        // labels stay.
+        apply(write(now + secs(1), Some(serde_json::json!({})))).await;
+        apply(write(now + secs(2), Some(serde_json::Value::Null))).await;
+        apply(write(now + secs(3), None)).await;
         assert_eq!(
             held().await.unwrap(),
             ("PROD".into(), tags.clone(), labelled, serde_json::json!({}))
@@ -2895,7 +2910,7 @@ mod tests {
         // A write that sets only the environment keeps the tags, and merges
         // into the custom metadata, as at the origin.
         let env_only = serde_json::json!({ "environment": "TEST" });
-        apply(write(now + secs(3), Some(env_only.clone()))).await;
+        apply(write(now + secs(4), Some(env_only.clone()))).await;
         assert_eq!(
             held().await.unwrap(),
             (
@@ -3587,6 +3602,83 @@ mod tests {
             (theirs_held.id, theirs_held.id_shared),
             (theirs, Some(true))
         );
+    }
+
+    /// A local write leaves origin_region as the peer's last write set it. A
+    /// peer's next write, stamped the same microsecond as one here (both
+    /// clocks behind the row, so both took its time plus 1 µs), matched that
+    /// by time and origin and was dropped as delivered again, uncounted: each
+    /// region kept its own value. It goes to the tie-break now, with or
+    /// without a version id, and a write delivered again is still skipped.
+    #[tokio::test]
+    async fn a_peers_write_in_the_same_microsecond_as_ours_is_not_a_redelivery() {
+        use chrono::SubsecRound as _;
+        let Some(pool) = db().await else { return };
+        let tenant = versions_tenant(&pool).await;
+        let path = "app/tie";
+        let id = || Some(serde_json::json!(uuid::Uuid::now_v7()));
+
+        // The peer's first write, from a clock ahead of this region's.
+        let t0 = (chrono::Utc::now() + chrono::Duration::hours(1)).trunc_subsecs(6);
+        let first = peer_write(tenant, path, "p0", id(), t0);
+        apply_event(&pool, &first, "lww", "here").await.unwrap();
+
+        // Each round: a write here, then the peer's, at the same time. "here"
+        // sorts before "peer", so the tie goes to the peer's.
+        for (i, id) in [id(), None].into_iter().enumerate() {
+            local_write(&pool, tenant, path, &format!("mine{i}")).await;
+            let mut scope = pool.begin_cross_tenant("test: read").await.unwrap();
+            let tie: chrono::DateTime<chrono::Utc> = sqlx::query_scalar(
+                "SELECT updated_at FROM shared.secrets WHERE tenant_id = $1 AND path = $2",
+            )
+            .bind(tenant)
+            .bind(path)
+            .fetch_one(scope.conn())
+            .await
+            .unwrap();
+            scope.commit().await.unwrap();
+            let after = chrono::Duration::microseconds(i as i64 + 1);
+            assert_eq!(tie, t0 + after, "the local write took the row's time");
+
+            let theirs = peer_write(tenant, path, &format!("p{}", i + 1), id, tie);
+            apply_event(&pool, &theirs, "lww", "here").await.unwrap();
+            // Delivered again, it adds nothing: by its id, or, without one,
+            // by its time and origin.
+            apply_event(&pool, &theirs, "lww", "here").await.unwrap();
+        }
+        let held = versions_held(&pool, tenant, path).await;
+        let values: Vec<_> = held.iter().map(|v| v.ciphertext.as_str()).collect();
+        assert_eq!(values, ["p0", "mine0", "p1", "mine1", "p2"]);
+    }
+
+    /// An agent that predates 056 applied a peer's write that names a
+    /// version id under an id of its own, marked neither way (NULL). Delivered
+    /// again, after the upgrade, its id matches nothing here, so only its time
+    /// and origin say it is applied already.
+    #[tokio::test]
+    async fn a_write_an_old_agent_applied_is_not_applied_again() {
+        let Some(pool) = db().await else { return };
+        let tenant = versions_tenant(&pool).await;
+        let path = "app/old-agent";
+        local_write(&pool, tenant, path, "mine").await;
+        let at = chrono::Utc::now() + chrono::Duration::hours(1);
+        let id = Some(serde_json::json!(uuid::Uuid::now_v7()));
+        let theirs = peer_write(tenant, path, "p", id, at);
+        apply_event(&pool, &theirs, "lww", "here").await.unwrap();
+        on_secret(
+            &pool,
+            tenant,
+            path,
+            "UPDATE shared.secret_versions v SET id = gen_random_uuid() FROM shared.secrets s
+             WHERE s.id = v.secret_id AND s.tenant_id = $1 AND s.path = $2 AND v.version = 2",
+        )
+        .await;
+        as_legacy(&pool, tenant, path, &[2]).await;
+
+        apply_event(&pool, &theirs, "lww", "here").await.unwrap();
+        let held = versions_held(&pool, tenant, path).await;
+        let values: Vec<_> = held.iter().map(|v| v.ciphertext.as_str()).collect();
+        assert_eq!(values, ["mine", "p"]);
     }
 
     /// A peer's erasure erases the tenant here, without announcing it again,

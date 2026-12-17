@@ -96,10 +96,11 @@ The script checks the invariants that fail silently when broken:
 - the chart's vendored SQL still matches `storage/postgres/init/`
 - no region renders placeholder key material
 - every region renders and lints, and pins the same images
+- every workload with a database carries its region's `REGION_ID`
 
-`.github/workflows/gitops-validate.yml` runs the same script on PRs, but GitHub
-Actions is currently disabled on this repository. Run it locally until the
-workflows are re-enabled.
+`.github/workflows/gitops-validate.yml` runs the same script on PRs, but that
+workflow is disabled on GitHub (since 2026-10-25; CI itself runs). Run it
+locally until it is re-enabled.
 
 ## Adding a region
 

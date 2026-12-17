@@ -123,8 +123,8 @@ impl PgSecretBackend {
     /// time (to carry new labels, say) would change nothing there.
     ///
     /// `custom_metadata` is the write's own, which sets the secret's labels
-    /// (048): peers apply it as this write did. None from a rollback or a
-    /// confirmed rotation, which set no labels, so peers keep theirs. Not the
+    /// (048): peers apply it as this write did. None from a confirmed
+    /// rotation, which sets no labels, so peers keep theirs. Not the
     /// row's labels: a write that sets none would carry this region's over
     /// the ones a peer was given.
     async fn announce_current(
@@ -512,23 +512,38 @@ impl SecretStoreBackend for PgSecretBackend {
         Ok(out)
     }
 
-    async fn rollback(
+    /// `current_version` is the write pointer a write's CAS is checked
+    /// against, which names a soft-deleted current version too.
+    async fn rollback_source(
         &self,
         tenant_id: &str,
         path: &str,
         target_version: u32,
-        rolled_back_by: &str,
-    ) -> Result<u32, VaultError> {
+    ) -> Result<(VersionEntry, u32), VaultError> {
         let tid = Self::parse_tenant_id(tenant_id)?;
         let mut scope = self.pool.begin_tenant(&tid).await?;
-        let out =
-            secret_store::rollback_secret(scope.conn(), &tid, path, target_version, rolled_back_by)
-                .await?;
-        // A rollback writes the old value as a new version: so do peers.
-        self.announce_current(scope.conn(), &tid, path, None)
-            .await?;
+        let meta = secret_store::get_secret_metadata(scope.conn(), &tid, path).await?;
+        let sv = secret_store::get_secret_version(scope.conn(), &meta.id, target_version).await?;
         scope.commit().await?;
-        Ok(out)
+        // A deleted version stays deleted until it is written again on
+        // purpose. A candidate is not a version of the secret yet, and an
+        // expired one's value is discarded by the next write.
+        if sv.deleted_at.is_some() || sv.status == VersionStatus::Pending {
+            return Err(VaultError::SecretNotFound {
+                path: path.to_string(),
+                version: Some(target_version),
+            });
+        }
+        let entry = VersionEntry {
+            version: sv.version,
+            ciphertext: sv.ciphertext,
+            dek_id: sv.dek_id,
+            created_at: sv.created_at,
+            deleted_at: sv.deleted_at,
+            destroyed: sv.destroyed,
+            custom_metadata: sv.custom_metadata,
+        };
+        Ok((entry, meta.current_version))
     }
 
     async fn list_versions(
@@ -756,7 +771,7 @@ mod tests {
     }
 
     /// A write's event carries the custom metadata that set its labels (048);
-    /// a rollback's carries none, since it sets none.
+    /// one that sets none (KV v2, a rollback) carries an empty map.
     #[tokio::test]
     async fn a_writes_labels_travel_in_its_event() {
         let Some((pool, tenant)) = db_tenant().await else {
@@ -781,7 +796,15 @@ mod tests {
             .await
             .unwrap();
         backend
-            .rollback(&tid, "app/labels", 1, "test")
+            .put(
+                &tid,
+                "app/labels",
+                "ct".into(),
+                "dek".into(),
+                None,
+                HashMap::new(),
+                None,
+            )
             .await
             .unwrap();
 
@@ -794,11 +817,11 @@ mod tests {
         .fetch_all(pool.inner())
         .await
         .unwrap();
-        assert_eq!(sent, vec![serde_json::json!(meta), serde_json::Value::Null]);
+        assert_eq!(sent, vec![serde_json::json!(meta), serde_json::json!({})]);
     }
 
-    /// Peers learn each version's id when it becomes current, from a write, a
-    /// rollback or a confirmed rotation, and each only once. Deletes and
+    /// Peers learn each version's id when it becomes current, from a write or
+    /// a confirmed rotation, and each only once. Deletes and
     /// destroys name versions by id, number and the hash of the ciphertext
     /// they had before a destroy wiped it.
     #[tokio::test]
@@ -823,7 +846,19 @@ mod tests {
                 .await
                 .unwrap();
         }
-        backend.rollback(&tid, path, 1, "test").await.unwrap();
+        // v3 holds v1's ciphertext again, as the SQL rollback copied it.
+        backend
+            .put(
+                &tid,
+                path,
+                "c1".into(),
+                "dek".into(),
+                None,
+                HashMap::new(),
+                None,
+            )
+            .await
+            .unwrap();
         let (rotation, _) = backend
             .initiate_rotation(&tid, path, "c4".into(), "dek".into(), "test", None, None)
             .await
@@ -887,7 +922,7 @@ mod tests {
         scope.commit().await.unwrap();
 
         // By id, and by its hash where its ciphertext is its own, legacy or
-        // not: v3 is v1's rollback copy, so neither carries one.
+        // not: v3 is v1's copy, so neither carries one.
         let c2 = "9c0abe51c6e6655d81de2d044d4fb194931f058c0426c67c7285d8f5657ed64a";
         let c4 = "0012a3fa000c5dc26ee658c3c58e12cecd58d6455cec3d5621f0c787675b38aa";
         let named = |v: &[usize]| {

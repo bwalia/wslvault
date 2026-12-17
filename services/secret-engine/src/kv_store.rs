@@ -131,14 +131,17 @@ pub trait SecretStoreBackend: Send + Sync + std::fmt::Debug {
         confirmed_by: &str,
     ) -> Result<(u32, u32, chrono::DateTime<chrono::Utc>), VaultError>;
 
-    /// Rollback to a previous version (power_admin only). Returns the new version number.
-    async fn rollback(
+    /// What a rollback to `target_version` writes again, read in one scope:
+    /// that version, and the current version a write's CAS names, so a write
+    /// landing before the rollback's is not silently replaced. A destroyed
+    /// version is `VersionDestroyed`, as a read of it; a soft-deleted one, or
+    /// a rotation's candidate, is `SecretNotFound`.
+    async fn rollback_source(
         &self,
         tenant_id: &str,
         path: &str,
         target_version: u32,
-        rolled_back_by: &str,
-    ) -> Result<u32, VaultError>;
+    ) -> Result<(VersionEntry, u32), VaultError>;
 
     /// List all version metadata for a secret path (no ciphertext).
     async fn list_versions(
@@ -685,13 +688,12 @@ impl SecretStoreBackend for KvStore {
         })
     }
 
-    async fn rollback(
+    async fn rollback_source(
         &self,
         _tenant_id: &str,
         _path: &str,
         _target_version: u32,
-        _rolled_back_by: &str,
-    ) -> Result<u32, VaultError> {
+    ) -> Result<(VersionEntry, u32), VaultError> {
         Err(VaultError::UnsupportedOperation {
             engine_type: "kv_memory".into(),
             operation: "rollback".into(),

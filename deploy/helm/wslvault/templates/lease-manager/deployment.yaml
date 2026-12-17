@@ -72,6 +72,10 @@ spec:
                   name: {{ include "wslvault.dbCredentialsSecretName" . }}
                   key: {{ include "wslvault.dbAppPasswordSecretKey" . }}
                   optional: false
+            # Origin region of any replication event this service's writes
+            # emit; unset, they say 'default' or 'unknown'.
+            - name: REGION_ID
+              value: {{ include "wslvault.regionId" $ | quote }}
             - name: DATABASE_URL
               value: {{ printf "postgresql://%s:$(DB_PASSWORD)@%s:%s/%s"
                           (include "wslvault.dbAppUser" .)

@@ -455,7 +455,7 @@ fn crypto_failed(e: CryptoError) -> IssueError {
 ///
 /// A deleted tenant gets no token from any login method, under either scheme,
 /// whenever tenants live in a database (`DATABASE_URL`). API keys are already
-/// filtered at lookup; Kubernetes, LDAP, OIDC, device flow, mTLS and the cloud
+/// filtered at lookup; Kubernetes, LDAP, OIDC, device flow and the cloud
 /// logins hold their tenant in configuration, so this is the one place they
 /// all pass through.
 pub async fn issue(
