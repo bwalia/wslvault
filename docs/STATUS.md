@@ -46,7 +46,7 @@
 ## 1. Where you actually are
 
 You have built a lot. The auth surface is broader than most Vault clones ever get (LDAP,
-Kubernetes, AWS IAM, Azure workload identity, OIDC, mTLS, OAuth device flow, SCIM), the
+Kubernetes, AWS IAM, Azure workload identity, OIDC, OAuth device flow, SCIM), the
 multi-region replication engine has real conflict resolution, the MCP server is spec-compliant,
 and the four SDKs plus CLI plus UI are genuine working code rather than scaffolding. The
 envelope-encryption hierarchy (Root KEK → Tenant KEK → DEK) is correctly implemented and tested.
