@@ -107,9 +107,9 @@ identityService:
 cryptoService:
   replicaCount: 1
 
-# No peers, so nothing replicates. The agent still runs: its leader is the only
-# pruner of the replication outbox (057), which every secret, key and tenant
-# write appends to. Without it the outbox grows forever.
+# No peers, so nothing replicates. The agent still runs: from v1.0.66 its leader
+# is the only pruner of the replication outbox (057), which every secret, key
+# and tenant write appends to. Without it the outbox grows forever.
 replicationAgent:
   enabled: true
   replicaCount: 1
