@@ -246,8 +246,9 @@ postgresql:
 ```
 
 Note this is a **rebuild, not a migration**: PostgreSQL uses `local-path`, so
-the data stays on the old node. Let region A replicate the content back into
-the rebuilt region B, or dump and restore before switching.
+the data stays on the old node. Dump and restore before switching: replaying
+region A's outbox does not rebuild region B. It holds only A's own writes, and
+only those of the last 14 days (056).
 
 ### 5.1 DNS
 

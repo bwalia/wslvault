@@ -226,7 +226,8 @@ async fn poll_peer(
             reason,
             "halted replication from this peer. To replay its outbox, delete its rows in \
              system.replication_parked, then set sequence to 0, and cursor_txid, cursor_seq, \
-             cursor_event_id and halted_reason to NULL, in its row of system.region_sequences"
+             cursor_event_id and halted_reason to NULL, in its row of system.region_sequences; \
+             unless the reason says its outbox was pruned: then follow the reason"
         );
         return Ok(0);
     }

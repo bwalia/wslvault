@@ -61,6 +61,28 @@ lazy_static::lazy_static! {
         &["peer_region"]
     ).expect("valid metric definition");
 
+    /// Per peer that has read from here: how old the next event it has to
+    /// read is, 0 when it has read all it can be served. The outbox stops
+    /// keeping events for a peer whose position has not moved for 14 days
+    /// (056); alert well before then.
+    pub static ref PEER_UNREAD_SECONDS: GaugeVec = GaugeVec::new(
+        Opts::new(
+            "vault_replication_peer_unread_seconds",
+            "Age of the next outbox event a peer has to read, 0 when it is caught up"
+        ),
+        &["peer_region"]
+    ).expect("valid metric definition");
+
+    /// 1 for a peer whose position the outbox has been pruned past: it is
+    /// refused, and halts, until an operator resets its cursor.
+    pub static ref PEER_PRUNED_PAST: GaugeVec = GaugeVec::new(
+        Opts::new(
+            "vault_replication_peer_pruned_past",
+            "1 when the outbox has been pruned past a peer's position"
+        ),
+        &["peer_region"]
+    ).expect("valid metric definition");
+
     /// How long the oldest committed outbox event has been held back from
     /// peers by an older transaction still running in this Postgres cluster.
     /// Peers see such a hold as "caught up", so this is where it shows.
@@ -76,7 +98,7 @@ lazy_static::lazy_static! {
 /// twice) are logged rather than panicking the service, so a metrics setup
 /// mistake never brings down the data path.
 pub fn register_metrics() {
-    let collectors: [(&str, Box<dyn prometheus::core::Collector>); 8] = [
+    let collectors: [(&str, Box<dyn prometheus::core::Collector>); 10] = [
         (
             "vault_replication_lag_ms",
             Box::new(REPLICATION_LAG_MS.clone()),
@@ -106,6 +128,14 @@ pub fn register_metrics() {
             Box::new(OUTBOX_HELD_SECONDS.clone()),
         ),
         ("vault_replication_peer_held", Box::new(PEER_HELD.clone())),
+        (
+            "vault_replication_peer_unread_seconds",
+            Box::new(PEER_UNREAD_SECONDS.clone()),
+        ),
+        (
+            "vault_replication_peer_pruned_past",
+            Box::new(PEER_PRUNED_PAST.clone()),
+        ),
     ];
     for (name, collector) in collectors {
         if let Err(e) = REGISTRY.register(collector) {
@@ -162,6 +192,10 @@ mod tests {
         PEER_HALTED.with_label_values(&["region-b"]).set(0.0);
         PEER_HELD.with_label_values(&["region-b"]).set(0.0);
         OUTBOX_HELD_SECONDS.set(3.0);
+        PEER_UNREAD_SECONDS
+            .with_label_values(&["region-b"])
+            .set(0.0);
+        PEER_PRUNED_PAST.with_label_values(&["region-b"]).set(0.0);
 
         let mut buf = Vec::new();
         TextEncoder::new()
@@ -178,6 +212,8 @@ mod tests {
             "vault_replication_peer_halted",
             "vault_replication_outbox_held_seconds",
             "vault_replication_peer_held",
+            "vault_replication_peer_unread_seconds",
+            "vault_replication_peer_pruned_past",
         ] {
             assert!(out.contains(name), "{name} missing from /metrics output");
         }
