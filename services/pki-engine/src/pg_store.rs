@@ -223,11 +223,20 @@ impl PkiStore for PgPkiStore {
 
         match row {
             Some(r) => {
-                let key_type_str: String = r.get("key_type");
-                let key_type: KeyType = key_type_str.parse().unwrap_or_default();
-                let key_usages_json: serde_json::Value = r.get("key_usages");
-                let key_usages: Vec<KeyUsage> =
-                    serde_json::from_value(key_usages_json).unwrap_or_default();
+                // A row this version cannot read fails the request rather
+                // than turning into a role with other limits: an empty
+                // key_usages would mean certificates good for any usage.
+                let unreadable = |column: &str, e: String| {
+                    PkiError::Vault(wslvault_core::VaultError::Internal {
+                        reason: format!("role '{name}': unreadable {column}: {e}"),
+                    })
+                };
+                let key_type: KeyType = r
+                    .get::<String, _>("key_type")
+                    .parse()
+                    .map_err(|e| unreadable("key_type", e))?;
+                let key_usages: Vec<KeyUsage> = serde_json::from_value(r.get("key_usages"))
+                    .map_err(|e| unreadable("key_usages", e.to_string()))?;
                 let created_at: DateTime<Utc> = r.get("created_at");
                 let updated_at: DateTime<Utc> = r.get("updated_at");
 
@@ -280,7 +289,6 @@ impl PkiStore for PgPkiStore {
             INSERT INTO pki.pki_certs (
                 id, tenant_id, role_name, serial, common_name, not_after, revoked_at, created_at
             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-            ON CONFLICT (tenant_id, serial) DO NOTHING
             "#,
         )
         .bind(cert_id)
@@ -394,5 +402,89 @@ impl PkiStore for PgPkiStore {
                 created_at: r.get("created_at"),
             })
             .collect())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests: run against Postgres, skipped when DATABASE_URL is unset. Each test
+// makes its own tenant, in a cross-tenant scope so that it also runs as the
+// RLS-bound app role. The pki tables have no RLS; the app role needs INSERT
+// on them, which no migration grants it yet.
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::tests::issued;
+    use wslvault_storage::tenant_scope::ScopedTx;
+
+    async fn store_and_tenant() -> Option<(PgPkiStore, String)> {
+        let url = std::env::var("DATABASE_URL").ok()?;
+        let pool = sqlx::PgPool::connect(&url)
+            .await
+            .expect("DATABASE_URL is set but the database is unreachable");
+        let tenant = Uuid::now_v7();
+        let mut scope = ScopedTx::cross_tenant(&pool, "test").await.unwrap();
+        sqlx::query(
+            "INSERT INTO system.tenants (id, slug, display_name, tier, root_key_id)
+             VALUES ($1, $2, 'pki store test', 'shared', 'test')",
+        )
+        .bind(tenant)
+        .bind(format!("pki-store-{tenant}"))
+        .execute(scope.conn())
+        .await
+        .unwrap();
+        scope.commit().await.unwrap();
+        Some((PgPkiStore::new(DbPool::from_pool(pool)), tenant.to_string()))
+    }
+
+    /// A serial the tenant already has is refused, not skipped: the second
+    /// certificate would otherwise be returned without a record to revoke.
+    #[tokio::test]
+    async fn a_duplicate_serial_is_refused() {
+        let Some((store, tenant)) = store_and_tenant().await else {
+            return;
+        };
+        store.record_cert(issued(&tenant, "00aa")).await.unwrap();
+        assert!(store.record_cert(issued(&tenant, "00aa")).await.is_err());
+    }
+
+    /// A stored RSA role still loads; it can sign RSA CSRs but not issue. A
+    /// role whose key_usages this version cannot read fails instead of
+    /// loading with none, which would mean certificates good for any usage.
+    #[tokio::test]
+    async fn stored_roles_load_or_fail_closed() {
+        let Some((store, tenant)) = store_and_tenant().await else {
+            return;
+        };
+        for (name, key_type, key_usages) in [
+            ("legacy-rsa", "rsa-2048", r#"["server_auth"]"#),
+            ("from-later", "ecdsa-p256", r#"["server_auth", "any"]"#),
+        ] {
+            sqlx::query(
+                "INSERT INTO pki.pki_roles (tenant_id, name, key_type, key_usages)
+                 VALUES ($1, $2, $3, $4::jsonb)",
+            )
+            .bind(Uuid::parse_str(&tenant).unwrap())
+            .bind(name)
+            .bind(key_type)
+            .bind(key_usages)
+            .execute(store.pool())
+            .await
+            .unwrap();
+        }
+
+        let rsa = store.get_role(&tenant, "legacy-rsa").await.unwrap();
+        assert_eq!(rsa.key_type, KeyType::Rsa2048);
+        assert_eq!(rsa.key_usages, vec![KeyUsage::ServerAuth]);
+
+        let unreadable = store.get_role(&tenant, "from-later").await;
+        assert!(
+            matches!(
+                unreadable,
+                Err(PkiError::Vault(wslvault_core::VaultError::Internal { .. }))
+            ),
+            "{unreadable:?}"
+        );
     }
 }
