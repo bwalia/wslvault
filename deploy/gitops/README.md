@@ -1,7 +1,7 @@
 # deploy/gitops: region configuration for the wslvault mesh
 
 This directory holds the **per-region Helm values** for the two production
-regions, plus validation for them. The regions are deployed by
+regions and for the INT environment, plus validation for them. The regions are deployed by
 **Ring Promoter**, not by Argo CD. See
 [`deploy/ring-promoter/README.md`](../ring-promoter/README.md) for the release
 pipeline.
@@ -11,6 +11,8 @@ deploy/gitops/
 ├── regions/
 │   ├── region-a.values.yaml  k3s1 / ns wslvault    (Ring Promoter ring int)
 │   └── region-b.values.yaml  k3s1 / ns wslvault-b  (Ring Promoter ring test)
+├── environments/
+│   └── int.values.yaml       k3s1 / ns wslvault-int (INT, see below)
 ├── applicationset.yaml       Argo CD manifests: NOT applied, see below
 ├── appproject.yaml           〃
 └── bootstrap/root-app.yaml   〃
@@ -61,6 +63,7 @@ Check what is running:
 export KUBECONFIG=~/.kube/k3s1.yaml
 helm -n wslvault   list
 helm -n wslvault-b list
+helm -n wslvault-int list
 kubectl -n wslvault get deploy \
   -o 'custom-columns=NAME:.metadata.name,IMAGE:.spec.template.spec.containers[0].image'
 ```
@@ -101,6 +104,45 @@ The script checks the invariants that fail silently when broken:
 `.github/workflows/gitops-validate.yml` runs the same script on PRs, but that
 workflow is disabled on GitHub (since 2026-10-25; CI itself runs). Run it
 locally until it is re-enabled.
+
+## INT
+
+INT (`environments/int.values.yaml`, namespace `wslvault-int`) is where a
+release is meant to run before either production region. It is **not** Ring
+Promoter's `int` ring: seeding that ring deploys production region-a. INT will
+be served at https://int-vault.workstation.co.uk once its edge proxy route and
+DNS record exist; neither does yet. It is a single region with its own PostgreSQL, its own
+keys and no peers: nothing replicates between INT and production, and INT's
+keys cannot decrypt production data. That is why it lives outside `regions/`:
+the roster, shared-Secret and image checks apply to the production mesh only.
+Every check on rendered manifests covers it.
+
+Its Secrets (`wslvault-mesh-keys`, `wslvault-db-auth`) are created by hand in
+`wslvault-int`, never in Git; the values file lists their keys. Generate
+fresh ones and never copy production's.
+
+Ring Promoter does not deploy INT yet. Until it does, deploy a tag the way the
+Ring Promoter Job does, from a checkout of that tag:
+
+```bash
+export KUBECONFIG=~/.kube/k3s1.yaml
+ver=v1.0.N
+helm upgrade --install wslvault ./deploy/helm/wslvault -n wslvault-int \
+  -f deploy/gitops/environments/int.values.yaml \
+  --set global.imageTag=$ver --set ui.image.tag=$ver \
+  --set identityService.image.tag=$ver --set regionHealth.image.tag=$ver \
+  --set secretEngine.image.tag=$ver --set policyEngine.image.tag=$ver \
+  --set transitEngine.image.tag=$ver --set auditService.image.tag=$ver \
+  --set pkiEngine.image.tag=$ver --set mcpServer.image.tag=$ver \
+  --set cryptoService.image.tag=$ver --set replicationAgent.image.tag=$ver \
+  --wait --timeout 15m
+```
+
+A tag cut before this file existed has no `environments/` directory. Use
+`main`'s copy instead:
+`git show origin/main:deploy/gitops/environments/int.values.yaml > /tmp/int.values.yaml`
+and pass `-f /tmp/int.values.yaml`. It renders against every chart from
+v1.0.34 on.
 
 ## Adding a region
 

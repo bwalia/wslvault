@@ -16,7 +16,7 @@ The marketing site at **https://www.wslvault.org/** is a separate RP app
 |------|------------|
 | [`wslvault.yaml`](wslvault.yaml) | HA vault app (`deployer: k8sjob`) |
 | [`wslvault-www.yaml`](wslvault-www.yaml) | Marketing site app (`deployer: github`) |
-| [`rbac.yaml`](rbac.yaml) | RoleBindings for `ring-deploy-job` in both HA namespaces |
+| [`rbac.yaml`](rbac.yaml) | RoleBindings for `ring-deploy-job` in both HA namespaces and INT (`wslvault-int`) |
 
 ## One-time bootstrap on k3s1
 
