@@ -286,6 +286,9 @@ impl OidcManager {
         let mut validation = Validation::new(algorithm);
         validation.set_issuer(&[&config.issuer]);
         validation.set_audience(&[&config.client_id]);
+        // jsonwebtoken checks `iss` and `aud` only when it can read them: a
+        // token with `aud: 123` would skip the audience check.
+        validation.set_required_spec_claims(&["exp", "iss", "aud"]);
         validation.validate_exp = true;
         validation.leeway = 0;
 
@@ -538,5 +541,75 @@ impl OidcManager {
         }
 
         Ok((tenant_id, policies))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// An ID token whose `aud` is neither a string nor a list of strings is
+    /// refused: jsonwebtoken cannot read it, and would otherwise skip the
+    /// audience check. The device flow validates its ID tokens here too.
+    #[tokio::test]
+    async fn an_unreadable_audience_is_refused() {
+        use axum::{routing::get, Json, Router};
+        use base64::Engine as _;
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).unwrap();
+        let public = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let x = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(public.public_key());
+        let jwks = json!({"keys": [{
+            "kty": "OKP", "crv": "Ed25519", "x": x, "kid": "k1", "alg": "EdDSA",
+        }]});
+        let idp = Router::new().route(
+            "/jwks",
+            get(move || {
+                let jwks = jwks.clone();
+                async move { Json(jwks) }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, idp).await });
+
+        let provider = OidcProviderConfig {
+            issuer: "https://idp.test".into(),
+            client_id: "wslvault".into(),
+            client_secret: None,
+            jwks_uri: Some(format!("{base}/jwks")),
+            claims_mapping: ClaimsMapping {
+                tenant_id_claim: None,
+                policies_claim: None,
+                default_policies: None,
+            },
+        };
+        let mgr = OidcManager::new(HashMap::from([("corp".to_string(), provider)]));
+        let mint = |aud: serde_json::Value| {
+            let now = chrono::Utc::now().timestamp();
+            let mut header = jsonwebtoken::Header::new(Algorithm::EdDSA);
+            header.kid = Some("k1".into());
+            let claims = json!({
+                "iss": "https://idp.test", "aud": aud, "sub": "u1",
+                "iat": now, "exp": now + 300, "tenant_id": "t1",
+            });
+            let key = jsonwebtoken::EncodingKey::from_ed_der(pkcs8.as_ref());
+            jsonwebtoken::encode(&header, &claims, &key).unwrap()
+        };
+
+        let ok = mgr
+            .validate_id_token("corp", &mint(json!("wslvault")))
+            .await;
+        assert_eq!(ok.unwrap().tenant_id, "t1");
+        for aud in [json!(123), json!({ "x": 1 })] {
+            let err = mgr
+                .validate_id_token("corp", &mint(aud.clone()))
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("aud {aud} was accepted"));
+            assert!(matches!(err, OidcError::TokenValidation(_)), "{aud}: {err}");
+        }
     }
 }
