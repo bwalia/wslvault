@@ -1,4 +1,4 @@
--- 057: mark which secret versions share their id with every region.
+-- 056: mark which secret versions share their id with every region.
 --
 -- WHY
 --   Peers name a secret's versions by id in deletes and destroys, because
@@ -17,7 +17,7 @@
 --   by. secret-engine sets it true when it announces the version with its id;
 --   the replication applier sets it true when it gave a replicated version
 --   its origin's id, false when it could not. Anything else stays NULL:
---   every row from before 057, and every row written or replicated by a pod
+--   every row from before 056, and every row written or replicated by a pod
 --   that predates this release. There is deliberately no default, because
 --   such a pod announces no id. Both NULL and false mean legacy.
 --
@@ -41,7 +41,7 @@ ALTER TABLE shared.secret_versions ADD COLUMN IF NOT EXISTS id_shared BOOLEAN;
 
 COMMENT ON COLUMN shared.secret_versions.id_shared IS
     'true: every region holds this version by this id (announced with it, or '
-    'given its origin''s). false or NULL (rows from before 057, or written by '
+    'given its origin''s). false or NULL (rows from before 056, or written by '
     'older pods): the id is this region''s own; peers match the version by '
     'number and ciphertext hash, only where that hash is unique among live '
     'versions.';

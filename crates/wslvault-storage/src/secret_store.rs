@@ -468,8 +468,8 @@ pub async fn destroy_versions(
 ///
 /// Each region numbers a secret's versions on its own, so a number names a
 /// different version in each region once their histories differ. The id does
-/// not: a version announced with its id is held by it everywhere (057
-/// `id_shared`). A legacy version (written before 057, or by a pod or agent
+/// not: a version announced with its id is held by it everywhere (056
+/// `id_shared`). A legacy version (written before 056, or by a pod or agent
 /// that predates it) has an id of its own in each region; see
 /// [`resolve_version_refs`] for when a peer matches it by number and hash.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

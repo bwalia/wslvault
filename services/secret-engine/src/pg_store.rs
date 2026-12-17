@@ -115,8 +115,8 @@ impl PgSecretBackend {
     ///
     /// `version_id` is the version's id, which peers give their copy: deletes
     /// and destroys name versions by it. The version is marked `id_shared`
-    /// (057) here, in the same statement: nothing else sets it, so a version
-    /// written by a pod that predates 057's code, which announces no id,
+    /// (056) here, in the same statement: nothing else sets it, so a version
+    /// written by a pod that predates 056's code, which announces no id,
     /// stays legacy. Only a version that has just become
     /// current is announced, once: a peer that already holds the id takes the
     /// event as delivered again and skips it, so announcing a version a second
@@ -846,7 +846,7 @@ mod tests {
         let ids: Vec<uuid::Uuid> = held.iter().map(|v| v.0).collect();
         assert_eq!(shared(held), [y, y, y, y]);
 
-        // A write by a pod that predates 057's code goes through the SQL
+        // A write by a pod that predates 056's code goes through the SQL
         // function alone and announces no id: its version stays legacy.
         let mut scope = pool.begin_tenant(&t).await.unwrap();
         sqlx::query("SELECT shared.vault_upsert_secret($1, 'app/old-pod', 'kv_v2', 'o1', 'dek')")
@@ -877,7 +877,7 @@ mod tests {
             announced
         );
 
-        // v1 and v2 as rows from before 057: their ids are this region's own.
+        // v1 and v2 as rows from before 056: their ids are this region's own.
         let mut scope = pool.begin_tenant(&t).await.unwrap();
         sqlx::query("UPDATE shared.secret_versions SET id_shared = NULL WHERE id = ANY($1)")
             .bind(&ids[..2])

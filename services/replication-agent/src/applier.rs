@@ -416,7 +416,7 @@ async fn apply_secret_upsert(
     )
     .await?;
 
-    // The version takes its origin's id, and says so (057 id_shared): peers'
+    // The version takes its origin's id, and says so (056 id_shared): peers'
     // deletes name it by that id alone. It is re-keyed in the transaction that
     // inserted it, before any event names it. No foreign key references a
     // version's id and the encryption context ({tenant}:{path}) leaves it out;
@@ -2986,7 +2986,7 @@ mod tests {
         .await;
     }
 
-    /// Mark versions as rows from before 057, whose ids are this region's own.
+    /// Mark versions as rows from before 056, whose ids are this region's own.
     async fn as_legacy(pool: &DbPool, tenant: uuid::Uuid, path: &str, versions: &[i32]) {
         let mut scope = pool.begin_cross_tenant("test: legacy").await.unwrap();
         sqlx::query(
@@ -3204,7 +3204,7 @@ mod tests {
             )
         };
         // v1 ours. v2 a peer's that arrived without its id. v3 ours from
-        // before 057, and v4 the peer's with the same ciphertext (its
+        // before 056, and v4 the peer's with the same ciphertext (its
         // rollback to it, say). v5 and v6 a peer's, without ids, holding one
         // value twice. v7 a peer's without its id.
         local_write(&pool, tenant, path, "mine").await;
@@ -3292,7 +3292,7 @@ mod tests {
         .await
         .unwrap();
         // By id, though v3 has the ref's number and, v4 destroyed, holds its
-        // value alone. (A rotation candidate made before 057 and confirmed
+        // value alone. (A rotation candidate made before 056 and confirmed
         // after it is legacy at its origin and shared here.)
         let by_id = serde_json::json!([{"id": same, "version": 4}]);
         apply_event(&pool, &destroy(by_id), "lww", "here")
@@ -3324,7 +3324,7 @@ mod tests {
     /// at the same number: not while v1 holds it too, nor once v1 is pruned
     /// and the peer's ref carries the hash. Both copies' ids are shared, so
     /// they are two versions. (Where one side made its copy with code that
-    /// predates 057, see `a_copy_destroyed_earlier_hides_a_shared_value`.)
+    /// predates 056, see `a_copy_destroyed_earlier_hides_a_shared_value`.)
     #[tokio::test]
     async fn a_rollback_copy_is_not_taken_for_another() {
         let Some(pool) = db().await else {
@@ -3383,8 +3383,8 @@ mod tests {
 
     /// The upgrade window, both ways. A version written in the region that
     /// upgraded first is announced with its id, but the other region's old
-    /// agent stored it under an id of its own: NULL there once 057 ran, like
-    /// every row from before 057. Where the numbers agree and the value is
+    /// agent stored it under an id of its own: NULL there once 056 ran, like
+    /// every row from before 056. Where the numbers agree and the value is
     /// the version's own, a delete or destroy from either side reaches it.
     #[tokio::test]
     async fn a_version_written_during_the_upgrade_is_removed_both_ways() {
@@ -3432,7 +3432,7 @@ mod tests {
     /// The limit of the uniqueness check: a destroy wipes the ciphertext, so
     /// copies destroyed earlier are invisible to it. This region's rollback
     /// copy (v3, C) lost at the peer; v4 is the peer's winning copy (C). All
-    /// from before 057. Users here destroy v1 and v4, keeping v3. The peer
+    /// from before 056. Users here destroy v1 and v4, keeping v3. The peer
     /// destroys its own copy (its v3, our v4), which holds C alone there and,
     /// now, here: by number and hash the ref reaches our v3, a version the
     /// peer never held. Shared ids on both sides prevent it
