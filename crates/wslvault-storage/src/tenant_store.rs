@@ -326,7 +326,7 @@ mod tests {
 
     /// One insert of a row naming tenant `$1` into each table an erasure
     /// empties, parents first. `$2` and `$3` are fresh ids.
-    const GUARDED: [(&str, &str); 17] = [
+    const GUARDED: [(&str, &str); 18] = [
         (
             "shared.secrets",
             "INSERT INTO shared.secrets (id, tenant_id, path, engine) VALUES ($2, $1, 'app/db', 'kv_v2')",
@@ -346,6 +346,11 @@ mod tests {
         (
             "shared.policies",
             "INSERT INTO shared.policies (tenant_id, name, document) VALUES ($1, 'ops', '{}')",
+        ),
+        (
+            "system.policy_tombstones",
+            "INSERT INTO system.policy_tombstones (tenant_id, name, deleted_at)
+             VALUES ($1, 'gone', now())",
         ),
         (
             "shared.principals",
