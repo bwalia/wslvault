@@ -44,6 +44,8 @@ pub static REGISTRY: Lazy<Registry> = Lazy::new(|| {
     r.register(Box::new(ENCRYPTION_DURATION.clone())).unwrap();
     r.register(Box::new(INTERNAL_CALLS_UNVERIFIED_TOTAL.clone()))
         .unwrap();
+    r.register(Box::new(JWKS_WAITS_REFUSED_TOTAL.clone()))
+        .unwrap();
 
     r
 });
@@ -275,6 +277,18 @@ pub static INTERNAL_CALLS_UNVERIFIED_TOTAL: Lazy<IntCounter> = Lazy::new(|| {
     IntCounter::new(
         "internal_calls_unverified_total",
         "Internal gRPC calls without a valid internal token",
+    )
+    .unwrap()
+});
+
+/// Tokens with an unknown signing key refused without waiting for a JWKS
+/// fetch, because the most requests allowed were already waiting
+/// (`JWKS_MAX_WAITING` in `auth.rs`). Rising means a flood of forged tokens,
+/// or more new tenants' first requests at once than the cap allows.
+pub static JWKS_WAITS_REFUSED_TOTAL: Lazy<IntCounter> = Lazy::new(|| {
+    IntCounter::new(
+        "jwks_waits_refused_total",
+        "Tokens with an unknown signing key refused without waiting for a JWKS fetch",
     )
     .unwrap()
 });

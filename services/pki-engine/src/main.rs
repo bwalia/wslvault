@@ -117,6 +117,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         policy: PolicyClient::new(policy_endpoint),
     };
 
+    let app = router(state);
+
+    let addr = "0.0.0.0:8088".parse::<std::net::SocketAddr>()?;
+    info!("HTTP server listening on {}", addr);
+
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    axum::serve(listener, app).await?;
+
+    Ok(())
+}
+
+/// The HTTP API: `/health`, the PKI routes and the API docs.
+fn router(state: AppState) -> Router {
     // PKI routes are gated behind the shared gateway-auth middleware.
     let pki_routes = Router::new()
         // CA management
@@ -134,22 +147,43 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/v1/pki/revoke", post(revoke_handler))
         .route("/v1/pki/crl", get(crl_handler))
         .with_state(state)
+        // Every route needs a caller; check the token before a body is parsed.
+        .layer(axum::middleware::from_fn(
+            wslvault_core::auth::require_identity,
+        ))
         .layer(axum::middleware::from_fn_with_state(
             wslvault_core::middleware::GatewayAuth::from_env(),
             wslvault_core::middleware::require_gateway_auth,
         ));
 
-    let router = Router::new()
+    Router::new()
         // Liveness probe (no auth required).
         .route("/health", get(health::health_handler))
         .merge(pki_routes)
-        .merge(SwaggerUi::new("/swagger-ui").url("/api-docs/openapi.json", ApiDoc::openapi()));
+        .merge(SwaggerUi::new("/swagger-ui").url("/api-docs/openapi.json", ApiDoc::openapi()))
+}
 
-    let addr = "0.0.0.0:8088".parse::<std::net::SocketAddr>()?;
-    info!("HTTP server listening on {}", addr);
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tower::ServiceExt as _;
 
-    let listener = tokio::net::TcpListener::bind(addr).await?;
-    axum::serve(listener, router).await?;
-
-    Ok(())
+    /// The caller is checked before the body is read: a request with no
+    /// credential and a body that doesn't parse is a 401, not the extractor's
+    /// 400. An unknown-key token waits for the key set without its body,
+    /// whose lists of strings parse to about 12 times its size.
+    #[tokio::test]
+    async fn a_request_without_a_caller_is_refused_before_its_body_is_read() {
+        let app = router(AppState {
+            store: Arc::new(InMemoryPkiStore::new()),
+            kek: Arc::new(RootKek::new_for_test([7; 32])),
+            policy: PolicyClient::new("http://127.0.0.1:1".into()),
+        });
+        let req = axum::http::Request::post("/v1/pki/issue/web")
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from("{"))
+            .unwrap();
+        let res = app.oneshot(req).await.unwrap();
+        assert_eq!(res.status().as_u16(), 401);
+    }
 }

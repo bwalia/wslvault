@@ -183,6 +183,9 @@ services:
       VAULT_INTERNAL_TOKEN: "dev-internal-token-change-in-production"
       VAULT_SECRET_ENGINE_ADDR: "http://secret-engine:8081"
       VAULT_LISTEN_ADDR: "0.0.0.0:8087"
+      # It verifies each caller's token before forwarding it. This stack's
+      # identity-service has no database, so its tokens are HS256.
+      VAULT_JWT_SECRET: "dev-jwt-secret-change-in-production"
       RUST_LOG: "info,mcp_server=debug"
     ports:
       - "127.0.0.1:8087:8087"
