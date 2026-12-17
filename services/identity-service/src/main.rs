@@ -25,7 +25,6 @@ mod invitations;
 mod lease_client;
 mod mailer;
 mod mfa;
-mod mtls;
 mod oidc;
 mod openapi;
 mod quota_handlers;
@@ -42,7 +41,6 @@ pub mod proto {
 
 use crate::{
     grpc::IdentityServiceImpl,
-    mtls::{MtlsConfig, MtlsManager, SubjectMapping},
     oidc::{OidcManager, OidcProviderConfig},
     // `include_proto!("wslvault.identity.v1")` inlines the generated code
     // directly into `crate::proto` — there are no nested sub-modules.
@@ -63,17 +61,6 @@ struct Config {
     jwt_issuer: String,
     /// Audience (`aud`) claim stamped into and validated on every JWT.
     jwt_audience: String,
-    /// Whether mTLS authentication is enabled (`VAULT_MTLS_ENABLED=true`).
-    mtls_enabled: bool,
-    /// Path to the PEM file containing trusted CA certificates
-    /// (`VAULT_MTLS_CA_CERT_PATH`).  Required when `mtls_enabled` is `true`.
-    mtls_ca_cert_path: Option<String>,
-    /// Certificate subject field mapped to `tenant_id` (default: `"O"`).
-    mtls_tenant_field: Option<String>,
-    /// Certificate subject field mapped to `principal_id` (default: `"CN"`).
-    mtls_principal_field: Option<String>,
-    /// Comma-separated list of default policies granted to mTLS principals.
-    mtls_default_policies: Option<Vec<String>>,
     /// Raw JSON string from `VAULT_OIDC_PROVIDERS`, or `None` when OIDC is
     /// not configured.  Parsed into provider configs during startup.
     oidc_providers_json: Option<String>,
@@ -88,12 +75,6 @@ impl Config {
     /// Optional variables:
     /// - `VAULT_LISTEN_ADDR`: gRPC listen address (default: `0.0.0.0:50054`).
     /// - `VAULT_HTTP_ADDR`: HTTP health listen address (default: `0.0.0.0:8080`).
-    /// - `VAULT_MTLS_ENABLED`: set to `"true"` or `"1"` to enable mTLS auth.
-    /// - `VAULT_MTLS_CA_CERT_PATH`: path to a PEM file with trusted CA cert(s).
-    ///   Required when `VAULT_MTLS_ENABLED` is true.
-    /// - `VAULT_MTLS_TENANT_FIELD`: cert subject field for tenant (default `"O"`).
-    /// - `VAULT_MTLS_PRINCIPAL_FIELD`: cert subject field for principal (default `"CN"`).
-    /// - `VAULT_MTLS_DEFAULT_POLICIES`: comma-separated default policy names.
     /// - `VAULT_OIDC_PROVIDERS`: JSON object mapping provider names to
     ///   `OidcProviderConfig` values (optional; OIDC disabled when absent).
     fn from_env() -> Result<Self, anyhow::Error> {
@@ -128,39 +109,6 @@ impl Config {
         let jwt_audience = std::env::var("VAULT_JWT_AUDIENCE")
             .unwrap_or_else(|_| crate::token::DEFAULT_AUDIENCE.to_string());
 
-        // mTLS is opt-in; any truthy value activates it.
-        let mtls_enabled = matches!(
-            std::env::var("VAULT_MTLS_ENABLED")
-                .unwrap_or_default()
-                .to_lowercase()
-                .as_str(),
-            "true" | "1" | "yes"
-        );
-
-        let mtls_ca_cert_path = std::env::var("VAULT_MTLS_CA_CERT_PATH").ok();
-
-        // When mTLS is enabled the CA cert path is mandatory.
-        if mtls_enabled && mtls_ca_cert_path.is_none() {
-            return Err(anyhow::anyhow!(
-                "VAULT_MTLS_CA_CERT_PATH is required when VAULT_MTLS_ENABLED is set"
-            ));
-        }
-
-        let mtls_tenant_field = std::env::var("VAULT_MTLS_TENANT_FIELD").ok();
-        let mtls_principal_field = std::env::var("VAULT_MTLS_PRINCIPAL_FIELD").ok();
-
-        // Parse comma-separated default policies, ignoring empty segments.
-        let mtls_default_policies = std::env::var("VAULT_MTLS_DEFAULT_POLICIES")
-            .ok()
-            .map(|raw| {
-                raw.split(',')
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(String::from)
-                    .collect::<Vec<String>>()
-            })
-            .filter(|v| !v.is_empty());
-
         // OIDC provider config is optional — store the raw JSON string here;
         // parsing and manager construction happen in `main()` so errors can
         // be logged with full context before the process exits.
@@ -172,11 +120,6 @@ impl Config {
             jwt_secret: jwt_secret_str.into_bytes(),
             jwt_issuer,
             jwt_audience,
-            mtls_enabled,
-            mtls_ca_cert_path,
-            mtls_tenant_field,
-            mtls_principal_field,
-            mtls_default_policies,
             oidc_providers_json,
         })
     }
@@ -218,34 +161,10 @@ async fn main() -> Result<(), anyhow::Error> {
     );
     let principal_store = PrincipalStore::new();
 
-    // Build the optional mTLS manager when mTLS authentication is enabled.
-    let mtls_manager: Option<Arc<MtlsManager>> = if config.mtls_enabled {
-        // `mtls_ca_cert_path` is guaranteed `Some` by `Config::from_env` when
-        // `mtls_enabled` is `true`; the unwrap is therefore safe here.
-        let ca_cert_path = config.mtls_ca_cert_path.as_deref().unwrap();
-
-        let trusted_ca_pem = std::fs::read_to_string(ca_cert_path).map_err(|e| {
-            anyhow::anyhow!("failed to read mTLS CA certificate from '{ca_cert_path}': {e}")
-        })?;
-
-        let mtls_config = MtlsConfig {
-            trusted_ca_pem,
-            subject_mapping: SubjectMapping {
-                tenant_id_field: config.mtls_tenant_field.clone(),
-                principal_id_field: config.mtls_principal_field.clone(),
-                default_policies: config.mtls_default_policies.clone(),
-            },
-        };
-
-        let manager = MtlsManager::new(mtls_config)
-            .map_err(|e| anyhow::anyhow!("failed to initialise mTLS manager: {e}"))?;
-
-        info!("mTLS authentication is enabled");
-        Some(Arc::new(manager))
-    } else {
-        warn!("mTLS authentication is disabled (set VAULT_MTLS_ENABLED=true to enable)");
-        None
-    };
+    // mTLS login is refused (see grpc::MTLS_REFUSED); say so to anyone who set it up.
+    if std::env::var_os("VAULT_MTLS_ENABLED").is_some() {
+        warn!("VAULT_MTLS_ENABLED is ignored: gRPC mTLS login is no longer supported");
+    }
 
     // Build the optional OIDC manager from the JSON provider configuration.
     //
@@ -471,7 +390,6 @@ async fn main() -> Result<(), anyhow::Error> {
         token_manager,
         principal_store,
         oidc_manager,
-        mtls_manager,
         aws_iam_manager,
         azure_workload_manager,
         revocation_pool,

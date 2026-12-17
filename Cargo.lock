@@ -2567,7 +2567,6 @@ dependencies = [
  "jsonwebtoken",
  "ldap3",
  "lettre",
- "pem",
  "prost",
  "protoc-bin-vendored",
  "rand 0.8.8",
@@ -2592,7 +2591,6 @@ dependencies = [
  "uuid",
  "wslvault-core",
  "wslvault-storage",
- "x509-parser 0.16.0",
  "zeroize",
 ]
 

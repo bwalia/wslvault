@@ -19,7 +19,6 @@ use wslvault_core::{types::principal::AuthMethod, VaultError};
 use crate::{
     aws_iam::AwsIamManager,
     azure_workload::AzureWorkloadManager,
-    mtls::MtlsManager,
     oidc::OidcManager,
     // `include_proto!("wslvault.identity.v1")` inlines the generated file at
     // this module level — there are no nested sub-modules for the package path.
@@ -33,6 +32,14 @@ use crate::{
     store::{PrincipalRecord, PrincipalStore},
     token::TokenManager,
 };
+
+/// `MtlsAuth` used to validate the certificate in the request against a CA and
+/// issue a token for it. A certificate is public, so that proved nothing: only
+/// a TLS handshake proves the caller holds the private key, and this gRPC
+/// server does not run TLS. The proto field stays so old callers get this.
+const MTLS_REFUSED: &str = "mTLS login is refused: it needs TLS client-certificate \
+     authentication, which identity-service does not perform, and a certificate sent \
+     in the request does not prove possession of its private key";
 
 /// Default TTL used when a caller does not supply one for service accounts.
 const DEFAULT_TTL_SECONDS: i64 = 3600;
@@ -77,10 +84,6 @@ pub struct IdentityServiceImpl {
     /// configured at startup; `None` causes OIDC auth attempts to return
     /// `Status::unavailable`.
     oidc_manager: Option<Arc<OidcManager>>,
-    /// Optional mTLS manager.  Present only when `VAULT_MTLS_ENABLED=true` is
-    /// set at startup; `None` causes mTLS auth attempts to return
-    /// `Status::unavailable`.
-    mtls_manager: Option<Arc<MtlsManager>>,
     /// Optional AWS IAM auth manager.
     aws_iam_manager: Option<Arc<AwsIamManager>>,
     /// Optional Azure Workload Identity manager.
@@ -96,7 +99,6 @@ impl IdentityServiceImpl {
         token_manager: TokenManager,
         store: PrincipalStore,
         oidc_manager: Option<Arc<OidcManager>>,
-        mtls_manager: Option<Arc<MtlsManager>>,
         aws_iam_manager: Option<Arc<AwsIamManager>>,
         azure_workload_manager: Option<Arc<AzureWorkloadManager>>,
         revocation_pool: Option<wslvault_storage::pool::DbPool>,
@@ -113,7 +115,6 @@ impl IdentityServiceImpl {
             revocation_pool,
             revoked_tokens: Arc::new(RwLock::new(HashSet::new())),
             oidc_manager,
-            mtls_manager,
             aws_iam_manager,
             azure_workload_manager,
             admin_auth: None,
@@ -247,8 +248,7 @@ impl IdentityService for IdentityServiceImpl {
     ///   holder renew forever, past the revocation of the API key behind it,
     ///   and turned a shared-secret (HS256) token into a per-tenant signed one.
     /// - `OidcAuth`: stub — not yet integrated with an OIDC provider.
-    /// - `MtlsAuth`: validates a PEM-encoded X.509 client certificate against
-    ///   the configured trusted CA and issues a token for the cert principal.
+    /// - `MtlsAuth`: refused. See [`MTLS_REFUSED`].
     async fn authenticate(
         &self,
         request: Request<AuthenticateRequest>,
@@ -443,72 +443,7 @@ impl IdentityService for IdentityServiceImpl {
 
                 (principal_id, result.policies)
             }
-            Method::Mtls(mtls_auth) => {
-                // Require that the mTLS manager was configured at startup.
-                let manager = self
-                    .mtls_manager
-                    .as_ref()
-                    .ok_or_else(|| Status::unavailable("mTLS authentication is not configured"))?;
-
-                let result = manager
-                    .validate_certificate(&mtls_auth.certificate_pem)
-                    .map_err(|e| Status::unauthenticated(format!("mTLS validation failed: {e}")))?;
-
-                // Prefix the principal id so it is distinguishable from other
-                // auth methods in audit logs and policy evaluation.
-                let mtls_principal_id = format!("mtls:{}", result.principal_id);
-
-                // Verify that the tenant encoded in the certificate matches
-                // the tenant_id supplied in the request, consistent with the
-                // cross-check done for token-based authentication.
-                if result.tenant_id != req.tenant_id {
-                    warn!(
-                        principal_id = %mtls_principal_id,
-                        cert_tenant = %result.tenant_id,
-                        request_tenant = %req.tenant_id,
-                        "tenant mismatch during mTLS authentication"
-                    );
-                    return Err(Status::permission_denied(
-                        "certificate tenant does not match the requested tenant",
-                    ));
-                }
-
-                let (token, expires_at) = self
-                    .issue(
-                        &mtls_principal_id,
-                        &result.tenant_id,
-                        result.policies.clone(),
-                        TOKEN_REISSUE_TTL_SECONDS,
-                    )
-                    .await?;
-
-                let lease_id = crate::lease_client::try_create_token_lease(
-                    &result.tenant_id,
-                    &mtls_principal_id,
-                    &token,
-                    TOKEN_REISSUE_TTL_SECONDS,
-                )
-                .await
-                .unwrap_or_default();
-
-                info!(
-                    principal_id = %mtls_principal_id,
-                    tenant_id = %result.tenant_id,
-                    serial = %result.serial_number,
-                    display_name = %result.display_name,
-                    expires_at = %expires_at,
-                    "mTLS principal authenticated; token issued"
-                );
-
-                return Ok(Response::new(AuthenticateResponse {
-                    token,
-                    principal_id: mtls_principal_id,
-                    tenant_id: result.tenant_id,
-                    policies: result.policies,
-                    expires_at: expires_at.timestamp(),
-                    lease_id,
-                }));
-            }
+            Method::Mtls(_) => return Err(Status::unimplemented(MTLS_REFUSED)),
         };
 
         let (new_token, expires_at) = self
@@ -851,7 +786,6 @@ mod tests {
             None,
             None,
             None,
-            None,
         )
         .with_admin_auth(AdminAuth::new(
             TokenManager::new(SECRET),
@@ -934,7 +868,6 @@ mod tests {
         let svc = IdentityServiceImpl::new(
             TokenManager::new(SECRET),
             PrincipalStore::new(),
-            None,
             None,
             None,
             None,
@@ -1080,12 +1013,27 @@ mod tests {
             .expect("own-tenant admin is allowed");
     }
 
+    /// A certificate in the request body is public data, so it never logs in:
+    /// nothing in the request proves the caller holds its private key.
+    #[tokio::test]
+    async fn a_certificate_in_the_request_is_refused() {
+        let req = Request::new(AuthenticateRequest {
+            tenant_id: "t1".into(),
+            method: Some(Method::Mtls(crate::proto::MtlsAuth {
+                certificate_pem: "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n"
+                    .into(),
+            })),
+        });
+        let err = svc().authenticate(req).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Unimplemented);
+        assert_eq!(err.message(), MTLS_REFUSED);
+    }
+
     #[tokio::test]
     async fn without_a_gate_the_rpcs_are_refused() {
         let ungated = IdentityServiceImpl::new(
             TokenManager::new(SECRET),
             PrincipalStore::new(),
-            None,
             None,
             None,
             None,

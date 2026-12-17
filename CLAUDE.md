@@ -106,7 +106,8 @@ Helm's `HTTP_PORT`/`GRPC_PORT` env vars are **ignored** by the binaries. Each bi
   - Superuser tokens are signed with the system key (wrap tenant = nil UUID).
   - Each JWK carries `wslv_owner`; verifiers check it with `key_may_sign`, so a tenant key signs only its own tenant's tokens and only the system key signs superuser tokens.
   - Signing keys exist only when **both** `DATABASE_URL` and `CRYPTO_SERVICE_ENDPOINT` are set.
-- Every login method (API key, k8s, LDAP, device flow, OIDC, mTLS, AWS IAM, Azure, gRPC service accounts) mints through `signing_keys::issue`. identity-service verifies its own tokens with `signing_keys::verify`, which dispatches on the header's algorithm.
+- Every login method (API key, k8s, LDAP, device flow, OIDC, AWS IAM, Azure, gRPC service accounts) mints through `signing_keys::issue`. identity-service verifies its own tokens with `signing_keys::verify`, which dispatches on the header's algorithm.
+- gRPC `Authenticate` refuses `mtls`: a certificate sent as data does not prove possession of its private key, and no gRPC server runs TLS. `VAULT_MTLS_*` are ignored.
 - **HS256** under `VAULT_JWT_SECRET` (≥32 bytes, shared by every verifier):
   - It is only the fallback when signing keys are not configured.
   - An HS256 token claiming `superuser` or carrying the platform-admin policy is always rejected, and never issued: every holder of the secret could forge one.

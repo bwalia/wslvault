@@ -289,7 +289,7 @@ limiting, quota enforcement, the `X-Gateway-Auth` shared secret that stops clien
 | LDAP / AD | ✅ Real — direct + search bind, group mapping |
 | OAuth 2.0 device flow (RFC 8628) | ✅ Real |
 | API keys (`wslv_` prefix) | ✅ Real |
-| mTLS / cert | ⚠️ Weak — single-level chain check, **no CRL/OCSP**, no SAN/`allowed_names` constraints, no roles |
+| mTLS / cert | ❌ Refused — it took the certificate from the request, which does not prove possession of the private key; needs TLS client auth on the gRPC server |
 | **userpass** | ❌ Absent |
 | **AppRole** | ❌ Absent |
 | GitHub, Okta, RADIUS, GCP IAM | ❌ Absent |

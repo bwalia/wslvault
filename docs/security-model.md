@@ -18,7 +18,7 @@ WSLVault is designed to protect against the following threats:
 
 ### Network Eavesdropping
 - All external traffic via TLS 1.2+ through the gateway
-- Inter-service communication uses gRPC with optional mTLS
+- Inter-service gRPC is plaintext: no service runs TLS on its gRPC port. Calls carry the shared `VAULT_INTERNAL_TOKEN`, which is not checked while it is unset
 - Secrets never appear in logs (custom Debug impls redact sensitive fields)
 
 ### Unauthorized Access
