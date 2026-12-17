@@ -3647,4 +3647,248 @@ mod mfa_state_tests {
         assert!(applied.is_ok(), "and the event applied: {applied:?}");
         assert_eq!(after.failed, 3);
     }
+
+    /// Seconds past BASE in 2020: before the clock.
+    const PAST: f64 = -300_000_000.0;
+
+    /// A row with failures and a lock but no time for them, as every row from
+    /// before 055 was, is dated when it is written (055 dates the existing
+    /// ones at the migration). A peer's correct code from before then, after a
+    /// wrong one, can't lift the lock, however often it is delivered. Left
+    /// undated, the first delivery took the peer's older times and the second
+    /// lifted the lock.
+    #[tokio::test]
+    async fn a_lock_from_before_055_survives_a_peers_older_correct_code() {
+        let Some(pool) = pool().await else {
+            return;
+        };
+        let (tenant, key) = enrolled(&pool, "dek:w", Some(0.0)).await;
+        let undated = State {
+            step: 100,
+            failed: 6,
+            locked: Some(5000.0),
+            failed_at: None,
+            cleared: None,
+        };
+        set_state(&pool, key, undated).await;
+        let typo_then_right = State {
+            step: 50,
+            failed: 0,
+            locked: None,
+            failed_at: Some(PAST + 5.0),
+            cleared: Some(PAST + 10.0),
+        };
+        let mut after = Vec::new();
+        for _ in 0..2 {
+            apply(
+                &pool,
+                upsert(tenant, key, peer_mfa("dek:w", 0.0, Some(typo_then_right))),
+            )
+            .await
+            .unwrap();
+            after.push(state(&pool, key).await);
+        }
+        remove(&pool, tenant).await;
+
+        for s in after {
+            assert_eq!(
+                (s.failed, s.locked),
+                (6, Some(5000.0)),
+                "the lock survives: {s:?}"
+            );
+            assert!(
+                s.failed_at > s.cleared,
+                "dated after the peer's code: {s:?}"
+            );
+        }
+    }
+
+    /// Through the triggers, as identity-service and an operator write: a
+    /// lock set by hand alone is stamped and announced; a correct code is
+    /// stamped after the last failure, even one dated ahead of the clock; and
+    /// a copy of the count without its times (carry_enrolment on a pod from
+    /// before 055) is dated when it is written.
+    #[tokio::test]
+    async fn the_times_are_stamped_through_the_triggers() {
+        let Some(pool) = pool().await else {
+            return;
+        };
+        let (tenant, key) = enrolled(&pool, "dek:w", Some(0.0)).await;
+        let tid = TenantId(tenant);
+        let old = State {
+            failed: 2,
+            failed_at: Some(PAST),
+            ..CLEAR
+        };
+        set_state(&pool, key, old).await;
+        let before = sent(&pool, key).await.len();
+        let mut scope = pool.begin_tenant(&tid).await.unwrap();
+        sqlx::query("UPDATE shared.mfa_totp SET locked_until = 'infinity' WHERE api_key_id = $1")
+            .bind(key)
+            .execute(scope.conn())
+            .await
+            .unwrap();
+        scope.commit().await.unwrap();
+        let by_hand = state(&pool, key).await;
+        let announced = sent(&pool, key).await;
+
+        // A failure dated ahead of the clock, then a correct code here.
+        let ahead = State {
+            failed: 3,
+            failed_at: Some(0.0),
+            ..CLEAR
+        };
+        set_state(&pool, key, ahead).await;
+        let mut scope = pool.begin_tenant(&tid).await.unwrap();
+        mfa_store::clear_failed_codes(scope.conn(), key)
+            .await
+            .unwrap();
+        scope.commit().await.unwrap();
+        let cleared = state(&pool, key).await;
+
+        // The rotation of a pod from before 055: main's carry_enrolment.
+        set_state(&pool, key, by_hand).await;
+        let copy = uuid::Uuid::now_v7();
+        let mut setup = pool.begin_cross_tenant("test setup").await.unwrap();
+        sqlx::query(
+            "INSERT INTO shared.api_keys (id, tenant_id, name, key_hash, key_prefix, created_by)
+             VALUES ($1, $2, 'rotated', $3, 'wslv_mfa', 'test')",
+        )
+        .bind(copy)
+        .bind(tenant)
+        .bind(copy.as_bytes().to_vec())
+        .execute(setup.conn())
+        .await
+        .unwrap();
+        setup.commit().await.unwrap();
+        let mut scope = pool.begin_tenant(&tid).await.unwrap();
+        sqlx::query(
+            "INSERT INTO shared.mfa_totp
+                 (api_key_id, tenant_id, wrapped_secret, last_used_step, confirmed_at,
+                  failed_attempts, locked_until)
+             SELECT $2, tenant_id, $3, last_used_step, confirmed_at, failed_attempts, locked_until
+               FROM shared.mfa_totp
+              WHERE api_key_id = $1 AND confirmed_at IS NOT NULL",
+        )
+        .bind(key)
+        .bind(copy)
+        .bind("dek:rewrapped")
+        .execute(scope.conn())
+        .await
+        .unwrap();
+        scope.commit().await.unwrap();
+        let carried = state(&pool, copy).await;
+        remove(&pool, tenant).await;
+
+        assert_eq!((by_hand.failed, by_hand.locked), (2, Some(f64::INFINITY)));
+        assert!(
+            by_hand.failed_at > old.failed_at,
+            "a lock set alone is stamped: {by_hand:?}"
+        );
+        assert_eq!(announced.len(), before + 1, "and announced");
+        assert_eq!(announced[before]["mfa"]["locked_until"], "infinity");
+        assert_eq!((cleared.failed, cleared.locked), (0, None));
+        assert!(
+            cleared.cleared > ahead.failed_at,
+            "a correct code is stamped after the last failure: {cleared:?}"
+        );
+        assert_eq!((carried.failed, carried.locked), (2, Some(f64::INFINITY)));
+        assert!(
+            carried.failed_at.is_some(),
+            "a copy without its times is dated: {carried:?}"
+        );
+    }
+
+    /// The times go with the authenticator. One taken by an applier from
+    /// before 055 (main's statement, which resets the count and lock only)
+    /// starts with none; a writer that sets them keeps what it set; and a
+    /// pending enrolment restarted with a new secret keeps its own.
+    #[tokio::test]
+    async fn a_replaced_authenticator_leaves_its_times_behind() {
+        let Some(pool) = pool().await else {
+            return;
+        };
+        let (tenant, key) = enrolled(&pool, "dek:mine", Some(100.0)).await;
+        let mine = State {
+            step: 500,
+            failed: 0,
+            locked: None,
+            failed_at: Some(50.0),
+            cleared: Some(70.0),
+        };
+        set_state(&pool, key, mine).await;
+        let mut scope = pool.begin_cross_tenant("old applier").await.unwrap();
+        sqlx::query("SET LOCAL app.replication_agent = 'true'")
+            .execute(scope.conn())
+            .await
+            .unwrap();
+        sqlx::query(
+            r#"
+            INSERT INTO shared.mfa_totp (api_key_id, tenant_id, wrapped_secret, confirmed_at)
+            VALUES ($1::uuid, $2::uuid, $3, $4)
+            ON CONFLICT (api_key_id) DO UPDATE SET
+                wrapped_secret  = EXCLUDED.wrapped_secret,
+                confirmed_at    = EXCLUDED.confirmed_at,
+                last_used_step  = CASE WHEN shared.mfa_totp.wrapped_secret = EXCLUDED.wrapped_secret
+                                       THEN shared.mfa_totp.last_used_step ELSE 0 END,
+                failed_attempts = CASE WHEN shared.mfa_totp.wrapped_secret = EXCLUDED.wrapped_secret
+                                       THEN shared.mfa_totp.failed_attempts ELSE 0 END,
+                locked_until    = CASE WHEN shared.mfa_totp.wrapped_secret = EXCLUDED.wrapped_secret
+                                       THEN shared.mfa_totp.locked_until END
+            "#,
+        )
+        .bind(key)
+        .bind(tenant)
+        .bind("dek:theirs")
+        .bind(chrono::Utc::now())
+        .execute(scope.conn())
+        .await
+        .unwrap();
+        scope.commit().await.unwrap();
+        let taken = state(&pool, key).await;
+
+        let mut scope = pool.begin_cross_tenant("an applier").await.unwrap();
+        sqlx::query("SET LOCAL app.replication_agent = 'true'")
+            .execute(scope.conn())
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE shared.mfa_totp
+                SET wrapped_secret = 'dek:another',
+                    last_failed_at = to_timestamp($2 + 80), cleared_at = to_timestamp($2 + 90)
+              WHERE api_key_id = $1",
+        )
+        .bind(key)
+        .bind(BASE)
+        .execute(scope.conn())
+        .await
+        .unwrap();
+        scope.commit().await.unwrap();
+        let set = state(&pool, key).await;
+
+        let (other, pending) = enrolled(&pool, "dek:pending", None).await;
+        let half = State {
+            failed: 2,
+            failed_at: Some(5.0),
+            cleared: Some(1.0),
+            ..CLEAR
+        };
+        set_state(&pool, pending, half).await;
+        let mut scope = pool.begin_tenant(&TenantId(other)).await.unwrap();
+        mfa_store::upsert_pending(scope.conn(), pending, other, "dek:again")
+            .await
+            .unwrap();
+        scope.commit().await.unwrap();
+        let restarted = state(&pool, pending).await;
+        remove(&pool, tenant).await;
+        remove(&pool, other).await;
+
+        assert_eq!(taken, CLEAR, "the old applier's take leaves no times");
+        assert_eq!(
+            (set.failed_at, set.cleared),
+            (Some(80.0), Some(90.0)),
+            "times a writer sets are kept"
+        );
+        assert_eq!(restarted, half, "a pending enrolment keeps its own");
+    }
 }

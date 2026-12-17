@@ -25,13 +25,24 @@
 --       saw a correct code after them, as a correct code clears them in
 --       one region. An attacker cannot move cleared_at, and a replayed or
 --       late event carries no newer one than was already merged.
---   A NULL stamp (a row from before this migration, or a field an older
---   peer does not send) drops nothing.
+--   A field an older peer does not send is NULL, and drops nothing.
 --
 --   The stamps are set by a trigger, not the service, so identity pods from
 --   before this migration, and hand edits, are stamped too. Each is at least
 --   a microsecond after the other's current value: a failure here counts as
 --   after a correct code merged from a peer whose clock runs ahead.
+--
+--   Failures or a lock with no last_failed_at are dated now: every such row
+--   here, and any written later without one (an older pod's carry_enrolment
+--   copies the count but not the times). Later than they happened, so a
+--   peer's correct code can only drop them if it came after this. Left NULL,
+--   the merge would take the peer's older time, and the peer's next event,
+--   even a re-delivery, would lift the lock.
+--
+--   An applier from before this migration that takes a peer's different
+--   authenticator resets its count and lock, but not the times: the trigger
+--   drops those too, so the authenticator inherits nothing from the one it
+--   replaces.
 --
 --   An mfa_totp update now re-announces the key when it moves one of the
 --   three on a confirmed enrolment: one event per TOTP login and per wrong
@@ -52,27 +63,52 @@ ALTER TABLE shared.mfa_totp
     ADD COLUMN IF NOT EXISTS last_failed_at timestamptz,
     ADD COLUMN IF NOT EXISTS cleared_at     timestamptz;
 
+-- Failures and locks from before this migration, dated now (see HOW).
+-- Before the functions below are replaced, so it announces nothing: 042's
+-- trigger ignores these columns.
+UPDATE shared.mfa_totp SET last_failed_at = now()
+ WHERE last_failed_at IS NULL AND (failed_attempts > 0 OR locked_until IS NOT NULL);
+
 CREATE OR REPLACE FUNCTION system.trg_mfa_totp_touch()
 RETURNS TRIGGER
 LANGUAGE plpgsql
 SET search_path = pg_catalog
 AS $$
 BEGIN
-    -- The applier sets both stamps to what it merged.
-    IF current_setting('app.replication_agent', true) = 'true' THEN
-        RETURN NEW;
+    IF TG_OP = 'UPDATE' THEN
+        -- A different authenticator taken without its times (an applier
+        -- from before 055) starts with none. One whose writer set the times
+        -- keeps them.
+        IF NEW.confirmed_at IS NOT NULL
+           AND NEW.wrapped_secret IS DISTINCT FROM OLD.wrapped_secret
+           AND NEW.cleared_at IS NOT DISTINCT FROM OLD.cleared_at
+           AND NEW.last_failed_at IS NOT DISTINCT FROM OLD.last_failed_at
+        THEN
+            NEW.cleared_at := NULL;
+            NEW.last_failed_at := NULL;
+        END IF;
+
+        -- The applier sets both times to what it merged.
+        IF current_setting('app.replication_agent', true) IS DISTINCT FROM 'true'
+           AND ROW(NEW.failed_attempts, NEW.locked_until)
+               IS DISTINCT FROM ROW(OLD.failed_attempts, OLD.locked_until)
+        THEN
+            IF NEW.failed_attempts = 0 AND NEW.locked_until IS NULL THEN
+                NEW.cleared_at := GREATEST(clock_timestamp(),
+                                           OLD.last_failed_at + interval '1 microsecond');
+            ELSE
+                NEW.last_failed_at := GREATEST(clock_timestamp(),
+                                               OLD.cleared_at + interval '1 microsecond');
+            END IF;
+        END IF;
     END IF;
 
-    IF ROW(NEW.failed_attempts, NEW.locked_until)
-       IS DISTINCT FROM ROW(OLD.failed_attempts, OLD.locked_until)
+    -- Failures or a lock with no time, from any writer: dated now (see HOW).
+    IF (NEW.failed_attempts > 0 OR NEW.locked_until IS NOT NULL)
+       AND NEW.last_failed_at IS NULL
     THEN
-        IF NEW.failed_attempts = 0 AND NEW.locked_until IS NULL THEN
-            NEW.cleared_at := GREATEST(clock_timestamp(),
-                                       OLD.last_failed_at + interval '1 microsecond');
-        ELSE
-            NEW.last_failed_at := GREATEST(clock_timestamp(),
-                                           OLD.cleared_at + interval '1 microsecond');
-        END IF;
+        NEW.last_failed_at := GREATEST(clock_timestamp(),
+                                       NEW.cleared_at + interval '1 microsecond');
     END IF;
     RETURN NEW;
 END;
@@ -80,7 +116,7 @@ $$;
 
 DROP TRIGGER IF EXISTS trg_mfa_totp_touch ON shared.mfa_totp;
 CREATE TRIGGER trg_mfa_totp_touch
-    BEFORE UPDATE ON shared.mfa_totp
+    BEFORE INSERT OR UPDATE ON shared.mfa_totp
     FOR EACH ROW EXECUTE FUNCTION system.trg_mfa_totp_touch();
 
 -- 045's payload, with the enrolment's replay and lockout state.
