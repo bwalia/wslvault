@@ -256,12 +256,23 @@ async fn apply_secret_upsert(
     let path = event.payload["path"]
         .as_str()
         .ok_or_else(|| anyhow::anyhow!("missing path in secret_upsert payload"))?;
-    let ciphertext = event.payload["ciphertext"]
-        .as_str()
-        .ok_or_else(|| anyhow::anyhow!("missing ciphertext in secret_upsert payload"))?;
-    let dek_id = event.payload["dek_id"]
-        .as_str()
-        .ok_or_else(|| anyhow::anyhow!("missing dek_id in secret_upsert payload"))?;
+    // The version was destroyed at its origin after this event was written,
+    // and its value scrubbed from the outbox (057). It lands destroyed, as it
+    // is there, and takes the origin's id like any other version (056): a
+    // later delete or destroy naming it finds it, and the secret's numbers
+    // keep step with the origin's for refs that go by number. A destroyed
+    // version's ciphertext and DEK id are empty, and nothing reads them.
+    let destroyed = event.payload["destroyed"] == serde_json::Value::Bool(true);
+    let value = |k: &str| {
+        if destroyed {
+            return Ok("");
+        }
+        event.payload[k]
+            .as_str()
+            .ok_or_else(|| anyhow::anyhow!("missing {k} in secret_upsert payload"))
+    };
+    let ciphertext = value("ciphertext")?;
+    let dek_id = value("dek_id")?;
 
     let remote_updated_at = written_at(event, "updated_at");
     let remote_vc: HashMap<String, i64> =
@@ -460,9 +471,14 @@ async fn apply_secret_upsert(
     .execute(&mut *pool)
     .await?;
 
+    if destroyed {
+        secret_store::destroy_versions(pool, &secret_id, &[version]).await?;
+    }
+
     info!(
         path,
         source_region = %event.source_region,
+        destroyed,
         "replicated secret_upsert"
     );
 
@@ -3733,6 +3749,106 @@ mod tests {
             txid: None,
             seq: None,
         }
+    }
+
+    /// A peer's write whose version was destroyed there before this region
+    /// read it arrives scrubbed (057): no ciphertext or DEK id, and
+    /// `destroyed`. It lands as a destroyed version under its origin's id,
+    /// shared (056), so this region numbers the secret's versions as its
+    /// origin does and reads the same live value, and a destroy naming it by
+    /// id matches it; that destroy, and the event delivered again, change
+    /// nothing.
+    #[tokio::test]
+    async fn a_scrubbed_write_lands_destroyed() {
+        let Some(pool) = db().await else { return };
+        let tenant = uuid::Uuid::now_v7();
+        let mut scope = pool.begin_cross_tenant("test: seed").await.unwrap();
+        sqlx::query(
+            "INSERT INTO system.tenants (id, slug, display_name, tier, root_key_id)
+             VALUES ($1, 'repl-scrubbed-' || $1::text, 'scrubbed', 'shared', 'test')",
+        )
+        .bind(tenant)
+        .execute(scope.conn())
+        .await
+        .unwrap();
+        scope.commit().await.unwrap();
+        let path = "app/scrubbed";
+        let t0 = chrono::Utc::now();
+        let write = |payload: serde_json::Value, secs: i64| {
+            let mut payload = payload;
+            payload["tenant_id"] = serde_json::json!(tenant.to_string());
+            payload["path"] = serde_json::json!(path);
+            payload["updated_at"] = serde_json::json!(t0 + chrono::Duration::seconds(secs));
+            peer_event("secret_upsert", payload)
+        };
+        let (one, two) = (uuid::Uuid::now_v7(), uuid::Uuid::now_v7());
+        let live = write(
+            serde_json::json!({"ciphertext": "one", "dek_id": "dek-1", "version_id": one}),
+            1,
+        );
+        // The scrub keeps the version's id (057 only drops the value).
+        let scrubbed = write(serde_json::json!({"destroyed": true, "version_id": two}), 2);
+        // The versions held here, with the id each took and whether it is
+        // shared, and the live one a read takes.
+        let held = || async {
+            let mut scope = pool.begin_cross_tenant("test: read").await.unwrap();
+            let held: Vec<(i32, String, String, bool, uuid::Uuid, Option<bool>)> = sqlx::query_as(
+                "SELECT v.version, v.ciphertext, v.dek_id, v.destroyed, v.id, v.id_shared
+                 FROM shared.secret_versions v JOIN shared.secrets s ON s.id = v.secret_id
+                 WHERE s.tenant_id = $1 AND s.path = $2 ORDER BY v.version",
+            )
+            .bind(tenant)
+            .bind(path)
+            .fetch_all(scope.conn())
+            .await
+            .unwrap();
+            let sid: uuid::Uuid = sqlx::query_scalar(
+                "SELECT id FROM shared.secrets WHERE tenant_id = $1 AND path = $2",
+            )
+            .bind(tenant)
+            .bind(path)
+            .fetch_one(scope.conn())
+            .await
+            .unwrap();
+            let latest =
+                secret_store::latest_live_version(scope.conn(), &wslvault_core::SecretId(sid))
+                    .await
+                    .unwrap();
+            scope.commit().await.unwrap();
+            (held, latest, sid)
+        };
+        let expected = vec![
+            (
+                1,
+                "one".to_string(),
+                "dek-1".to_string(),
+                false,
+                one,
+                Some(true),
+            ),
+            (2, String::new(), String::new(), true, two, Some(true)),
+        ];
+        for event in [&live, &scrubbed, &scrubbed] {
+            apply_event(&pool, event, "lww", "here").await.unwrap();
+        }
+        let (versions, latest, sid) = held().await;
+        assert_eq!((versions, latest), (expected.clone(), 1));
+        // A peer's destroy names it by its id, which matches it here.
+        let refs = serde_json::json!([{"id": two, "version": 2, "legacy": false}]);
+        let mut scope = pool.begin_cross_tenant("test: refs").await.unwrap();
+        let matched = secret_store::resolve_version_refs(
+            scope.conn(),
+            &wslvault_core::SecretId(sid),
+            &serde_json::from_value::<Vec<secret_store::VersionRef>>(refs.clone()).unwrap(),
+        )
+        .await
+        .unwrap();
+        scope.rollback().await.unwrap();
+        assert_eq!(matched, [2]);
+        let destroy = peer_removal("secret_destroy", tenant, path, &[2], Some(refs));
+        apply_event(&pool, &destroy, "lww", "here").await.unwrap();
+        let (versions, latest, _) = held().await;
+        assert_eq!((versions, latest), (expected, 1));
     }
 
     /// A peer's erasure of a tenant this region never held, whose slug

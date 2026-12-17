@@ -80,6 +80,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         consumer::run_consumer_loop(consumer_pool, consumer_config, consumer_elector).await;
     });
 
+    // Prune the outbox peers have read (057).
+    let peers = agent_config
+        .peer_endpoints
+        .iter()
+        .map(|p| p.region_id.clone())
+        .collect();
+    tokio::spawn(producer::run_pruner(
+        pool.clone(),
+        Arc::clone(&elector),
+        peers,
+    ));
+
     // Serve the HTTP replication API + health probes + metrics.
     let http_addr = agent_config
         .listen_addr

@@ -1349,4 +1349,233 @@ mod tests {
         assert_eq!(write(&pool, &tid).await.unwrap(), 16);
         assert_eq!(read(&pool, &tid, Some(15)).await, (15, "next".into()));
     }
+
+    /// Destroying a version rewrites the outbox events that carry its value
+    /// (057), found by the version_id they name: no ciphertext or DEK id,
+    /// marked destroyed, the rest kept. Another version's events are left,
+    /// a rollback's copy of the same value included, and so is an event that
+    /// names no version_id. The rotation sweep's revoke scrubs the same way.
+    #[tokio::test]
+    async fn destroying_a_version_scrubs_its_value_from_the_outbox() {
+        let Ok(url) = std::env::var("DATABASE_URL") else {
+            return;
+        };
+        let pool = crate::pool::DbPool::connect(&wslvault_core::config::DatabaseConfig {
+            url,
+            ..Default::default()
+        })
+        .await
+        .expect("DATABASE_URL is set but the database is unreachable");
+        let tenant = Uuid::now_v7();
+        let mut scope = pool.begin_cross_tenant("test: tenant").await.unwrap();
+        sqlx::query(
+            "INSERT INTO system.tenants (id, slug, display_name, tier, root_key_id)
+             VALUES ($1, 'scrub-test-' || $1::text, 'scrub test', 'shared', 'test')",
+        )
+        .bind(tenant)
+        .execute(scope.conn())
+        .await
+        .unwrap();
+        scope.commit().await.unwrap();
+        let tid = wslvault_core::TenantId(tenant);
+        let path = "app/scrubbed";
+        let ct = |n: u32| format!("ct-{tenant}-{n}");
+
+        // Versions 1, 2 and 4, and 3, a rollback to 1 with its value.
+        let mut scope = pool.begin_tenant(&tid).await.unwrap();
+        for n in [1, 2, 0, 4] {
+            if n == 0 {
+                rollback_secret(scope.conn(), &tid, path, 1, "test")
+                    .await
+                    .unwrap();
+                continue;
+            }
+            upsert_secret_version(
+                scope.conn(),
+                &tid,
+                path,
+                &SecretEngine::KvV2,
+                &ct(n),
+                "dek",
+                None,
+                10,
+                false,
+                &HashMap::new(),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        }
+        let meta = get_secret_metadata(scope.conn(), &tid, path).await.unwrap();
+        let ids: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM shared.secret_versions WHERE secret_id = $1 ORDER BY version",
+        )
+        .bind(meta.id.0)
+        .fetch_all(scope.conn())
+        .await
+        .unwrap();
+        // Announced as secret-engine does, version 1 twice, and once more by a
+        // producer that names no version_id.
+        let mut events = Vec::new();
+        for (version_id, value) in [
+            (Some(ids[0]), ct(1)),
+            (Some(ids[0]), ct(1)),
+            (Some(ids[1]), ct(2)),
+            (Some(ids[2]), ct(1)),
+            (Some(ids[3]), ct(4)),
+            (None, ct(1)),
+        ] {
+            let id: Uuid = sqlx::query_scalar(
+                "INSERT INTO system.replication_events (event_type, source_region, payload)
+                 VALUES ('secret_upsert', 'here',
+                         jsonb_strip_nulls(jsonb_build_object(
+                             'tenant_id', $1::uuid, 'path', $2::text, 'version_id', $3::uuid,
+                             'ciphertext', $4::text, 'dek_id', 'dek', 'updated_at', now())))
+                 RETURNING id",
+            )
+            .bind(tenant)
+            .bind(path)
+            .bind(version_id)
+            .bind(value)
+            .fetch_one(scope.conn())
+            .await
+            .unwrap();
+            events.push(id);
+        }
+        scope.commit().await.unwrap();
+
+        let scrubbed = || async {
+            let mut scrubbed = Vec::new();
+            for (i, id) in events.iter().enumerate() {
+                let p: serde_json::Value = sqlx::query_scalar(
+                    "SELECT payload FROM system.replication_events WHERE id = $1",
+                )
+                .bind(id)
+                .fetch_one(pool.inner())
+                .await
+                .unwrap();
+                if p.get("ciphertext").is_none() {
+                    assert_eq!(p.get("dek_id"), None, "{p}");
+                    assert_eq!(p["destroyed"], true, "{p}");
+                    assert_eq!(p["path"], path, "{p}");
+                    assert!(p.get("version_id").is_some() && p.get("updated_at").is_some());
+                    scrubbed.push(i);
+                }
+            }
+            scrubbed
+        };
+        let destroy = |versions: &'static [u32]| {
+            let (pool, tid, sid) = (pool.clone(), tid.clone(), meta.id.clone());
+            async move {
+                let mut scope = pool.begin_tenant(&tid).await.unwrap();
+                destroy_versions(scope.conn(), &sid, versions)
+                    .await
+                    .unwrap();
+                scope.commit().await.unwrap();
+            }
+        };
+        assert_eq!(scrubbed().await, Vec::<usize>::new());
+        destroy(&[1]).await;
+        assert_eq!(scrubbed().await, [0, 1]);
+        // Only the destroy scrubs: a soft delete, an announce's id_shared, or
+        // a rewrite that keeps a value (a re-encryption) leaves the events.
+        let mut scope = pool.begin_tenant(&tid).await.unwrap();
+        let n = soft_delete_versions(scope.conn(), &meta.id, &[2]).await;
+        sqlx::query(
+            "UPDATE shared.secret_versions SET id_shared = true, ciphertext = ciphertext || '-re'
+             WHERE secret_id = $1 AND NOT destroyed",
+        )
+        .bind(meta.id.0)
+        .execute(scope.conn())
+        .await
+        .unwrap();
+        scope.commit().await.unwrap();
+        assert_eq!(n.unwrap(), 1);
+        assert_eq!(scrubbed().await, [0, 1]);
+        destroy(&[2, 3]).await;
+        assert_eq!(scrubbed().await, [0, 1, 2, 3]);
+
+        // Version 4's grace period after a confirmed rotation ends. Rolled
+        // back: the sweep revokes every tenant's.
+        let mut sweep = pool.begin_cross_tenant("test: sweep").await.unwrap();
+        sqlx::query(
+            "INSERT INTO shared.secret_rotations
+                 (secret_id, tenant_id, path, old_version, new_version, status, initiated_by,
+                  grace_ends_at)
+             VALUES ($1, $2, $3, 4, 5, 'confirmed', 'test', now() - interval '1 hour')",
+        )
+        .bind(meta.id.0)
+        .bind(tenant)
+        .bind(path)
+        .execute(sweep.conn())
+        .await
+        .unwrap();
+        sqlx::query("SELECT shared.vault_revoke_deprecated_versions(100000)")
+            .execute(sweep.conn())
+            .await
+            .unwrap();
+        let revoked: serde_json::Value =
+            sqlx::query_scalar("SELECT payload FROM system.replication_events WHERE id = $1")
+                .bind(events[4])
+                .fetch_one(sweep.conn())
+                .await
+                .unwrap();
+        assert_eq!(revoked.get("ciphertext"), None, "{revoked}");
+        assert_eq!(revoked["destroyed"], true, "{revoked}");
+        sweep.rollback().await.unwrap();
+        assert_eq!(scrubbed().await, [0, 1, 2, 3]);
+
+        // Pruning an event takes its version map with it.
+        let mapped = "SELECT count(*) FROM system.replication_event_versions WHERE event_id = $1";
+        let count = |id| {
+            sqlx::query_scalar::<_, i64>(mapped)
+                .bind(id)
+                .fetch_one(pool.inner())
+        };
+        assert_eq!(count(events[0]).await.unwrap(), 1);
+        sqlx::query("DELETE FROM system.replication_events WHERE id = $1")
+            .bind(events[0])
+            .execute(pool.inner())
+            .await
+            .unwrap();
+        assert_eq!(count(events[0]).await.unwrap(), 0);
+
+        // A destroy never scrubs the stub a prune left, though it raced the
+        // prune and holds a map row to it.
+        sqlx::query(
+            "UPDATE system.replication_events SET payload = '{\"pruned\": true}' WHERE id = $1",
+        )
+        .bind(events[4])
+        .execute(pool.inner())
+        .await
+        .unwrap();
+        destroy(&[4]).await;
+        let stub: serde_json::Value =
+            sqlx::query_scalar("SELECT payload FROM system.replication_events WHERE id = $1")
+                .bind(events[4])
+                .fetch_one(pool.inner())
+                .await
+                .unwrap();
+        assert_eq!(stub, serde_json::json!({"pruned": true}));
+
+        // A version_id that is not a UUID maps nothing, and never fails the
+        // write that emits it.
+        for bad in [
+            serde_json::json!(null),
+            serde_json::json!("not-a-uuid"),
+            serde_json::json!(5),
+        ] {
+            let id: Uuid = sqlx::query_scalar(
+                "INSERT INTO system.replication_events (event_type, source_region, payload)
+                 VALUES ('secret_upsert', 'here', jsonb_build_object('version_id', $1::jsonb))
+                 RETURNING id",
+            )
+            .bind(&bad)
+            .fetch_one(pool.inner())
+            .await
+            .unwrap_or_else(|e| panic!("version_id {bad} failed the write: {e}"));
+            assert_eq!(count(id).await.unwrap(), 0);
+        }
+    }
 }
