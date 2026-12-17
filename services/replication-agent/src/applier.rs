@@ -3649,6 +3649,36 @@ mod tests {
         assert_eq!(values, ["p0", "mine0", "p1", "mine1", "p2"]);
     }
 
+    /// An agent that predates 056 applied a peer's write that names a
+    /// version id under an id of its own, marked neither way (NULL). Delivered
+    /// again, after the upgrade, its id matches nothing here, so only its time
+    /// and origin say it is applied already.
+    #[tokio::test]
+    async fn a_write_an_old_agent_applied_is_not_applied_again() {
+        let Some(pool) = db().await else { return };
+        let tenant = versions_tenant(&pool).await;
+        let path = "app/old-agent";
+        local_write(&pool, tenant, path, "mine").await;
+        let at = chrono::Utc::now() + chrono::Duration::hours(1);
+        let id = Some(serde_json::json!(uuid::Uuid::now_v7()));
+        let theirs = peer_write(tenant, path, "p", id, at);
+        apply_event(&pool, &theirs, "lww", "here").await.unwrap();
+        on_secret(
+            &pool,
+            tenant,
+            path,
+            "UPDATE shared.secret_versions v SET id = gen_random_uuid() FROM shared.secrets s
+             WHERE s.id = v.secret_id AND s.tenant_id = $1 AND s.path = $2 AND v.version = 2",
+        )
+        .await;
+        as_legacy(&pool, tenant, path, &[2]).await;
+
+        apply_event(&pool, &theirs, "lww", "here").await.unwrap();
+        let held = versions_held(&pool, tenant, path).await;
+        let values: Vec<_> = held.iter().map(|v| v.ciphertext.as_str()).collect();
+        assert_eq!(values, ["mine", "p"]);
+    }
+
     /// A peer's erasure erases the tenant here, without announcing it again,
     /// and applies twice harmlessly; a tenant never heard of here gets a
     /// tombstone. Afterwards the tenant's late events, and any event a peer

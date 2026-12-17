@@ -156,21 +156,22 @@ docs = [d for d in yaml.safe_load_all(open(sys.argv[1])) if d]
 region = yaml.safe_load(open(sys.argv[2]))["global"]["region"]["id"]
 rc, n = 0, 0
 for d in docs:
-    if d["kind"] != "Deployment":
+    if d["kind"] not in ("Deployment", "StatefulSet", "Job", "CronJob"):
         continue
-    for c in d["spec"]["template"]["spec"]["containers"]:
+    spec = d["spec"]["jobTemplate"]["spec"] if d["kind"] == "CronJob" else d["spec"]
+    for c in spec["template"]["spec"]["containers"]:
         env = {e["name"]: e.get("value") for e in c.get("env") or []}
         if "DATABASE_URL" not in env:
             continue
         n += 1
         if env.get("REGION_ID") != region:
-            print(f"  \033[31mFAIL\033[0m {d['metadata']['name']}: REGION_ID is "
+            print(f"  \033[31mFAIL\033[0m {d['kind']}/{d['metadata']['name']}: REGION_ID is "
                   f"{env.get('REGION_ID')!r}, not {region!r}")
             rc = 1
 if not n:
-    print(f"  \033[31mFAIL\033[0m {sys.argv[1]}: no Deployment has a DATABASE_URL"); rc = 1
+    print(f"  \033[31mFAIL\033[0m {sys.argv[1]}: no workload has a DATABASE_URL"); rc = 1
 if not rc:
-    print(f"  \033[32mok\033[0m   {region}: all {n} Deployments with a database say so")
+    print(f"  \033[32mok\033[0m   {region}: all {n} workloads with a database say so")
 sys.exit(rc)
 PY
 done
