@@ -4954,7 +4954,10 @@ mod rotation_tests {
         }
         cleanup.commit().await.unwrap();
         assert!(waited, "the rotation waited for the confirm's row lock");
-        assert!(rotated.is_err(), "the rotation saw the confirm and failed");
+        assert!(
+            matches!(rotated, Err(ApiKeyError::EnrolmentChanged)),
+            "the rotation saw the confirm and failed: {rotated:?}"
+        );
         assert!(
             validated.unwrap().mfa_required,
             "the old key is live and confirmed"
