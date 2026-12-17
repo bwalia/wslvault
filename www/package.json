@@ -5,7 +5,9 @@
   "description": "Marketing site for WSLVault, served on GitHub Pages at wslvault.org.",
   "scripts": {
     "dev": "next dev",
+    "prebuild": "npm test",
     "build": "next build",
+    "prebuild:static": "npm test",
     "build:static": "NEXT_STATIC_EXPORT=true next build",
     "preview:static": "npx --yes serve out",
     "lint": "next lint",

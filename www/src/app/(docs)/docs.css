@@ -35,7 +35,6 @@
   html { scroll-behavior: auto; }
 }
 
-.doc-site .nav-links a[aria-current="page"] { color: #fff; }
 .doc-foot-brand { font-size: 15px; }
 .doc-foot-brand .brand-mark { width: 26px; height: 26px; }
 

@@ -26,7 +26,7 @@ const escapeHtml = (s: string) => s.replace(/[&<>"']/g, (c) => ENTITIES[c]);
 
 /** GitHub's heading id rule: lower-case, drop punctuation, each space becomes "-". */
 export const slugify = (text: string) =>
-  text.trim().toLowerCase().replace(/[^\p{L}\p{N}\s_-]/gu, "").replace(/\s/g, "-");
+  text.trim().toLowerCase().replace(/[^\p{L}\p{M}\p{N}\p{Pc} -]/gu, "").replace(/ /g, "-");
 
 /** The text of inline tokens. Raw HTML contributes nothing. */
 function plain(tokens: Token[]): string {
@@ -36,9 +36,10 @@ function plain(tokens: Token[]): string {
 }
 
 /**
- * Allows web, mail and in-page links, and site paths (which get the base path).
- * Anything else (relative paths, javascript:, data:) fails the build, as does a
- * link to a docs page that doesn't exist.
+ * Allows web, mail and in-page links, and the site's own pages (which get the
+ * base path): /, /docs, /docs/<slug> and /releases. Anything else (relative
+ * paths, javascript:, data:, a page that doesn't exist) fails the build.
+ * check-markdown.mjs checks that every #anchor exists.
  */
 function siteHref(href: string, docSlugs: ReadonlySet<string>): string {
   if (/^(https?:|mailto:|#)/i.test(href)) return href;
@@ -47,6 +48,7 @@ function siteHref(href: string, docSlugs: ReadonlySet<string>): string {
   let path = m[1];
   const doc = /^\/docs\/([^/]+)\/?$/.exec(path);
   if (doc && !docSlugs.has(doc[1])) throw new Error(`Markdown link "${href}": there is no docs page "${doc[1]}"`);
+  if (!doc && !/^\/((docs|releases)\/?)?$/.test(path)) throw new Error(`Markdown link "${href}": there is no page ${path}`);
   if (TRAILING_SLASH && !path.endsWith("/") && !/\.\w+$/.test(path)) path += "/";
   return BASE + path + m[2];
 }
@@ -58,12 +60,13 @@ function siteHref(href: string, docSlugs: ReadonlySet<string>): string {
  */
 export function renderMarkdown(src: string, docSlugs: ReadonlySet<string>): Doc {
   const headings: Heading[] = [];
-  const seen = new Map<string, number>();
+  const used = new Set<string>();
   const uniqueId = (text: string) => {
-    const id = slugify(text) || "section";
-    const n = seen.get(id) ?? 0;
-    seen.set(id, n + 1);
-    return n ? `${id}-${n}` : id;
+    const base = slugify(text) || "section";
+    let id = base;
+    for (let n = 1; used.has(id); n++) id = `${base}-${n}`;
+    used.add(id);
+    return id;
   };
 
   const md = new Marked({
@@ -71,6 +74,11 @@ export function renderMarkdown(src: string, docSlugs: ReadonlySet<string>): Doc 
     renderer: {
       html({ text }) {
         return escapeHtml(text);
+      },
+      // After an unclosed inline <code>, <pre>, <kbd> or <script>, marked marks the
+      // rest of the paragraph's text as already escaped and would pass it through raw.
+      text(token) {
+        return Renderer.prototype.text.call(this, { ...token, escaped: false } as Tokens.Text);
       },
       heading({ tokens, depth }) {
         const text = plain(tokens);
