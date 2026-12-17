@@ -122,6 +122,11 @@ pub enum ApiKeyError {
     #[error("api key store unavailable: {0}")]
     Storage(String),
 
+    /// The key's authenticator changed while a rotation re-wrapped it. A
+    /// race, not a failure: nothing was changed, and rotating again works.
+    #[error("the key's authenticator changed during the rotation; rotate it again")]
+    EnrolmentChanged,
+
     /// The crypto-service is unconfigured or failed. Nothing was changed.
     #[error("the crypto-service is unavailable: {0}")]
     CryptoUnavailable(String),
@@ -145,6 +150,7 @@ impl ApiKeyError {
             ApiKeyError::TokenIssuance(e) => e.status(),
             ApiKeyError::TenantNotFound(_) => StatusCode::NOT_FOUND,
             ApiKeyError::Storage(_) => StatusCode::INTERNAL_SERVER_ERROR,
+            ApiKeyError::EnrolmentChanged => StatusCode::CONFLICT,
             ApiKeyError::CryptoUnavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
             ApiKeyError::MissingTenantId(_) => StatusCode::BAD_REQUEST,
         }
@@ -162,6 +168,7 @@ impl ApiKeyError {
             ApiKeyError::TokenIssuance(e) => e.code(),
             ApiKeyError::TenantNotFound(_) => "tenant_not_found",
             ApiKeyError::Storage(_) => "storage_error",
+            ApiKeyError::EnrolmentChanged => "enrolment_changed",
             ApiKeyError::CryptoUnavailable(_) => "crypto_unavailable",
             ApiKeyError::MissingTenantId(_) => "missing_tenant_id",
         }
@@ -1187,9 +1194,7 @@ impl ApiKeyManager {
             .filter(mfa_store::TotpEnrolment::is_active)
             .map(|e| e.wrapped_secret);
         if now.as_deref() != carried.as_ref().map(|(read, _)| read.as_str()) {
-            return Err(ApiKeyError::Storage(
-                "the key's authenticator changed during the rotation; rotate it again".into(),
-            ));
+            return Err(ApiKeyError::EnrolmentChanged);
         }
         if let Some((_, rewrapped)) = &carried {
             mfa_store::carry_enrolment(scope.conn(), old_id, new.id, rewrapped)
@@ -1920,6 +1925,9 @@ pub async fn handle_revoke_api_key(
         (status = 401, description = "Missing or insufficient administrator credential"),
         (status = 403, description = "A superuser key, and the caller is not a superuser"),
         (status = 404, description = "API key not found"),
+        (status = 409, description = "The key is already revoked (`key_revoked`), or its authenticator changed during the rotation (`enrolment_changed`)"),
+        (status = 500, description = "The crypto-service refused the key's authenticator secret, or the store failed"),
+        (status = 503, description = "The key has an authenticator, and the crypto-service is missing, sealed or unreachable"),
     ),
     tag = "api-keys"
 )]
@@ -1972,7 +1980,14 @@ pub async fn handle_rotate_api_key(
         }
         Err(err) => {
             warn!(error = %err, key_id = %key_id, "failed to rotate api key");
-            err.into_response()
+            let revoked = matches!(err, ApiKeyError::KeyRevoked);
+            let mut resp = err.into_response();
+            // Revoked or rotated by someone else: a conflict, not the admin's
+            // own credential failing. The console signs out on any 401.
+            if revoked {
+                *resp.status_mut() = StatusCode::CONFLICT;
+            }
+            resp
         }
     }
 }
@@ -2885,9 +2900,16 @@ pub async fn handle_mfa_confirm(
         wslvault_storage::mfa_store::clear_failed_codes(scope.conn(), validated.key_id).await
     }
     .await;
-    if let Err(e) = confirmed {
-        error!(error = %e, "could not confirm the enrolment");
-        return unavailable();
+    match confirmed {
+        Ok(()) => {}
+        // Revoked after `relock`, by a plain revoke: it takes no enrolment lock.
+        Err(wslvault_core::VaultError::ValidationError { ref field, .. }) if field == "api_key" => {
+            return ApiKeyError::KeyRevoked.into_response()
+        }
+        Err(e) => {
+            error!(error = %e, "could not confirm the enrolment");
+            return unavailable();
+        }
     }
 
     // Without this the ScopedTx rolls back on drop and the confirmation is
@@ -4632,7 +4654,14 @@ mod rotation_tests {
             Some(("not the stored secret".into(), "x".into())),
         )
         .await;
-        assert!(failed.is_err());
+        let Err(changed) = failed else {
+            panic!("a stale enrolment was carried")
+        };
+        assert!(
+            matches!(changed, ApiKeyError::EnrolmentChanged),
+            "{changed}"
+        );
+        assert_eq!(changed.into_response().status(), StatusCode::CONFLICT);
         assert!(
             mgr.validate_key(&old.key).await.is_ok(),
             "old key still works"
@@ -4687,10 +4716,11 @@ mod rotation_tests {
         ));
         let validated = mgr.validate_key(&new_key).await.unwrap();
         assert!(validated.mfa_required && validated.is_superuser);
-        // A revoked key is not rotated again: 401 before any crypto call, so
-        // also with the crypto-service down.
+        // A revoked key is not rotated again: 409, not a 401 that would sign
+        // the admin out, and before any crypto call, so also with the
+        // crypto-service down.
         let (status, body) = rotate_route(&state_with(&pool, None), tenant, old.id).await;
-        assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
         assert_eq!(body["code"], "key_revoked");
         // The transaction checks too, for a rotation that read the key before
         // another revoked it.
@@ -4931,9 +4961,37 @@ mod rotation_tests {
         );
     }
 
-    /// A confirm, and a recovery-code reissue, that wait for the enrolment
-    /// row while a rotation holds it and revokes the key answer 401
-    /// `key_revoked`. Needs Postgres.
+    /// Until a backend is seen waiting on `holder`'s locks, or `call`
+    /// finishes, or 5 s pass. Whether it was seen.
+    async fn blocked_by<T>(pool: &DbPool, holder: i32, call: &tokio::task::JoinHandle<T>) -> bool {
+        for _ in 0..50 {
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+                  WHERE $1 = ANY (pg_blocking_pids(pid)))",
+            )
+            .bind(holder)
+            .fetch_one(pool.inner())
+            .await
+            .unwrap();
+            if waiting || call.is_finished() {
+                return waiting;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        false
+    }
+
+    async fn pid(conn: &mut sqlx::PgConnection) -> i32 {
+        sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(conn)
+            .await
+            .unwrap()
+    }
+
+    /// A confirm, and a recovery-code reissue, that wait in `relock` for the
+    /// enrolment row while a rotation holds it and revokes the key answer 401
+    /// `key_revoked`. So does a confirm whose key a plain revoke, which takes
+    /// no enrolment lock, revoked after `relock`. Needs Postgres.
     #[tokio::test]
     async fn a_confirm_or_reissue_that_waited_for_a_rotation_is_refused() {
         let Ok(url) = std::env::var("DATABASE_URL") else {
@@ -4961,8 +5019,11 @@ mod rotation_tests {
         let state = state_with(&pool, Some(crypto.clone()));
 
         let mut outcomes = Vec::new();
-        for reissue in [false, true] {
-            let name = if reissue { "reissue" } else { "confirm" };
+        for (name, reissue, late) in [
+            ("confirm", false, false),
+            ("reissue", true, false),
+            ("confirm, revoked after relock", false, true),
+        ] {
             let key = state
                 .manager
                 .create_key(key_request(tenant, name, false), "op")
@@ -4984,24 +5045,24 @@ mod rotation_tests {
             }
             scope.commit().await.unwrap();
 
-            // As a rotation does: the enrolment row first, then the revoke.
+            // As a rotation does: the enrolment row first.
             let mut rotating = pool.begin_tenant(&tid).await.unwrap();
-            let holder: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
-                .fetch_one(rotating.conn())
-                .await
-                .unwrap();
+            let holder = pid(rotating.conn()).await;
             sqlx::query("SELECT 1 FROM shared.mfa_totp WHERE api_key_id = $1 FOR UPDATE")
                 .bind(key.id)
                 .execute(rotating.conn())
                 .await
                 .unwrap();
-            assert!(api_key_store::revoke(rotating.conn(), key.id, tenant)
-                .await
-                .unwrap());
 
+            // A right code only where the request must get past `relock`.
+            let code = if late {
+                crate::mfa::code_at(&secret, Utc::now().timestamp())
+            } else {
+                "000000".into()
+            };
             let req = MfaConfirmRequest {
                 api_key: key.key.clone(),
-                code: "000000".into(),
+                code,
             };
             let call = {
                 let state = state.clone();
@@ -5025,23 +5086,26 @@ mod rotation_tests {
                     )
                 })
             };
-            // Until the request is seen waiting for the row (or 5 s pass).
-            let mut waited = false;
-            for _ in 0..50 {
-                waited = sqlx::query_scalar(
-                    "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
-                      WHERE $1 = ANY (pg_blocking_pids(pid)))",
-                )
-                .bind(holder)
-                .fetch_one(pool.inner())
-                .await
-                .unwrap();
-                if waited || call.is_finished() {
-                    break;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            // The request waits in `relock`, having read the key as live.
+            let mut waited = blocked_by(&pool, holder, &call).await;
+            if late {
+                // Revoked by another transaction, which `relock` does not
+                // wait for: the confirm waits for it when it sets
+                // `mfa_required`.
+                let mut revoking = pool.begin_tenant(&tid).await.unwrap();
+                let revoker = pid(revoking.conn()).await;
+                assert!(api_key_store::revoke(revoking.conn(), key.id, tenant)
+                    .await
+                    .unwrap());
+                rotating.commit().await.unwrap();
+                waited &= blocked_by(&pool, revoker, &call).await;
+                revoking.commit().await.unwrap();
+            } else {
+                assert!(api_key_store::revoke(rotating.conn(), key.id, tenant)
+                    .await
+                    .unwrap());
+                rotating.commit().await.unwrap();
             }
-            rotating.commit().await.unwrap();
             outcomes.push((name, waited, call.await.unwrap()));
         }
 
