@@ -1162,7 +1162,7 @@ mod tests {
         let err = rollback_secret(scope.conn(), &tid, path, 1, "test")
             .await
             .unwrap_err();
-        drop(scope);
+        scope.rollback().await.unwrap();
         assert!(refused_by_it(&err), "{err:?}");
         let err = rotate(&pool, &tid, None).await.unwrap_err();
         assert!(refused_by_it(&err), "{err:?}");
@@ -1293,8 +1293,11 @@ mod tests {
         )
         .await
         .unwrap_err();
-        drop(writing);
-        drop(holding);
+        // Roll back before the next write: a dropped transaction's ROLLBACK is
+        // sent later, by the task returning its connection to the pool, so its
+        // locks could still be held and the write would see the rotation pending.
+        writing.rollback().await.unwrap();
+        holding.rollback().await.unwrap();
         assert!(matches!(err, VaultError::RotationPending { .. }), "{err:?}");
         assert_eq!(write(&pool, &tid).await.unwrap(), 11);
 
@@ -1330,8 +1333,8 @@ mod tests {
         .bind(tenant)
         .execute(probe.conn())
         .await;
-        drop(probe);
-        drop(writing);
+        probe.rollback().await.unwrap();
+        writing.rollback().await.unwrap();
         assert!(held.is_ok(), "confirm locked the rotation first: {held:?}");
         assert_eq!(confirming.await.unwrap().unwrap().1, 13);
         assert_eq!(write(&pool, &tid).await.unwrap(), 14);

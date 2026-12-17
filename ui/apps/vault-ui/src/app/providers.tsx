@@ -4,7 +4,7 @@ import { SWRConfig } from 'swr'
 import { useEffect, type ReactNode } from 'react'
 import { VaultTransitionHost } from '@/components/VaultTransitionHost'
 import { ApiError } from '@/lib/fetcher'
-import { useAuth } from '@/contexts/AuthContext'
+import { useAuth, sessionHold } from '@/contexts/AuthContext'
 
 /**
  * Catch-all for promise rejections nobody handled.
@@ -53,6 +53,10 @@ export function Providers({ children }: { children: ReactNode }) {
         revalidateOnReconnect: true,
         dedupingInterval: 2000,
         errorRetryCount: 2,
+
+        // Nothing is fetched while the session is held open past its end
+        // (see `sessionHold`): every request would 401 and sign out.
+        isPaused: () => sessionHold.active,
 
         // Never retry what will never succeed: 401 needs re-auth, 403 needs a
         // policy change, 404 means it's gone. Hammering them wastes requests

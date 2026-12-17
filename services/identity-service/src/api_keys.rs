@@ -1479,19 +1479,19 @@ impl AdminAuth {
                 .await
                 .map_err(|_| AdminRejection::Unauthenticated)?;
 
-        // Revocation, and the deletion of the token's tenant, are checked
-        // before the claims grant anything, so a revoked token cannot mint
-        // keys. This gate verifies tokens itself rather than going through
-        // `resolve_identity`, so it does not inherit that function's
-        // revocation check and had none of its own: a revoked administrator
-        // token could call POST /v1/api-keys, receive a working key, and
-        // exchange it for clean tokens. Every Bearer path of this gate comes
-        // through here. After the verify: the tenant is a claim.
+        // Revocation (of the token or of its API key), and the deletion of the
+        // token's tenant, are checked before the claims grant anything, so a
+        // revoked token cannot mint keys. This gate verifies tokens itself
+        // rather than going through `resolve_identity`, so it does not inherit
+        // that function's revocation check and had none of its own: a revoked
+        // administrator token could call POST /v1/api-keys, receive a working
+        // key, and exchange it for clean tokens. Every Bearer path of this gate
+        // comes through here. After the verify: the tenant and subject are claims.
         //
         // Fails closed. An unreachable revocation list denies the request,
         // because answering "not revoked" when the answer is unknown is exactly
         // how a revoked credential keeps working.
-        match wslvault_core::auth::is_token_revoked(bearer, &claims.tenant_id).await {
+        match wslvault_core::auth::is_token_revoked(bearer, &claims.tenant_id, &claims.sub).await {
             Ok(false) => Ok(claims),
             Ok(true) => {
                 warn!(
@@ -2107,8 +2107,6 @@ pub async fn handle_auth_api_key(
                     .issue(crate::mfa::PendingChallenge {
                         api_key_id: validation_result.key_id,
                         tenant_id: validation_result.tenant_id.clone(),
-                        policies: validation_result.policies.clone(),
-                        superuser: validation_result.is_superuser,
                         expires_at: crate::mfa::challenge_expiry(),
                     })
                     .await;
@@ -2267,6 +2265,34 @@ pub async fn handle_mfa_verify(
                 .into_response();
         }
     };
+    // The key as it is now, not as the login found it up to two minutes ago.
+    // Before the code is checked, so a revoked (or rotated) key's challenge
+    // spends no TOTP step and counts no wrong code. And the token carries the
+    // key's current policies and superuser flag. A revocation that commits
+    // after this read is caught where every token is checked: a token whose
+    // `sub` names a revoked key is refused (`revocation_store::is_revoked`).
+    // (`mfa_scope` has parsed the tenant; the nil id would match no key.)
+    let tenant = Uuid::parse_str(pending.tenant_id.trim()).unwrap_or_default();
+    let key = match api_key_store::find_by_id(scope.conn(), pending.api_key_id, tenant).await {
+        Ok(Some(k)) if k.revoked_at.is_none() => k,
+        Ok(_) => {
+            warn!(key_id = %pending.api_key_id, "MFA refused: the key was revoked since the login");
+            return ApiKeyError::KeyRevoked.into_response();
+        }
+        Err(e) => {
+            error!(error = %e, "API key lookup failed");
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(serde_json::json!({ "message": "could not verify the second factor" })),
+            )
+                .into_response();
+        }
+    };
+    // Answered as the login answers an expired key (`validate_key`).
+    if key.expires_at.is_some_and(|t| Utc::now() > t) {
+        warn!(key_id = %pending.api_key_id, "MFA refused: the key expired since the login");
+        return ApiKeyError::KeyExpired.into_response();
+    }
     let enrolment = match wslvault_storage::mfa_store::find(scope.conn(), pending.api_key_id).await
     {
         Ok(Some(e)) if e.is_active() => e,
@@ -2324,8 +2350,8 @@ pub async fn handle_mfa_verify(
         &state,
         &pending.api_key_id.to_string(),
         &pending.tenant_id,
-        pending.policies.clone(),
-        pending.superuser,
+        key.policies.clone(),
+        key.is_superuser,
     )
     .await
     {
@@ -2333,7 +2359,7 @@ pub async fn handle_mfa_verify(
         Err(err) => return err.into_response(),
     };
 
-    if pending.superuser {
+    if key.is_superuser {
         warn!(
             key_id = %pending.api_key_id,
             "SUPERUSER token issued after MFA — grants cross-tenant access"
@@ -2355,7 +2381,7 @@ pub async fn handle_mfa_verify(
             token,
             expires_at,
             tenant_id: pending.tenant_id.clone(),
-            policies: pending.policies.clone(),
+            policies: key.policies,
             lease_id,
         }),
     )
@@ -4423,12 +4449,17 @@ mod tests {
         ));
     }
 
-    /// The gate asks the revocation checker about the token's own tenant, so
-    /// a deleted tenant's administrator cannot mint keys with a token it still
-    /// holds. A lookup that fails refuses the token too.
+    /// The gate asks the revocation checker about the token's own tenant and
+    /// subject, so a deleted tenant's administrator, or a revoked key's, cannot
+    /// mint keys with a token it still holds. A lookup that fails refuses the
+    /// token too.
     #[tokio::test]
     async fn the_gate_refuses_a_deleted_tenants_token() {
         crate::api_keys::test_revocation::install();
+        crate::api_keys::test_revocation::REVOKED
+            .lock()
+            .unwrap()
+            .push("revoked-admin-key".into());
 
         let tm = TokenManager::new(b"test-secret-that-is-at-least-32-bytes!!");
         let auth = AdminAuth::new(tm.clone(), None, "ops:admin");
@@ -4456,13 +4487,34 @@ mod tests {
             matches!(outcomes[2], Err(AdminRejection::Unauthenticated)),
             "fails closed"
         );
+
+        let (token, _) = tm
+            .issue_token(
+                "revoked-admin-key",
+                "live-tenant",
+                vec!["ops:admin".into()],
+                3600,
+            )
+            .expect("issue");
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::header::AUTHORIZATION,
+            format!("Bearer {token}").parse().unwrap(),
+        );
+        assert!(
+            matches!(
+                auth.authenticate(&headers).await,
+                Err(AdminRejection::Unauthenticated)
+            ),
+            "a revoked key's token"
+        );
     }
 }
 
 /// The process-wide revocation checker for this crate's tests. It can be
 /// installed only once per process, so every test that needs one installs
-/// this one, whichever runs first. It refuses tokens in [`REVOKED`] and every
-/// token of [`DELETED_TENANT`], fails for [`UNREACHABLE_TENANT`] as a lookup
+/// this one, whichever runs first. It refuses tokens, and subjects, in
+/// [`REVOKED`] and every token of [`DELETED_TENANT`], fails for [`UNREACHABLE_TENANT`] as a lookup
 /// that cannot reach the database would, and passes everything else, so no
 /// other test notices it.
 #[cfg(test)]
@@ -4479,11 +4531,14 @@ pub(crate) mod test_revocation {
             &self,
             token: &str,
             tenant_id: &str,
+            principal_id: &str,
         ) -> Result<bool, wslvault_core::auth::AuthFailure> {
             if tenant_id == UNREACHABLE_TENANT {
                 return Err(wslvault_core::auth::AuthFailure("unreachable".into()));
             }
-            Ok(tenant_id == DELETED_TENANT || REVOKED.lock().unwrap().iter().any(|t| t == token))
+            let revoked = REVOKED.lock().unwrap();
+            Ok(tenant_id == DELETED_TENANT
+                || revoked.iter().any(|t| t == token || t == principal_id))
         }
     }
 
@@ -5152,6 +5207,300 @@ mod rotation_tests {
             assert_eq!(status, StatusCode::UNAUTHORIZED, "{name}: {body}");
             assert_eq!(body["code"], "key_revoked", "{name}");
         }
+    }
+
+    async fn json_of(resp: axum::response::Response) -> (StatusCode, serde_json::Value) {
+        let status = resp.status();
+        let body = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        (status, serde_json::from_slice(&body).unwrap())
+    }
+
+    /// `POST /v1/auth/api-key`.
+    async fn login(state: &ApiKeyState, key: &str) -> (StatusCode, serde_json::Value) {
+        let req = ApiKeyAuthRequest {
+            api_key: key.into(),
+        };
+        json_of(
+            handle_auth_api_key(State(state.clone()), Json(req))
+                .await
+                .into_response(),
+        )
+        .await
+    }
+
+    /// `POST /v1/auth/mfa/totp`.
+    async fn verify(
+        state: &ApiKeyState,
+        challenge: &str,
+        code: &str,
+    ) -> (StatusCode, serde_json::Value) {
+        let req = crate::mfa::VerifyRequest {
+            challenge: challenge.into(),
+            code: code.into(),
+        };
+        json_of(
+            handle_mfa_verify(State(state.clone()), Json(req))
+                .await
+                .into_response(),
+        )
+        .await
+    }
+
+    /// Whether the token check refuses `token`, asked as `resolve_identity`
+    /// asks it: with the token's own `tenant_id` and `sub` claims.
+    async fn refused(pool: &DbPool, state: &ApiKeyState, token: &serde_json::Value) -> bool {
+        let token = token.as_str().unwrap();
+        let claims = state.token_manager.validate_token(token).unwrap();
+        wslvault_storage::revocation_store::is_revoked(pool, token, &claims.tenant_id, &claims.sub)
+            .await
+            .unwrap()
+    }
+
+    /// Whether this role sees `key`'s row through the raw pool: not when RLS
+    /// applies to it, as it does to `wslvault_app`, so the token check cannot
+    /// see the key either (see `revocation_store::is_revoked`).
+    async fn visible(pool: &DbPool, key: Uuid) -> bool {
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM shared.api_keys WHERE id = $1)")
+            .bind(key)
+            .fetch_one(pool.inner())
+            .await
+            .unwrap()
+    }
+
+    /// An MFA login reads the key again before it checks the code: a key
+    /// revoked or expired since the challenge is refused as that key's login
+    /// is, without spending a TOTP step or counting a wrong code, and a key
+    /// whose grants changed gets a token with its grants as they are now,
+    /// whose `sub` is the key. Needs Postgres.
+    #[tokio::test]
+    async fn an_mfa_login_reads_the_key_again() {
+        let Ok(url) = std::env::var("DATABASE_URL") else {
+            return;
+        };
+        let config = wslvault_core::config::DatabaseConfig {
+            url,
+            ..Default::default()
+        };
+        let pool = DbPool::connect(&config).await.expect("connect");
+        let tenant = Uuid::now_v7();
+        let mut setup = pool.begin_cross_tenant("test setup").await.unwrap();
+        sqlx::query(
+            "INSERT INTO system.tenants (id, slug, display_name, tier, root_key_id)
+             VALUES ($1, $2, 'mfa re-read test', 'shared', 'test')",
+        )
+        .bind(tenant)
+        .bind(format!("mfa-reread-{tenant}"))
+        .execute(setup.conn())
+        .await
+        .unwrap();
+        setup.commit().await.unwrap();
+        let tid = TenantId(tenant);
+        let crypto = crate::crypto_client::fake().await;
+        let state = state_with(&pool, Some(crypto.clone()));
+        let now = Utc::now().timestamp();
+        let used_step = crate::mfa::step_at(now) - 10;
+        // Enrolled as the routes do it, its last step well in the past.
+        let enrol = |id: Uuid| {
+            let (pool, crypto, tid) = (&pool, &crypto, &tid);
+            async move {
+                let secret = crate::mfa::generate_secret().unwrap();
+                let wrapped = crypto
+                    .wrap(tenant.to_string(), secret.as_bytes(), totp_aad(id))
+                    .await
+                    .unwrap();
+                let mut scope = pool.begin_tenant(tid).await.unwrap();
+                mfa_store::upsert_pending(scope.conn(), id, tenant, &wrapped)
+                    .await
+                    .unwrap();
+                mfa_store::confirm(scope.conn(), id, &wrapped, used_step)
+                    .await
+                    .unwrap();
+                scope.commit().await.unwrap();
+                secret
+            }
+        };
+
+        // Revoked, or expired, between the challenge and the code: answered
+        // as the login answers such a key.
+        for (name, answer) in [("revoked", "key_revoked"), ("expired", "key_expired")] {
+            let key = state
+                .manager
+                .create_key(key_request(tenant, name, false), "op")
+                .await
+                .unwrap();
+            let secret = enrol(key.id).await;
+            let (status, body) = login(&state, &key.key).await;
+            assert_eq!(status, StatusCode::OK, "{name}: {body}");
+            let challenge = body["challenge"].as_str().unwrap().to_string();
+            if name == "revoked" {
+                state
+                    .manager
+                    .revoke_key(key.id, &tenant.to_string())
+                    .await
+                    .unwrap();
+            } else {
+                let mut scope = pool.begin_tenant(&tid).await.unwrap();
+                sqlx::query(
+                    "UPDATE shared.api_keys SET expires_at = now() - interval '1 second'
+                      WHERE id = $1",
+                )
+                .bind(key.id)
+                .execute(scope.conn())
+                .await
+                .unwrap();
+                scope.commit().await.unwrap();
+            }
+            let (status, body) =
+                verify(&state, &challenge, &crate::mfa::code_at(&secret, now)).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{name}: {body}");
+            assert_eq!(body["code"], answer, "{name}");
+            let mut scope = pool.begin_tenant(&tid).await.unwrap();
+            let enrolment = mfa_store::find(scope.conn(), key.id)
+                .await
+                .unwrap()
+                .unwrap();
+            let failures: i32 = sqlx::query_scalar(
+                "SELECT failed_attempts FROM shared.mfa_totp WHERE api_key_id = $1",
+            )
+            .bind(key.id)
+            .fetch_one(scope.conn())
+            .await
+            .unwrap();
+            scope.commit().await.unwrap();
+            assert_eq!(enrolment.last_used_step, used_step, "{name}: no step spent");
+            assert_eq!(failures, 0, "{name}: no wrong code counted");
+        }
+
+        // Demoted, and its policies changed, between the challenge and the
+        // code: the token carries what the key grants now. The superuser
+        // claim it had at the challenge could not be issued here at all
+        // (no per-tenant signing keys), so keeping it would fail the login.
+        let changed = state
+            .manager
+            .create_key(key_request(tenant, "changed", true), "op")
+            .await
+            .unwrap();
+        let secret = enrol(changed.id).await;
+        let (status, body) = login(&state, &changed.key).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let challenge = body["challenge"].as_str().unwrap().to_string();
+        let mut scope = pool.begin_tenant(&tid).await.unwrap();
+        sqlx::query(
+            "UPDATE shared.api_keys SET policies = '{write}', is_superuser = false WHERE id = $1",
+        )
+        .bind(changed.id)
+        .execute(scope.conn())
+        .await
+        .unwrap();
+        scope.commit().await.unwrap();
+        let (status, body) = verify(&state, &challenge, &crate::mfa::code_at(&secret, now)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["policies"], serde_json::json!(["write"]));
+        let claims = state
+            .token_manager
+            .validate_token(body["token"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(claims.policies, vec!["write".to_string()]);
+        assert!(!claims.superuser);
+        // Its `sub` names the key: revoking the key refuses the token.
+        let token = body["token"].clone();
+        assert!(!refused(&pool, &state, &token).await, "a live key's token");
+        state
+            .manager
+            .revoke_key(changed.id, &tenant.to_string())
+            .await
+            .unwrap();
+        assert_eq!(
+            refused(&pool, &state, &token).await,
+            visible(&pool, changed.id).await,
+            "a revoked key's token"
+        );
+
+        let mut cleanup = pool.begin_cross_tenant("test cleanup").await.unwrap();
+        for sql in [
+            "DELETE FROM shared.api_keys WHERE tenant_id = $1",
+            "DELETE FROM system.tenants WHERE id = $1",
+        ] {
+            sqlx::query(sql)
+                .bind(tenant)
+                .execute(cleanup.conn())
+                .await
+                .unwrap();
+        }
+        cleanup.commit().await.unwrap();
+    }
+
+    /// Rotating a key ends the sessions of the key it replaces: the old key's
+    /// token is refused at once, and the new key's is accepted. Under a role
+    /// RLS applies to, the check cannot see the key and lets the old token
+    /// through (`revocation_store::is_revoked`); this pins that too. Needs
+    /// Postgres.
+    #[tokio::test]
+    async fn a_rotated_keys_tokens_are_refused() {
+        let Ok(url) = std::env::var("DATABASE_URL") else {
+            return;
+        };
+        let config = wslvault_core::config::DatabaseConfig {
+            url,
+            ..Default::default()
+        };
+        let pool = DbPool::connect(&config).await.expect("connect");
+        let tenant = Uuid::now_v7();
+        let mut setup = pool.begin_cross_tenant("test setup").await.unwrap();
+        sqlx::query(
+            "INSERT INTO system.tenants (id, slug, display_name, tier, root_key_id)
+             VALUES ($1, $2, 'rotated token test', 'shared', 'test')",
+        )
+        .bind(tenant)
+        .bind(format!("rotated-token-{tenant}"))
+        .execute(setup.conn())
+        .await
+        .unwrap();
+        setup.commit().await.unwrap();
+        let state = state_with(&pool, None);
+        let old = state
+            .manager
+            .create_key(key_request(tenant, "ci", false), "op")
+            .await
+            .unwrap();
+        // Asked with the login token's own claims, so its `sub` must be the
+        // key's id for the rotation to refuse it.
+        let (status, body) = login(&state, &old.key).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let old_token = body["token"].clone();
+        assert!(
+            !refused(&pool, &state, &old_token).await,
+            "before the rotation"
+        );
+
+        let (status, body) = rotate_route(&state, tenant, old.id).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let (status, body) = login(&state, body["key"].as_str().unwrap()).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            refused(&pool, &state, &old_token).await,
+            visible(&pool, old.id).await,
+            "the old key's token"
+        );
+        assert!(
+            !refused(&pool, &state, &body["token"]).await,
+            "the new key's token"
+        );
+
+        let mut cleanup = pool.begin_cross_tenant("test cleanup").await.unwrap();
+        for sql in [
+            "DELETE FROM shared.api_keys WHERE tenant_id = $1",
+            "DELETE FROM system.tenants WHERE id = $1",
+        ] {
+            sqlx::query(sql)
+                .bind(tenant)
+                .execute(cleanup.conn())
+                .await
+                .unwrap();
+        }
+        cleanup.commit().await.unwrap();
     }
 }
 

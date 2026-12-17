@@ -449,11 +449,17 @@ fn verify_token(token: &str) -> Result<TokenClaims, AuthFailure> {
 /// The checker **fails closed**: an error is treated as "do not authenticate".
 ///
 /// A token is also refused when `tenant_id`, its own verified `tenant_id`
-/// claim, names no live tenant: deleting a tenant must cut off the tokens it
-/// already holds, not only stop new logins.
+/// claim, names no live tenant, or when `principal_id`, its verified `sub`,
+/// names a revoked API key: deleting a tenant or revoking (or rotating) a key
+/// must cut off the tokens it already holds, not only stop new logins.
 #[async_trait::async_trait]
 pub trait TokenRevocation: Send + Sync {
-    async fn is_revoked(&self, token: &str, tenant_id: &str) -> Result<bool, AuthFailure>;
+    async fn is_revoked(
+        &self,
+        token: &str,
+        tenant_id: &str,
+        principal_id: &str,
+    ) -> Result<bool, AuthFailure>;
 }
 
 static TOKEN_REVOCATION: once_cell::sync::OnceCell<std::sync::Arc<dyn TokenRevocation>> =
@@ -484,10 +490,15 @@ fn token_revocation() -> Option<&'static std::sync::Arc<dyn TokenRevocation>> {
 /// development configuration, which warns loudly at startup; a deployment with
 /// `DATABASE_URL` set always has one.
 ///
-/// `tenant_id` must come from the token's verified claims.
-pub async fn is_token_revoked(token: &str, tenant_id: &str) -> Result<bool, AuthFailure> {
+/// `tenant_id` and `principal_id` (`sub`) must come from the token's verified
+/// claims.
+pub async fn is_token_revoked(
+    token: &str,
+    tenant_id: &str,
+    principal_id: &str,
+) -> Result<bool, AuthFailure> {
     match token_revocation() {
-        Some(checker) => checker.is_revoked(token, tenant_id).await,
+        Some(checker) => checker.is_revoked(token, tenant_id, principal_id).await,
         None => Ok(false),
     }
 }
@@ -611,10 +622,14 @@ pub async fn resolve_identity(headers: &HeaderMap) -> Result<Identity, AuthFailu
     if let Some(token) = extract_token(headers) {
         let claims = verify_token_async(&token).await?;
         if let Some(checker) = token_revocation() {
-            match checker.is_revoked(&token, &claims.tenant_id).await {
+            match checker
+                .is_revoked(&token, &claims.tenant_id, &claims.sub)
+                .await
+            {
                 Ok(true) => {
                     return Err(AuthFailure(
-                        "token has been revoked, or its tenant has been deleted".to_string(),
+                        "token or its API key has been revoked, or its tenant has been deleted"
+                            .to_string(),
                     ));
                 }
                 Ok(false) => {}
@@ -901,33 +916,43 @@ mod tests {
         );
     }
 
-    /// The revocation checker is asked about the token's own verified tenant:
-    /// that is how deleting a tenant cuts off its tokens. The checker here
-    /// refuses one tenant only, so installing it process-wide changes no other
-    /// test.
+    /// The revocation checker is asked about the token's own verified tenant
+    /// and subject: that is how deleting a tenant, or revoking an API key, cuts
+    /// off its tokens. The checker here refuses one tenant and one subject
+    /// only, so installing it process-wide changes no other test.
     #[tokio::test]
-    async fn the_checker_is_asked_about_the_tokens_tenant() {
+    async fn the_checker_is_asked_about_the_tokens_tenant_and_subject() {
         use jsonwebtoken::{encode, EncodingKey, Header};
 
-        struct RefuseOneTenant;
+        struct RefuseOne;
         #[async_trait::async_trait]
-        impl TokenRevocation for RefuseOneTenant {
-            async fn is_revoked(&self, _token: &str, tenant_id: &str) -> Result<bool, AuthFailure> {
-                Ok(tenant_id == "deleted-tenant")
+        impl TokenRevocation for RefuseOne {
+            async fn is_revoked(
+                &self,
+                _token: &str,
+                tenant_id: &str,
+                principal_id: &str,
+            ) -> Result<bool, AuthFailure> {
+                Ok(tenant_id == "deleted-tenant" || principal_id == "revoked-key")
             }
         }
-        set_token_revocation(std::sync::Arc::new(RefuseOneTenant));
+        set_token_revocation(std::sync::Arc::new(RefuseOne));
 
         let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         std::env::set_var(JWT_SECRET_ENV, "test-secret-at-least-32-bytes-long!!");
         std::env::remove_var(TRUST_GATEWAY_HEADERS_ENV);
         let mut results = Vec::new();
-        for tenant in ["deleted-tenant", "acme"] {
-            // One subject for both: a checker asked about it refuses both.
+        for (tenant, sub) in [
+            ("deleted-tenant", "deleted-tenant"),
+            ("acme", "deleted-tenant"),
+            ("acme", "revoked-key"),
+        ] {
+            // The second's subject names the refused tenant: a checker asked
+            // about the wrong claim refuses it.
             let token = encode(
                 &Header::new(Algorithm::HS256),
                 &serde_json::json!({
-                    "sub": "deleted-tenant",
+                    "sub": sub,
                     "tenant_id": tenant,
                     "policies": [],
                     "exp": chrono::Utc::now().timestamp() + 3600,
@@ -942,6 +967,7 @@ mod tests {
 
         assert!(results[0].is_err(), "a deleted tenant's token is refused");
         assert_eq!(results[1].as_ref().unwrap().tenant_id, "acme");
+        assert!(results[2].is_err(), "a revoked key's token is refused");
     }
 
     /// Every service holds the shared secret, so a superuser claim under it is

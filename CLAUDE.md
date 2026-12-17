@@ -90,9 +90,11 @@ Helm's `HTTP_PORT`/`GRPC_PORT` env vars are **ignored** by the binaries. Each bi
    - There are 8 recovery codes.
    - 5 wrong codes (TOTP or recovery, at login, at enrolment confirm or at recovery-code reissue) lock the key's second factor for 15 min (migration 038). Each further wrong code doubles the lock, up to 24 h. Only a correct code resets the count. The 429 says how long is left (a lock set by hand to `'infinity'` reads as 24 h). `mfa_store::locked_out_for` takes a row lock, so parallel guesses queue. There is no admin unlock: wait it out, or create a new key and enrol it again. Rotating the key carries the lock with it (#159). The count, the lock and the replay window reach the other regions (055; see Replication).
    - The challenge store is **in-process**, so multiple replicas need session affinity.
+   - The challenge names only the key. The verify re-reads the key before it checks the code: a key revoked (or rotated) since the challenge gets 401 `key_revoked` and spends no step and no wrong-code count. The token carries the key's policies and superuser flag as they are at the verify.
 4. Enrolment routes (`/v1/auth/mfa/totp/{enroll,confirm,recovery-codes}`) are authorised by the pasted API key. `GET …/status` is authorised by the session token.
 5. `mfa_store::confirm` also sets `mfa_required`, and refuses a revoked key.
 6. Rotating a key (`POST /v1/api-keys/:id/rotate`) revokes it and creates its replacement in one transaction. The replacement takes over the confirmed authenticator (re-wrapped for its id), the recovery codes, the replay window and the lockout. So rotating a key with an authenticator needs the crypto-service (503 `crypto_unavailable` when it is missing, sealed or unreachable; the old key stays live). A revoked key is not rotated (409 `key_revoked`, not 401: the console signs out on any 401). An authenticator that changed during the rotation answers 409 `enrolment_changed`, and nothing changed; rotate again. A pending enrolment is not carried. Peers get the carried enrolment with its replay window and lockout (055).
+7. Revoking or rotating a key ends its live sessions at once: every service with a database refuses each token whose `sub` is the key's id on its next request (see Verifying a request; agent-proxy does not, see Known issues). So after a rotation the holder must sign in with the new key. The console, rotating the key it is signed in with, pauses every fetch (`sessionHold`), shows the new key, and signs out when that window closes.
 
 ### JWT
 
@@ -119,6 +121,7 @@ Helm's `HTTP_PORT`/`GRPC_PORT` env vars are **ignored** by the binaries. Each bi
    - EdDSA is verified via the JWKS (`VAULT_JWKS_URL`). The key set is trusted for 300 s (`JWKS_CACHE_TTL`), then fetched again; an unknown kid also triggers a fetch, and no fetch runs within 10 s of the last (`JWKS_MIN_REFETCH`). If a refetch fails, the keys already known keep verifying for up to 1 h (`JWKS_MAX_STALE`). So a retired key stops verifying within 5 minutes, not seconds. Otherwise HS256.
    - `validate_aud=false`.
    - Then the revocation list (`system.revoked_tokens`, SHA-256 of the token) is checked, fail-closed, **but only if** the service called `revocation_store::install_auth_revocation_checker`. Every service with a database installs it (region-health once its pool connects); a new service must too.
+   - The same query refuses a token whose `sub` is the id of a revoked API key of the token's tenant (an API-key login's `sub` is the key's id), in each region once the revocation reaches it. Only a key that exists and is revoked: a service account's `sub` is a UUID that is no key's id, and other methods' are not UUIDs. identity's `AdminAuth` gate and gRPC `ValidateToken` ask the same question. agent-proxy, which has no database, does not (Known issues).
    - The same query refuses a token whose `tenant_id` claim names no live tenant (deleted, missing, or not a UUID), so deleting a tenant cuts off every one of its tokens on the next request, in each region once the deletion reaches it. Header-tier identities (above) skip this check and the revocation list. The deletion (local or replicated) also retires the tenant's signing keys, and the JWKS and `by_kid` never serve a deleted tenant's keys. That reaches agent-proxy, the one token verifier with no database, within the JWKS times above; its broker also keeps brokered secret values for up to 60 s (`VAULT_AGENT_PROXY_SECRET_TTL_SECS`).
    - Deleting a tenant that holds an active superuser API key is refused (409): it would disable those keys in every region (and lock every superuser out if they are the platform's only ones), and a deleted tenant cannot be restored. A superuser key created while the delete runs is not seen.
 
@@ -215,6 +218,7 @@ Everything else uses the raw pool.
 
 Also:
 - The `pki.*` schema has no RLS. `wslvault_app` has only SELECT, DELETE on it (051, for erasure).
+- `revocation_store::is_revoked` (every authenticated request) reads `system.revoked_tokens` and `shared.api_keys` through the raw pool. Under `wslvault_app` it sees none of their rows, so revoked tokens and revoked keys' tokens are let through (fail open). This blocks the switch; the planned fix is a SECURITY DEFINER `system.token_refused`.
 - Migration 029's grants never ran on existing installs.
 - Test harness: `.github/workflows/gitops-validate.yml`. It covers `shared.secrets` only.
 
@@ -335,6 +339,7 @@ Ports 8088, 3011 and 6379 are often held by the user's **other** projects' conta
 - **Helm boots crypto from `VAULT_ROOT_KEY`**, not the Shamir seal.
 - **transit-engine still gets `VAULT_ROOT_KEY`** (C11 residual). Its keys are wrapped by crypto-service since 052, but while the variable is set transit reads the legacy copies in `wrapped_key` and keeps writing them, so a compromised transit pod still yields the root key. Removing it is a separate, later change in which transit verifies each version (unwraps both copies, compares) before blanking its legacy copy, row by row. **Never blank `wrapped_key` by hand**: a crypto-service copy can exist and still not unwrap. 052's header has a progress query (versions still lacking a crypto-service copy); an empty result is not enough to blank anything.
 - **crypto `Decrypt` is an oracle for any holder of `VAULT_INTERNAL_TOKEN`.** It takes the tenant from the request, so any internal caller can unwrap any tenant's DEK-wrapped data, transit keys and signing keys included, given the blob and its AAD. Only the token and NetworkPolicy stand in front of it.
+- **agent-proxy checks no revocation.** It has no database and installs no checker, so a revoked token, or a revoked API key's token, keeps passing its `resolve_identity` until the token expires (1 h for a login), and it brokers the route's upstream credential for it. A deleted tenant's token stops there only when its signing key leaves the JWKS (see Verifying a request).
 - **`GatewayAuth` does nothing while `VAULT_GATEWAY_SECRET` is unset**, and it is unset in Helm.
 - **Audit**: truncating the tail of the chain is undetectable.
 - **Replication**:
