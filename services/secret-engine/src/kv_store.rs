@@ -58,7 +58,9 @@ pub struct RotationInfo {
 /// on whether a `DATABASE_URL` environment variable is present.
 #[async_trait]
 pub trait SecretStoreBackend: Send + Sync + std::fmt::Debug {
-    /// Read a secret version. If `version` is `None`, returns the current live version.
+    /// Read a secret version. If `version` is `None`, returns the current live
+    /// version. A destroyed or soft-deleted version is refused:
+    /// see `secret_store::check_readable`.
     async fn get(
         &self,
         tenant_id: &str,
@@ -133,9 +135,9 @@ pub trait SecretStoreBackend: Send + Sync + std::fmt::Debug {
 
     /// What a rollback to `target_version` writes again, read in one scope:
     /// that version, and the current version a write's CAS names, so a write
-    /// landing before the rollback's is not silently replaced. A destroyed
-    /// version is `VersionDestroyed`, as a read of it; a soft-deleted one, or
-    /// a rotation's candidate, is `SecretNotFound`.
+    /// landing before the rollback's is not silently replaced. A destroyed or
+    /// soft-deleted version is refused as a read of it is; a rotation's
+    /// candidate is `SecretNotFound`.
     async fn rollback_source(
         &self,
         tenant_id: &str,
@@ -268,8 +270,8 @@ impl KvStore {
     /// Read a secret version.
     ///
     /// If `version` is `None`, returns the current (latest live) version.
-    /// Returns `VaultError::SecretNotFound` if the path does not exist.
-    /// Returns `VaultError::VersionDestroyed` if the requested version was destroyed.
+    /// Returns `VaultError::SecretNotFound` if the path does not exist, and
+    /// for a version that may not be read: see `secret_store::check_readable`.
     pub async fn get(
         &self,
         tenant_id: &str,
@@ -307,11 +309,12 @@ impl KvStore {
                     version: Some(target_version),
                 })?;
 
-        if ver_entry.destroyed {
-            return Err(VaultError::VersionDestroyed {
-                version: target_version,
-            });
-        }
+        wslvault_storage::secret_store::check_readable(
+            path,
+            target_version,
+            ver_entry.deleted_at,
+            ver_entry.destroyed,
+        )?;
 
         Ok(ver_entry.clone())
     }

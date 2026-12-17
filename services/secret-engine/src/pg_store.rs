@@ -216,9 +216,8 @@ impl SecretStoreBackend for PgSecretBackend {
     /// through it returned the plaintext of a secret the caller had just
     /// deleted — the delete appeared to do nothing.
     ///
-    /// An explicitly requested `Some(version)` is returned even when
-    /// soft-deleted (only `destroyed` is an error), matching the in-memory
-    /// backend and leaving room for undelete.
+    /// An explicitly requested `Some(version)` that is soft-deleted or
+    /// destroyed is refused: see `secret_store::check_readable`.
     async fn get(
         &self,
         tenant_id: &str,
@@ -525,10 +524,10 @@ impl SecretStoreBackend for PgSecretBackend {
         let meta = secret_store::get_secret_metadata(scope.conn(), &tid, path).await?;
         let sv = secret_store::get_secret_version(scope.conn(), &meta.id, target_version).await?;
         scope.commit().await?;
-        // A deleted version stays deleted until it is written again on
-        // purpose. A candidate is not a version of the secret yet, and an
-        // expired one's value is discarded by the next write.
-        if sv.deleted_at.is_some() || sv.status == VersionStatus::Pending {
+        // A deleted version is refused above, as a read of it is. A
+        // candidate is not a version of the secret yet, and an expired one's
+        // value is discarded by the next write.
+        if sv.status == VersionStatus::Pending {
             return Err(VaultError::SecretNotFound {
                 path: path.to_string(),
                 version: Some(target_version),

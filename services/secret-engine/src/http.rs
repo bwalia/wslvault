@@ -463,7 +463,8 @@ pub struct ApiDoc;
         (status = 200, description = "Secret retrieved and decrypted", body = GetSecretResponseBody),
         (status = 400, description = "Missing or invalid X-Tenant-Id header"),
         (status = 403, description = "Authorization denied by policy-engine"),
-        (status = 404, description = "Secret path not found"),
+        (status = 404, description = "Secret path or version not found, or the version is soft-deleted"),
+        (status = 410, description = "The version was destroyed"),
         (status = 503, description = "Crypto-service or policy-engine unavailable"),
     ),
     tag = "secrets"
@@ -4378,5 +4379,71 @@ mod rollback_tests {
             (StatusCode::OK, json!({ "new_version": 4 }))
         );
         assert_eq!(rig.read(&t).await, ("one".to_string(), 4));
+    }
+
+    /// A soft-deleted version reads as absent by number, on both mounts, as
+    /// the current version does when deleted: 404 and no data. A destroyed
+    /// one stays 410. The other versions, and the latest, read as before.
+    #[tokio::test]
+    async fn a_deleted_version_is_not_read_by_number() {
+        let mut rigs = vec![(
+            "acme".to_string(),
+            rig(KvStore::new(), Answer::Allow, None).await,
+        )];
+        if let Some((_, tenant, _, rig)) = db_rig().await {
+            rigs.push((tenant.to_string(), rig));
+        }
+        for (t, rig) in rigs {
+            for value in ["one", "two", "three", "four"] {
+                rig.write(&t, value).await;
+            }
+            for (action, version) in [("delete", 2), ("destroy", 1)] {
+                let uri = format!("/v1/secret/{action}/app/db");
+                let body = json!({ "versions": [version] });
+                assert_eq!(rig.send("POST", &uri, &t, body).await.0, StatusCode::OK);
+            }
+            // (status, value) of a read on `mount`; the error's body says
+            // why, in the mount's own shape.
+            let read = |mount: &'static str, version: Option<u32>| {
+                let (rig, t) = (&rig, &t);
+                async move {
+                    let q = version.map(|v| format!("?version={v}")).unwrap_or_default();
+                    let uri = format!("/v1/{mount}/data/app/db{q}");
+                    let (status, body) = rig.send("GET", &uri, t, Value::Null).await;
+                    let value = match mount {
+                        "secret" => body["data"]
+                            .as_str()
+                            .map(|d| String::from_utf8(base64_decode(d).unwrap()).unwrap()),
+                        _ => body["data"]["data"]["value"].as_str().map(str::to_string),
+                    };
+                    let why = match mount {
+                        "secret" => body["code"].clone(),
+                        _ => body["errors"][0].clone(),
+                    };
+                    assert_eq!(
+                        value.is_none(),
+                        why.is_string(),
+                        "{mount} {version:?}: {body}"
+                    );
+                    (status, value)
+                }
+            };
+            let value = |v: &str| (StatusCode::OK, Some(v.to_string()));
+            for mount in ["secret", "kv"] {
+                assert_eq!(read(mount, Some(2)).await, (StatusCode::NOT_FOUND, None));
+                assert_eq!(read(mount, Some(1)).await, (StatusCode::GONE, None));
+                assert_eq!(read(mount, Some(3)).await, value("three"));
+                assert_eq!(read(mount, Some(4)).await, value("four"));
+                assert_eq!(read(mount, None).await, value("four"));
+            }
+            // The current version deleted, the latest is the one before it.
+            let body = json!({ "versions": [] });
+            let uri = "/v1/secret/delete/app/db";
+            assert_eq!(rig.send("POST", uri, &t, body).await.0, StatusCode::OK);
+            for mount in ["secret", "kv"] {
+                assert_eq!(read(mount, Some(4)).await, (StatusCode::NOT_FOUND, None));
+                assert_eq!(read(mount, None).await, value("three"));
+            }
+        }
     }
 }

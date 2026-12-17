@@ -192,7 +192,31 @@ pub async fn latest_live_version(
     Ok(row.get::<i32, _>("version") as u32)
 }
 
-/// Retrieve a specific version of a secret.
+/// Whether a version's value may be read: a destroyed one is gone (410), a
+/// soft-deleted one reads as absent (404), as in Vault KV v2. There is no
+/// undelete here. Every read of a version's value asks this, on either
+/// backend, so the two cannot disagree. Destroyed first: a destroy stamps
+/// `deleted_at` too.
+pub fn check_readable(
+    path: &str,
+    version: u32,
+    deleted_at: Option<chrono::DateTime<chrono::Utc>>,
+    destroyed: bool,
+) -> Result<(), VaultError> {
+    if destroyed {
+        return Err(VaultError::VersionDestroyed { version });
+    }
+    if deleted_at.is_some() {
+        return Err(VaultError::SecretNotFound {
+            path: path.to_string(),
+            version: Some(version),
+        });
+    }
+    Ok(())
+}
+
+/// Retrieve a specific version of a secret, if it may be read: see
+/// [`check_readable`].
 pub async fn get_secret_version(
     conn: &mut PgConnection,
     secret_id: &wslvault_core::SecretId,
@@ -218,9 +242,8 @@ pub async fn get_secret_version(
     })?;
 
     let destroyed: bool = row.get("destroyed");
-    if destroyed {
-        return Err(VaultError::VersionDestroyed { version });
-    }
+    let deleted_at = row.get("deleted_at");
+    check_readable("", version, deleted_at, destroyed)?;
 
     let custom_metadata: serde_json::Value = row.get("custom_metadata");
     let custom_map: HashMap<String, String> =
@@ -237,7 +260,7 @@ pub async fn get_secret_version(
         dek_id: row.get("dek_id"),
         custom_metadata: custom_map,
         created_at: row.get("created_at"),
-        deleted_at: row.get("deleted_at"),
+        deleted_at,
         destroyed,
         status,
         created_by: row.get("created_by"),
