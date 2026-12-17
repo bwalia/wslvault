@@ -47,9 +47,22 @@ interface AuthContextType extends AuthState {
   vaultTransition: VaultDirection | null
   logout(): void
   isAuthenticated: boolean
+  /** The session token's `sub`: for an API-key login, the key's id. */
+  principalId: string | null
 }
 
 const AuthContext = createContext<AuthContextType | null>(null)
+
+/**
+ * Set while the console still has something to show after the server has
+ * already ended its session: the new key, after rotating the key it is signed
+ * in with. Rotation revokes the old key, and every token it issued with it, so
+ * any request now gets a 401, and a 401 signs the user out and unmounts the
+ * page before the new key has been copied. While this is set, SWR fetches
+ * nothing and drops the errors of requests already in flight (`isPaused` in
+ * Providers). Whoever sets it signs out when done.
+ */
+export const sessionHold = { active: false }
 
 const STORAGE_KEYS = [
   'vault_token',
@@ -105,19 +118,26 @@ function clearStoredSession(): void {
  * absolute expiry rather than fail login outright.
  */
 function jwtLifetimeMs(token: string): number | null {
+  const claims = jwtClaims(token)
+  const iat = typeof claims?.iat === 'number' ? claims.iat : null
+  const exp = typeof claims?.exp === 'number' ? claims.exp : null
+  if (iat !== null && exp !== null && exp > iat) return (exp - iat) * 1000
+  // malformed payload — fall back to the absolute expiry
+  return null
+}
+
+/** A JWT's payload, unverified (the server verifies), or null if malformed. */
+function jwtClaims(token: string): Record<string, unknown> | null {
   const parts = token.split('.')
   if (parts.length !== 3) return null
   try {
     let b64 = parts[1].replace(/-/g, '+').replace(/_/g, '/')
     b64 += '='.repeat((4 - (b64.length % 4)) % 4)
-    const claims = JSON.parse(atob(b64)) as { iat?: unknown; exp?: unknown }
-    const iat = typeof claims.iat === 'number' ? claims.iat : null
-    const exp = typeof claims.exp === 'number' ? claims.exp : null
-    if (iat !== null && exp !== null && exp > iat) return (exp - iat) * 1000
+    const claims: unknown = JSON.parse(atob(b64))
+    return typeof claims === 'object' && claims !== null ? (claims as Record<string, unknown>) : null
   } catch {
-    /* malformed payload — fall back to the absolute expiry */
+    return null
   }
-  return null
 }
 
 function readStoredSession(): AuthState | null {
@@ -339,16 +359,22 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   // Log out the moment the token expires rather than waiting for the next
   // request to 401. Otherwise the UI keeps rendering as if authenticated and
   // every action fails with a confusing message.
+  //
+  // Not while the session is held (`sessionHold`): signing out unmounts the
+  // page holding it, and with it the new key it is showing. The expiry is
+  // checked again every second until the hold is released, so a session that
+  // expired meanwhile still ends, whoever released it and however.
   useEffect(() => {
     if (!state.expiresAt) return
-    const ms = state.expiresAt - Date.now()
-    if (ms <= 0) {
-      logout()
-      return
+    let timer: ReturnType<typeof setTimeout>
+    const expire = () => {
+      if (sessionHold.active) timer = setTimeout(expire, 1000)
+      else logout()
     }
     // setTimeout clamps above ~24.8 days; vault tokens are hours, but guard
     // anyway so a bogus expiry can't fire immediately.
-    const timer = setTimeout(logout, Math.min(ms, 2_147_483_647))
+    const ms = state.expiresAt - Date.now()
+    timer = setTimeout(expire, Math.min(Math.max(ms, 0), 2_147_483_647))
     return () => clearTimeout(timer)
   }, [state.expiresAt, logout])
 
@@ -358,10 +384,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   // re-renders on every AuthProvider render — and any hook that depends on
   // `logout` (e.g. useAsyncAction) gets a fresh identity each time, defeating
   // its own memoization.
-  const value = useMemo<AuthContextType>(
-    () => ({ ...state, login, verifyMfa, logout, isAuthenticated, vaultTransition }),
-    [state, login, verifyMfa, logout, isAuthenticated, vaultTransition],
-  )
+  const value = useMemo<AuthContextType>(() => {
+    const sub = state.token ? jwtClaims(state.token)?.sub : null
+    const principalId = typeof sub === 'string' ? sub : null
+    return { ...state, login, verifyMfa, logout, isAuthenticated, vaultTransition, principalId }
+  }, [state, login, verifyMfa, logout, isAuthenticated, vaultTransition])
 
   if (!isMounted) return null
 
