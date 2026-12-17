@@ -683,6 +683,8 @@ mod tests {
         let Some(pool) = pool().await else {
             return;
         };
+        // Its served request records a position (057).
+        let _one = PRUNING.lock().await;
         let (txid, seq, id): (i64, i64, uuid::Uuid) = sqlx::query_as(
             "INSERT INTO system.replication_events (event_type, source_region, payload)
              VALUES ('region_failover', 'here', '{}')
@@ -887,7 +889,9 @@ mod tests {
 
     /// Pruning, and what it leaves, inside one transaction that is rolled
     /// back: the shared outbox is left as it was. One test at a time takes the
-    /// pruner's lock.
+    /// pruner's lock. So does every test whose request records a peer's
+    /// position: that row would move the horizon, and the count of positions,
+    /// in a test running beside it.
     static PRUNING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     /// The outbox is pruned up to the lowest position a peer that has moved
@@ -1323,6 +1327,7 @@ mod tests {
         let Some(pool) = pool().await else {
             return;
         };
+        let _one = PRUNING.lock().await;
         let peer = format!("rec-{}", uuid::Uuid::now_v7());
         let mut at = Vec::new();
         for _ in 0..2 {
