@@ -135,7 +135,7 @@ The values you are most likely to change:
 | Value | Default | What it does |
 |---|---|---|
 | `global.imageTag` | `0.1.0` | Image tag for every service. Pin it to the release you checked out. |
-| `global.region.id` | `region-a` | This region's identifier. It is stamped on every replication event: never change it on a live region. |
+| `global.region.id` | `region-a` | This region's identifier, which replication and region health use: never change it on a live region. |
 | `global.trustedProxyCidrs` | `[]` | Proxies whose `X-Forwarded-For` is trusted for the client address in audit records. Empty trusts none. |
 | `edgeIngress.host`, `edgeIngress.extraHosts` | | Hostnames for the API. |
 | `ui.host` | | Hostname for the web console. |

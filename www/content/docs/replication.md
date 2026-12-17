@@ -271,7 +271,7 @@ Each region keeps its own:
 
 Both regions accept writes, so the same item can change in both before either hears of the other.
 
-**Last write wins, for secrets, policies and tenants.** Each event carries the time its write took the row's lock in its own region, and the later time wins. A replicated row keeps the time from its origin. If the times are equal, the region whose `id` sorts later wins. A secret's time moves only when its current version changes, so rotation bookkeeping doesn't make it look newer.
+**Last write wins, for secrets, policies and tenants.** Each event carries the time its write took the row's lock in its own region, and the later time wins. A replicated row keeps the time from its origin. Two writes to the same item in the same microsecond are rare; if it happens, the two regions can keep different values until the next write to that item. A secret's time moves only when its current version changes, so rotation bookkeeping doesn't make it look newer.
 
 **Deletes:**
 
