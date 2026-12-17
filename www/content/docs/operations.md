@@ -280,7 +280,7 @@ Each call answers with the seal status, whose `progress` counts the shares recei
 
 So the seal must be chosen before any data is written, and an installation that started from `VAULT_ROOT_KEY`, as every Helm installation does, can't move to it.
 
-**Sealing.** `POST /v1/sys/seal` drops the root key and every cached key. A sealed crypto-service refuses to encrypt or decrypt, so secrets can't be read or written. Set `VAULT_OPERATOR_TOKEN` on crypto-service so that sealing requires `X-Vault-Token: <operator token>`; without it, anyone who can reach crypto-service's HTTP port can seal it, and it logs a warning at start-up. The chart doesn't set it. Keep it in a Secret of its own, not in `wslvault-keys`: the repository's key script rewrites that Secret and drops keys it doesn't know, and crypto-service can't start while a key it references is missing.
+**Sealing.** `POST /v1/sys/seal` drops the root key and every cached key. A sealed crypto-service refuses to encrypt or decrypt, so secrets can't be read or written. Set `VAULT_OPERATOR_TOKEN` on crypto-service so that sealing requires `X-Vault-Token: <operator token>`; without it, anyone who can reach crypto-service's HTTP port can seal it, and it logs a warning at start-up. The chart doesn't set it. Keep it in a Secret of its own, not in `wslvault-keys`, which holds the keys the regions share.
 
 ```bash
 kubectl -n wslvault create secret generic wslvault-operator-token \
@@ -325,13 +325,13 @@ kubectl -n wslvault exec wslvault-postgresql-0 -- \
 
 A backup is only useful together with the keys that encrypted it:
 
-- Keep a copy of the `wslvault-keys` Secret, at least `root-key`, `pki-root-key` and `audit-signing-key`, separate from the dumps. A dump is ciphertext without them.
+- Keep a copy of the `wslvault-keys` Secret, at least `root-key`, `pki-root-key` and `audit-signing-key`, separate from the dumps. Without them, the secret values in a dump can't be decrypted. The rest of it (secret paths and metadata, policies, tenants, the audit log) is in clear, so protect dumps as well.
 - Back up the Secret again whenever you rotate any of its keys.
 - Test a restore regularly.
 
 To restore, with the bundled PostgreSQL:
 
-1. Stop the services:
+1. Stop the services. If Argo CD or another GitOps controller manages the release, pause its sync first, or it scales them up again:
 
    ```bash
    kubectl -n wslvault scale deployment -l app.kubernetes.io/part-of=wslvault --replicas=0
@@ -345,23 +345,34 @@ To restore, with the bundled PostgreSQL:
       -c "DROP DATABASE wslvault WITH (FORCE)" -c "CREATE DATABASE wslvault OWNER wslvault"'
    ```
 
-3. Restore the dump:
+3. Restore the dump. A dump holds one database, not the PostgreSQL roles: any role you added yourself, such as `wslvault_app`, must exist before this step, or its grants fail and the restore stops. The chart creates the `wslvault` role.
 
    ```bash
    kubectl -n wslvault exec -i wslvault-postgresql-0 -- sh -c \
-     'PGPASSWORD="$POSTGRES_PASSWORD" pg_restore -U wslvault -d wslvault --no-owner' \
+     'PGPASSWORD="$POSTGRES_PASSWORD" pg_restore -U wslvault -d wslvault --no-owner --exit-on-error --single-transaction' \
      < wslvault-20261217-0300.dump
    ```
+
+   `--single-transaction` makes a failed restore leave the database empty rather than half full. Fix the cause and repeat steps 2 and 3.
 
 4. Rebaseline the replication outbox:
 
    ```bash
-   kubectl -n wslvault exec wslvault-postgresql-0 -- sh -c \
-     'PGPASSWORD="$POSTGRES_PASSWORD" psql -U wslvault -d wslvault -v ON_ERROR_STOP=1 \
-      -c "SELECT system.rebaseline_outbox();"'
+   kubectl -n wslvault exec -i wslvault-postgresql-0 -- sh -c \
+     'PGPASSWORD="$POSTGRES_PASSWORD" psql -U wslvault -d wslvault -v ON_ERROR_STOP=1' <<'SQL'
+   SELECT system.rebaseline_outbox();
+   SQL
    ```
 
-   The outbox records PostgreSQL transaction ids, and the restored database has new ones. Until you rebaseline, the region refuses to serve its outbox to peers (`503`). It is harmless in a single region. If the dump was taken before migration 057 (`system.schema_migrations` has no `057_outbox_retention.sql` row), the function doesn't exist yet: run `UPDATE system.replication_events SET txid = '1';` instead. Never run that `UPDATE` on a database where 057 has run: it leaves the outbox's pruning mark behind, and the region then refuses every peer.
+   The outbox records PostgreSQL transaction ids, and the restored database has new ones. Until you rebaseline, the region refuses to serve its outbox to peers (`503`). It is harmless in a single region.
+
+   That function comes with migration 057 (v1.0.66). For an older dump, check which migrations it has with `SELECT filename FROM system.schema_migrations WHERE filename IN ('044_replication_cursor.sql', '057_outbox_retention.sql');`, run the same way:
+
+   - Both: run the command above.
+   - Only 044 (v1.0.40 to v1.0.65): replace the `SELECT` line with `UPDATE system.replication_events SET txid = '1';`.
+   - Neither: skip this step. The outbox has no transaction ids yet, and 044 numbers it when it runs in step 6.
+
+   Never run that `UPDATE` on a database where 057 has run: it leaves the outbox's pruning mark behind, and the region then refuses every peer. If you did, run `SELECT system.rebaseline_outbox();` afterwards, which repairs it.
 5. Delete the migrations Job, so that it runs again against the restored database. Otherwise, if the backup is older than the release, the services wait for migrations that never run:
 
    ```bash
@@ -369,8 +380,6 @@ To restore, with the bundled PostgreSQL:
    ```
 
 6. Deploy again with `helm upgrade --install …`, which restores the replica counts and applies any migrations newer than the backup.
-
-A dump holds one database, not the PostgreSQL roles. The chart creates the `wslvault` role; any role you added yourself, such as `wslvault_app`, must be created again in a new PostgreSQL.
 
 Restoring brings back anything deleted after the backup, including tenants that were erased. In a multi-region deployment:
 

@@ -10,10 +10,6 @@ How versions work:
 - Schema migrations ship inside the Helm chart and run automatically when you upgrade. They are forward-only: rolling back the images does not roll back the schema.
 - **Upgrading from v1.0.34 or earlier?** Before you upgrade, read the whole v1.0.60 entry, and the upgrade notes of every later entry up to the version you are installing.
 
-## Unreleased
-
-Nothing yet.
-
 ## v1.0.66 — 17 December 2026
 
 ### Security
@@ -32,9 +28,9 @@ Nothing yet.
 
 - Migration 057 briefly locks `shared.secret_versions` and the outbox against writes while it creates two triggers and a foreign key. It scans nothing, and waits at most 10 seconds for its locks before the Job retries.
 - **Roll replication-agent forward in both regions in the same window.** An agent from before this release can't apply an event whose value was scrubbed: it parks it ("missing ciphertext in secret_upsert payload"), with that secret's later events, until it is rolled forward.
-- Nothing is pruned until every peer's new agent has polled by position, for up to 14 days. A peer that still runs an older agent after 14 days is pruned past, and needs its cursor set to the stub once it is rolled forward.
-- Until a peer has polled by position, its `vault_replication_peer_unread_seconds` reports the age of the oldest event in the outbox, so an alert on it fires during the rollout.
-- **Size up the first prune.** It starts on the first run after every peer has polled by position. On a 1-million-event outbox, each 3-minute run deleted about 549,000 events and wrote about 533 MB of WAL. Check WAL archive storage and standby lag first. To see what is due:
+- A peer is recorded the first time it asks for events by position, which every agent from v1.0.40 does. Until every configured peer has asked, nothing is pruned, for up to 14 days. A peer still on v1.0.39 or earlier after 14 days is pruned past, and needs its cursor set to the stub once it is rolled forward.
+- Until a peer has asked by position, its `vault_replication_peer_unread_seconds` reports the age of the oldest event in the outbox, so an alert on it fires for a peer that is down, halted, or still on v1.0.39 or earlier.
+- **Size up the first prune.** It starts on the leader's first prune run (10 minutes after the agent starts) once every configured peer has asked by position. On a 1-million-event outbox, each 3-minute run deleted about 549,000 events and wrote about 533 MB of WAL. Check WAL archive storage and standby lag first. To see what is due:
 
   ```sql
   SELECT pg_size_pretty(pg_total_relation_size('system.replication_events')),

@@ -33,7 +33,7 @@ Both regions must hold byte-identical values for:
 
 Keep `jwt-secret`, `pki-root-key` and `audit-signing-key` identical too, as the repository's tooling does. `internal-token` is per region.
 
-So create the key Secret once, in region A (as in [Operations](/docs/operations#2-create-the-secrets)), and copy every key except `internal-token` to region B. Give region B an `internal-token` of its own.
+So create the key Secret once, in region A (as in [Operations](/docs/operations#2-create-the-secrets)), and copy the five shared keys to region B. Give region B an `internal-token` of its own. Create region B's database Secret as in [Operations](/docs/operations#2-create-the-secrets), with passwords of its own.
 
 If one kubeconfig reaches both regions' namespaces, [`scripts/wslvault-mesh-keys.sh`](https://github.com/bwalia/wslvault/blob/main/scripts/wslvault-mesh-keys.sh) copies the keys without printing any. It works on the Secret named by `SECRET_NAME` (default `wslvault-mesh-keys`), so point it at `wslvault-keys`. Copy region A's keys to the other namespaces, then compare them:
 
@@ -45,12 +45,19 @@ export NAMESPACES="wslvault wslvault-b" SECRET_NAME=wslvault-keys
 
 What the script does to the Secret:
 
-- `copy-from` writes the five shared keys (`root-key`, `jwt-secret`, `pki-root-key`, `replication-peer-token` and `audit-signing-key`) into the Secret in every other namespace.
-- It keeps that namespace's own `internal-token`, `internal-token-secondary`, `admin-token` and `smtp-password`, and drops every other key. In a new region these are empty.
+- `copy-from` writes the five shared keys (`root-key`, `jwt-secret`, `pki-root-key`, `replication-peer-token` and `audit-signing-key`) into the Secret in every other namespace, together with that namespace's own `internal-token`, `internal-token-secondary`, `admin-token` and `smtp-password`. If `VAULT_ADMIN_TOKEN` or `SMTP_PASSWORD` is set in your shell, it writes that value instead, so unset them first. In a new region these four are empty.
 - `verify` compares the shared keys by fingerprint.
 - `create` generates new shared keys in every namespace. Never use it if any region already holds data: a new root key makes that data unreadable. Use `copy-from`.
 
-Then give region B its own internal token:
+If the regions are in separate clusters, copy the five keys between your two kubectl contexts instead. Nothing is printed:
+
+```bash
+kubectl --context region-a -n wslvault get secret wslvault-keys -o json \
+  | jq '{apiVersion, kind, type, metadata: {name: .metadata.name}, data: (.data | with_entries(select(.key | IN("root-key","jwt-secret","pki-root-key","replication-peer-token","audit-signing-key"))))}' \
+  | kubectl --context region-b -n wslvault apply -f -
+```
+
+Then give region B its own internal token. This is for the one-cluster layout above; with separate clusters, use `--context region-b -n wslvault`:
 
 ```bash
 kubectl -n wslvault-b patch secret wslvault-keys --type=merge \
@@ -158,10 +165,27 @@ Replication can't fill a new region. Each region's outbox holds only its own wri
 
 1. Install region B with its values file, but with `replicationAgent.publishPeerEndpoint: false`, so that region A can't read from B yet.
 2. Take a `pg_dump` of region A (see [Backups](/docs/operations#backups)).
-3. Restore it into region B, following the restore steps in [Backups](/docs/operations#backups). They include `SELECT system.rebaseline_outbox();` in B, which is required.
+3. Restore it into region B, following the restore steps in [Backups](/docs/operations#backups). They include `SELECT system.rebaseline_outbox();` in B, which is required. After their step 4, and before B's services start again, also run this in B, the same way as their step 4:
+
+   ```sql
+   DELETE FROM system.tenant_signing_keys;
+
+   UPDATE shared.secrets
+   SET secret_type = 'STALE_TTL',
+       rotation_interval_seconds = NULL,
+       webhook_url = NULL,
+       next_rotation_at = NULL,
+       rotation_failures = 0,
+       rotation_failed_at = NULL
+   WHERE secret_type = 'ROTATION_REQUIRED';
+   ```
+
+   The `DELETE` removes the token signing keys copied from A. B's identity-service creates keys of its own, for each tenant and for superuser tokens, the first time it signs one. The `UPDATE` clears B's copy of the secret rotation schedules, as `DELETE /v1/secret/rotation-schedule/<path>` does for one secret. It sends nothing to A and doesn't change the secrets' write times.
 4. Set `publishPeerEndpoint: true` in B's values, and deploy B again.
 
 Region B then reads region A's outbox from the start, and events the dump already holds arrive again under the conflict rules below. If A's outbox had already been pruned, either region may halt replication from the other straight away, with a reason that names a position. Set the cursor as the reason says (see [Halted replication](#halted-replication)). Nothing is lost: the pruned events are more than 14 days old, and the dump holds them.
+
+The copy also gives B A's per-region state as of the dump: rotation schedules, invitations, quotas, leases, transit keys, certificate authorities and the audit log. From then on, each region's copy changes on its own. Rotation schedules are the ones to clear in one region, as step 3 does: with a schedule in both regions, both send reminders and both run automated rotations. B's region list (`system.regions`) starts as A's too; the migrations Job and region-health correct it once B runs.
 
 A region with no data yet needs no seeding.
 
@@ -214,6 +238,8 @@ Finally, write a secret through one region's hostname and read it through the ot
 ## Sign in to the region you call
 
 Each region signs tokens with its own per-tenant signing keys, and its services check tokens against that region's keys only. Signing keys don't replicate, so a token issued by region A is refused by region B.
+
+A region seeded from a copy of another's database starts with that region's signing keys, including the system key that signs superuser tokens. Step 3 of [Seed a new region](#3-seed-a-new-region) deletes them. If they are kept, a token issued by either region is accepted by both, and a token revoked in one region stays valid in the other until it expires, because the list of revoked tokens doesn't replicate.
 
 API keys do replicate, so the same API key signs in to either region. Clients should sign in to the region they talk to, and sign in again when the shared hostname moves to another region.
 
@@ -300,7 +326,15 @@ COMMIT;
 
 The replayed events go through the same conflict rules as before.
 
-**If the peer has pruned its outbox** (v1.0.66 or later), it refuses a replay from the start with `409`, and replication halts again. `halted_reason` then names the position the peer has pruned up to. To resume from there, set `cursor_txid`, `cursor_seq` and `cursor_event_id` to the values it names, and `halted_reason` to `NULL`, in the peer's row of `system.region_sequences`. That skips the pruned events. To lose nothing, rebuild the region from a copy of the peer's database instead, as in [Seed a new region](#3-seed-a-new-region).
+**If the peer has pruned its outbox** (v1.0.66 or later), it refuses a replay from the start with `409`, and replication halts again. `halted_reason` then names the position the peer has pruned up to. To resume from there, put the values it names into the peer's row:
+
+```sql
+UPDATE system.region_sequences
+SET cursor_txid = '<txid>', cursor_seq = <seq>, cursor_event_id = '<id>', halted_reason = NULL
+WHERE region_id = '<peer>';
+```
+
+That skips the pruned events. To lose nothing, rebuild the region from a copy of the peer's database instead, as in [Seed a new region](#3-seed-a-new-region).
 
 **After restoring a region from `pg_dump`**, first run this in the restored database:
 
@@ -310,7 +344,7 @@ SELECT system.rebaseline_outbox();
 
 Its outbox records the transaction ids of the old database, and until you run this the restored region refuses to serve its outbox (`503`). Then reset any peer that halted, as above.
 
-Only a dump taken before migration 057 (`system.schema_migrations` has no `057_outbox_retention.sql` row) is rebaselined with `UPDATE system.replication_events SET txid = '1';` instead. Never run that `UPDATE` on a database where 057 has run: it leaves the outbox's pruning mark behind, and the region then refuses every peer with `503`.
+A dump taken before migration 057 has no such function: step 4 of the restore in [Backups](/docs/operations#backups) says what to run instead. Never run `UPDATE system.replication_events SET txid = '1';` on a database where 057 has run: it leaves the outbox's pruning mark behind, and the region then refuses every peer with `503`. If you did, run `SELECT system.rebaseline_outbox();` afterwards, which repairs it.
 
 ## Outbox retention
 
@@ -326,9 +360,10 @@ To retire a region, remove it from `global.region.peers` in every region and dep
 
 ```sql
 DELETE FROM system.replication_peer_reads WHERE peer_region = 'region-c';
+DELETE FROM system.regions WHERE id = 'region-c';
 ```
 
-While a region is still configured as a peer, it gets its row back and holds pruning back for 14 days.
+The second line takes it off the region list; the chart adds regions to it but never removes them. While a region is still configured as a peer, it gets its rows back, and holds pruning back for 14 days.
 
 ## Monitor replication
 
@@ -337,7 +372,7 @@ replication-agent serves its metrics at `/metrics` on port 8091.
 | Metric | Labels | Watch for |
 |---|---|---|
 | `vault_replication_peer_halted` | `peer_region` | `1`: replication from that peer has stopped until you act. |
-| `vault_replication_polls_total` | `peer_region` | It should keep rising. Flat means the agent has stopped polling that peer. |
+| `vault_replication_polls_total` | `peer_region` | Completed polls; it should keep rising. Flat means the peer is unreachable or refusing, replication from it is halted, or the agent has stopped. |
 | `vault_replication_lag_ms` | `source_region`, `dest_region` | The age of the newest event in the last batch applied. It changes only when events arrive, so read it together with the polls counter. |
 | `vault_replication_parked_events` | `peer_region` | Non-zero for long: an event that won't apply. |
 | `vault_replication_outbox_held_seconds` | | How long a running transaction has held this region's outbox back. |
@@ -377,7 +412,9 @@ groups:
         for: 1m
 ```
 
-The last two need v1.0.66 or later. Until a peer has polled with the new agent, its `vault_replication_peer_unread_seconds` reports the age of the oldest event in the outbox, so `WSLVaultReplicationPeerBehind` fires during that upgrade.
+Only the replica that leads sets `vault_replication_peer_halted` and `vault_replication_parked_events` (the chart runs two). A replica that has lost the lead keeps reporting the last values it set until it restarts, so a stale `1` can outlive the problem. Before acting on those alerts, check `system.region_sequences` and `system.replication_parked`, which are always current.
+
+The last two rules need v1.0.66 or later. Until a peer has asked this region for events by position (every agent from v1.0.40 does), its row says it has read nothing, so `vault_replication_peer_unread_seconds` reports the age of the oldest event in the outbox and `WSLVaultReplicationPeerBehind` fires. Expect this for a peer that is down, halted, or still runs v1.0.39 or earlier.
 
 To look at a region's position in each peer's stream:
 
@@ -390,7 +427,7 @@ FROM system.region_sequences;
 
 WSLVault doesn't move traffic by itself. To send clients to the other region:
 
-1. Add the shared hostnames to the surviving region's `edgeIngress.extraHosts` and `ui.extraHosts`, and to its certificates, and deploy.
+1. Add the shared hostnames to the surviving region's `edgeIngress.extraHosts` and `edgeIngress.tls.hosts`, and `ui.extraHosts`, and to its certificates. Then deploy.
 2. Point the shared hostnames' DNS at the surviving region.
 3. Optionally record the change with `POST /v1/sys/regions/<region-id>/promote` (platform administrator). It marks that region `active` in both regions' region lists and changes nothing else.
 
@@ -400,13 +437,14 @@ Clients then sign in again, because tokens are per region.
 
 Writes the failed region accepted but hadn't yet served stay there. When it comes back, they replicate and resolve by the rules above. If it comes back from a backup, or lost its last commits, the surviving region halts replication from it: follow [Halted replication](#halted-replication).
 
-If the failed region was away for more than 14 days, the survivor has pruned its outbox past the failed region's position, and the failed region halts when it returns. Rebuild it from a copy of the survivor's database, as in [Seed a new region](#3-seed-a-new-region), including `SELECT system.rebaseline_outbox();` in the rebuilt region.
+If the failed region was away for more than 14 days, the survivor has pruned its outbox past the failed region's position, and the failed region halts when it returns. Bring the failed region back without the shared hostnames and let the survivor read its outbox. The survivor's `vault_replication_peer_halted` for it stays `0` and its parked events clear, so the writes it accepted but hadn't served reach the survivor. Do this within 10 minutes of it starting: after that it prunes them. Then rebuild it from a copy of the survivor's database, as in [Seed a new region](#3-seed-a-new-region).
 
 ## Upgrade order
 
 - Read the [release notes](/releases) of every release you are crossing. Their upgrade notes hold the rules for each one.
 - Run the same release in both regions. Upgrade one region, check it, then upgrade the other straight away.
-- **Migration 040 (from v1.0.34 or earlier).** Scale a region's replication-agent to zero just before you upgrade it. Once 040 has run, never run a replication-agent older than v1.0.40 in any region, not even to roll back: it can't store the data keys it receives, and secrets written under them become unreadable in that region.
+- **Migration 040 (from v1.0.35 or earlier).** Scale a region's replication-agent to zero just before you upgrade it. Once 040 has run, never run a replication-agent older than v1.0.40 in any region, not even to roll back: it can't store the data keys it receives, and secrets written under them become unreadable in that region.
+- **Migration 044 (from v1.0.39 or earlier).** It renumbers every outbox event while holding the outbox's lock, and secret writes wait for it. Check the outbox's size first, with `SELECT count(*) FROM system.replication_events;`.
 - **Migration 057 (v1.0.66).** Roll replication-agent forward in every region in the same window. An older agent can't apply events whose value was removed from the outbox, and parks them. And a peer reading from an older agent whose outbox was pruned halts.
 - Each region runs its own migrations. To compare them, run this in each region:
 

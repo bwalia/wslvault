@@ -46,12 +46,11 @@ You need a checkout of the same release for two things: the database migrations 
 git clone --depth 1 --branch "$WSLVAULT_VERSION" https://github.com/bwalia/wslvault.git
 cd wslvault
 
-./scripts/gen-local-secrets.sh
-echo "VAULT_INTERNAL_TOKEN=$(openssl rand -hex 32)" >> .env.local
+./scripts/gen-local-secrets.sh && echo "VAULT_INTERNAL_TOKEN=$(openssl rand -hex 32)" >> .env.local
 set -a; . ./.env.local; set +a
 ```
 
-`scripts/gen-local-secrets.sh` writes fresh random values to `.env.local` with file mode 600. Git ignores the file. The second line adds one more value, and the third loads them all into your shell without printing them. Nothing here is shown on screen, and you never need to open the file.
+`scripts/gen-local-secrets.sh` writes fresh random values to `.env.local` with file mode 600. Git ignores the file. The `echo` adds one more value, only if the script succeeded, and the last line loads them all into your shell without printing them. Nothing here is shown on screen, and you never need to open the file.
 
 | Variable | What it protects |
 |---|---|
@@ -96,7 +95,7 @@ IMG=ghcr.io/bwalia/wslvault
 run() { docker run -d --network wslvault -e VAULT_INTERNAL_TOKEN -e RUST_LOG=info "$@"; }
 ```
 
-`-e NAME` with no value passes the variable from your shell, so no secret appears on the command line.
+`-e NAME` with no value passes the variable from your shell, so no secret appears on the command line. The values are still stored in each container's configuration, and `docker inspect` shows them, including `DATABASE_URL` with the database password.
 
 ```bash
 run --name wslvault-crypto-service \
