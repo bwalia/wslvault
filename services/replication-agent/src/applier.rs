@@ -562,12 +562,8 @@ async fn apply_policy_update(
     let remote_updated_at = written_at(event, "updated_at");
 
     // Check whether the local policy exists and when it was last updated.
-    // Locked, so a local delete in flight commits first: its tombstone (054)
-    // is then there for the insert trigger to weigh this write against.
     let local_updated_at: Option<(chrono::DateTime<chrono::Utc>,)> = sqlx::query_as(
-        "SELECT updated_at FROM shared.policies
-         WHERE tenant_id = $1::uuid AND name = $2
-         FOR UPDATE",
+        "SELECT updated_at FROM shared.policies WHERE tenant_id = $1::uuid AND name = $2",
     )
     .bind(tenant_id)
     .bind(name)
@@ -599,8 +595,10 @@ async fn apply_policy_update(
 
     // Upsert the policy.  We rely on the `(tenant_id, name)` unique constraint
     // and set `updated_at` to the remote event's timestamp so a future replay
-    // with the same timestamp is idempotent. The insert trigger (054) drops
-    // the write if the policy was deleted here at or after it.
+    // with the same timestamp is idempotent. The insert trigger (054) takes
+    // the policy's lock and then its row, as every writer does, so a delete
+    // in flight commits first; it then drops this write if the policy was
+    // deleted here at or after it.
     let written = sqlx::query(
         r#"
         INSERT INTO shared.policies (tenant_id, name, document, updated_at)
@@ -623,7 +621,8 @@ async fn apply_policy_update(
             tenant_id,
             policy = name,
             source_region = %event.source_region,
-            "policy_update discarded: the policy was deleted here at or after it"
+            "policy_update discarded: superseded here by a delete at or after it, \
+             or by a newer write"
         );
         return Ok(());
     }
@@ -657,9 +656,9 @@ async fn apply_policy_delete(
 
     let deleted_at = written_at(event, "deleted_at");
 
-    // A local create of this policy takes the same lock (054's insert
-    // trigger). One still in flight would be invisible to the delete below,
-    // and land beside the tombstone.
+    // Every write of this policy takes the same lock (054's insert trigger).
+    // One still in flight would be invisible to the delete below, and land
+    // beside the tombstone.
     sqlx::query(
         "SELECT pg_advisory_xact_lock(hashtext('wslvault:policy'),
                                       hashtext($1::uuid::text || '/' || $2))",
@@ -687,7 +686,7 @@ async fn apply_policy_delete(
 
     // The tombstone, unless a newer write survived the delete. Of two
     // deletes, the later time stands.
-    sqlx::query(
+    let tombstone = sqlx::query(
         "INSERT INTO system.policy_tombstones AS t (tenant_id, name, deleted_at)
          SELECT $1::uuid, $2, $3
          WHERE NOT EXISTS (SELECT 1 FROM shared.policies
@@ -699,8 +698,18 @@ async fn apply_policy_delete(
     .bind(name)
     .bind(deleted_at)
     .execute(&mut *pool)
-    .await?;
+    .await?
+    .rows_affected();
 
+    if tombstone == 0 {
+        info!(
+            tenant_id,
+            policy = name,
+            source_region = %event.source_region,
+            "policy_delete discarded: the policy was written here after it"
+        );
+        return Ok(());
+    }
     info!(
         tenant_id,
         policy = name,
@@ -1851,11 +1860,22 @@ mod tests {
         mut holder: wslvault_storage::tenant_scope::ScopedTx<'_>,
         work: impl std::future::Future<Output = T> + Send + 'static,
     ) -> T {
+        let task = tokio::spawn(work);
+        blocked_on(pool, &mut holder, &task).await;
+        holder.commit().await.unwrap();
+        task.await.unwrap()
+    }
+
+    /// Wait until `task` is blocked on `holder`'s transaction.
+    async fn blocked_on<T>(
+        pool: &DbPool,
+        holder: &mut wslvault_storage::tenant_scope::ScopedTx<'_>,
+        task: &tokio::task::JoinHandle<T>,
+    ) {
         let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
             .fetch_one(holder.conn())
             .await
             .unwrap();
-        let task = tokio::spawn(work);
         let blocked = || {
             sqlx::query_scalar::<_, bool>(
                 "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
@@ -1878,9 +1898,11 @@ mod tests {
             blocked().await.unwrap(),
             "it never blocked on the open transaction"
         );
-        holder.commit().await.unwrap();
-        task.await.unwrap()
     }
+
+    /// The policy's lock, as 054's insert trigger and the applier take it.
+    const LOCK_POLICY: &str = "SELECT pg_advisory_xact_lock(hashtext('wslvault:policy'),
+                                       hashtext($1::uuid::text || '/' || $2))";
 
     /// A local delete leaves a tombstone at exactly the time its event tells
     /// the peer. A peer's write no newer than that is dropped, ties included,
@@ -2080,14 +2102,12 @@ mod tests {
             .begin_cross_tenant("test: a peer's delete")
             .await
             .unwrap();
-        sqlx::query(
-            "SELECT pg_advisory_xact_lock(hashtext('wslvault:policy'),
-                                          hashtext($1::uuid::text || '/' || 'p'))",
-        )
-        .bind(t)
-        .execute(applying.conn())
-        .await
-        .unwrap();
+        sqlx::query(LOCK_POLICY)
+            .bind(t)
+            .bind("p")
+            .execute(applying.conn())
+            .await
+            .unwrap();
         sqlx::query(
             "INSERT INTO system.policy_tombstones (tenant_id, name, deleted_at)
              VALUES ($1, 'p', $2)",
@@ -2107,6 +2127,190 @@ mod tests {
             (row, tomb),
             (Some(ahead + chrono::Duration::microseconds(1)), None)
         );
+    }
+
+    /// A local create and a local delete of one policy, either in flight
+    /// when the other starts, never leave the policy live beside its
+    /// tombstone: a create waits for a delete and follows its tombstone, and
+    /// a delete waits for a create and deletes what it wrote.
+    #[tokio::test]
+    async fn a_local_create_and_delete_never_leave_both() {
+        let Some(pool) = db().await else { return };
+        let t = policy_tenant(&pool).await;
+        const DELETE: &str = "DELETE FROM shared.policies WHERE tenant_id = $1 AND name = $2";
+        local_policy_write(&pool, t, PUT_POLICY, "p").await;
+
+        let mut deleting = pool.begin_tenant(&TenantId(t)).await.unwrap();
+        sqlx::query(DELETE)
+            .bind(t)
+            .bind("p")
+            .execute(deleting.conn())
+            .await
+            .unwrap();
+        let deleted: chrono::DateTime<chrono::Utc> = sqlx::query_scalar(
+            "SELECT deleted_at FROM system.policy_tombstones WHERE tenant_id = $1 AND name = 'p'",
+        )
+        .bind(t)
+        .fetch_one(deleting.conn())
+        .await
+        .unwrap();
+        let local = pool.clone();
+        behind(&pool, deleting, async move {
+            local_policy_write(&local, t, PUT_POLICY, "p").await
+        })
+        .await;
+        let (Some(created), tomb, _) = policy_state(&pool, t, "p").await else {
+            panic!("the create was lost");
+        };
+        assert_eq!(
+            tomb, None,
+            "the create left the delete's tombstone beside it"
+        );
+        assert!(
+            created > deleted,
+            "the create came before the delete it overrode"
+        );
+
+        let mut creating = pool.begin_tenant(&TenantId(t)).await.unwrap();
+        let written: chrono::DateTime<chrono::Utc> =
+            sqlx::query_scalar(&format!("{PUT_POLICY} RETURNING updated_at"))
+                .bind(t)
+                .bind("p")
+                .fetch_one(creating.conn())
+                .await
+                .unwrap();
+        let local = pool.clone();
+        behind(&pool, creating, async move {
+            local_policy_write(&local, t, DELETE, "p").await
+        })
+        .await;
+        let (row, Some(tomb), _) = policy_state(&pool, t, "p").await else {
+            panic!("the delete left no tombstone");
+        };
+        assert_eq!(row, None, "the policy outlived its delete");
+        assert!(
+            tomb > written,
+            "the delete came before the write it removed"
+        );
+    }
+
+    /// A peer's write takes the policy's lock before its row (in 054's
+    /// trigger), as every writer does: a local write holding the lock and
+    /// then taking the row does not deadlock with it.
+    #[tokio::test]
+    async fn a_peers_write_takes_the_policy_lock_before_its_row() {
+        let Some(pool) = db().await else { return };
+        let t = policy_tenant(&pool).await;
+        local_policy_write(&pool, t, PUT_POLICY, "p").await;
+        let (Some(written), None, _) = policy_state(&pool, t, "p").await else {
+            panic!("no local policy");
+        };
+
+        let mut local = pool.begin_tenant(&TenantId(t)).await.unwrap();
+        sqlx::query(LOCK_POLICY)
+            .bind(t)
+            .bind("p")
+            .execute(local.conn())
+            .await
+            .unwrap();
+        let later = written + chrono::Duration::seconds(1);
+        let write = policy_update(t, "p", later);
+        let applier = pool.clone();
+        let task = tokio::spawn(async move { apply_event(&applier, &write, "lww", "here").await });
+        blocked_on(&pool, &mut local, &task).await;
+        sqlx::query("SELECT 1 FROM shared.policies WHERE tenant_id = $1 AND name = 'p' FOR UPDATE")
+            .bind(t)
+            .execute(local.conn())
+            .await
+            .expect("the local write deadlocked with the peer's");
+        local.commit().await.unwrap();
+        task.await.unwrap().unwrap();
+        let (row, _, _) = policy_state(&pool, t, "p").await;
+        assert_eq!(row, Some(later));
+    }
+
+    /// The upsert a replication-agent from before 054 runs, which takes no
+    /// lock of its own, waits for a peer's delete in flight all the same
+    /// (the insert trigger takes the lock), and then loses to its tombstone.
+    #[tokio::test]
+    async fn an_old_agents_write_waits_for_a_peers_delete_in_flight() {
+        use chrono::SubsecRound as _;
+        let Some(pool) = db().await else { return };
+        let t = policy_tenant(&pool).await;
+        let ahead = (chrono::Utc::now() + chrono::Duration::hours(1)).trunc_subsecs(6);
+
+        let mut applying = pool
+            .begin_cross_tenant("test: a peer's delete")
+            .await
+            .unwrap();
+        sqlx::query(LOCK_POLICY)
+            .bind(t)
+            .bind("p")
+            .execute(applying.conn())
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO system.policy_tombstones (tenant_id, name, deleted_at)
+             VALUES ($1, 'p', $2)",
+        )
+        .bind(t)
+        .bind(ahead)
+        .execute(applying.conn())
+        .await
+        .unwrap();
+        let old = pool.clone();
+        behind(&pool, applying, async move {
+            let mut scope = old.begin_cross_tenant("test: an old agent").await.unwrap();
+            sqlx::query("SET LOCAL app.replication_agent = 'true'")
+                .execute(scope.conn())
+                .await
+                .unwrap();
+            sqlx::query(
+                "INSERT INTO shared.policies (tenant_id, name, document, updated_at)
+                 VALUES ($1, 'p', '{}', now())
+                 ON CONFLICT (tenant_id, name) DO UPDATE
+                     SET document = EXCLUDED.document, updated_at = EXCLUDED.updated_at
+                 WHERE shared.policies.updated_at <= EXCLUDED.updated_at",
+            )
+            .bind(t)
+            .execute(scope.conn())
+            .await
+            .unwrap();
+            scope.commit().await.unwrap();
+        })
+        .await;
+        let (row, tomb, _) = policy_state(&pool, t, "p").await;
+        assert_eq!((row, tomb), (None, Some(ahead)));
+    }
+
+    /// A local write of a policy during its tenant's erasure waits for the
+    /// erasure holding no lock on the policy (054's trigger fires after the
+    /// insert guard), so the erasure deletes the policy rather than deadlock.
+    #[tokio::test]
+    async fn a_write_during_its_tenants_erasure_holds_nothing_it_needs() {
+        let Some(pool) = db().await else { return };
+        let t = policy_tenant(&pool).await;
+        local_policy_write(&pool, t, PUT_POLICY, "p").await;
+
+        // What system.erase_tenant takes first, and then deletes.
+        let mut erasing = pool.begin_cross_tenant("test: an erasure").await.unwrap();
+        sqlx::query("SELECT 1 FROM system.tenants WHERE id = $1 FOR UPDATE")
+            .bind(t)
+            .execute(erasing.conn())
+            .await
+            .unwrap();
+        let local = pool.clone();
+        let task = tokio::spawn(async move {
+            local_policy_write(&local, t, PUT_POLICY, "p").await;
+        });
+        blocked_on(&pool, &mut erasing, &task).await;
+        sqlx::query("DELETE FROM shared.policies WHERE tenant_id = $1")
+            .bind(t)
+            .execute(erasing.conn())
+            .await
+            .expect("the erasure deadlocked with the write");
+        erasing.commit().await.unwrap();
+        task.await.unwrap();
     }
 
     type HeldLabels = (String, Vec<String>, String, Vec<String>);

@@ -27,7 +27,7 @@
 --   * A local delete stores its time, D = GREATEST(clock_timestamp(),
 --     OLD.updated_at + 1us), as the tombstone and sends that same D as the
 --     policy_delete event's deleted_at, so both regions hold one value.
---   * trg_policies_tombstone, BEFORE INSERT on shared.policies. It fires for
+--   * trg_tombstone_policy, BEFORE INSERT on shared.policies. It fires for
 --     INSERT ... ON CONFLICT DO UPDATE too, before the conflict is found.
 --     - A write by the replication applier (app.replication_agent) no newer
 --       than a tombstone is dropped. RETURN NULL skips the conflict update
@@ -41,10 +41,16 @@
 --     It lives in the database, not the applier, so a replication-agent
 --     older than this migration, during the rollout or after a rollback,
 --     obeys it too.
---   * A local write takes a transaction-scoped advisory lock on the policy's
---     name, and the applier takes the same lock before it applies a peer's
---     delete. Otherwise a create still in flight when the delete applied was
---     invisible to it, and both the policy and its tombstone survived.
+--   * Every write, the applier's included (old or new), takes a
+--     transaction-scoped advisory lock on the policy's name and then locks
+--     its row, in the trigger. The applier takes the same advisory lock
+--     before it applies a peer's delete; a local delete holds the row. A
+--     delete in flight, local or a peer's, then commits before the write
+--     reads the tombstone. Without them a create racing a delete was blind
+--     to the delete's tombstone, and the policy stayed live beside it.
+--   * The trigger is named to fire after trg_refuse_erased_tenant (triggers
+--     fire in name order), so a write during its tenant's erasure waits for
+--     the erasure holding no lock on the policy, and is then refused.
 --   * The applier writes the tombstone for a peer's delete when no newer row
 --     survives it: the delete trigger stays silent in its transactions.
 --   * Backfill: each policy this region deleted (a policy_delete in its own
@@ -55,6 +61,19 @@
 --   * system.erasable_tables() lists the new table, which carries the insert
 --     guard, so an erasure removes the tenant's tombstones. A later migration
 --     that redefines erasable_tables() must keep it in the list.
+--
+--   Known limits:
+--   - A local delete of a deleted tenant's policy during that tenant's
+--     erasure can deadlock with it: the delete holds the policy row, and its
+--     tombstone insert waits on the tenant row (the insert guard's FOR KEY
+--     SHARE), which the erasure holds FOR UPDATE while it waits for the
+--     policy row. Postgres breaks the deadlock by failing one of the two;
+--     retry it.
+--   - A statement inserting many policies takes one advisory lock per row,
+--     held to the end of the transaction. Some 20 000 in one transaction
+--     exhaust the lock table at the default max_locks_per_transaction. No
+--     product path does this; a migration that bulk-loads policies must
+--     batch.
 --
 --   The backfill scans the outbox, which is never pruned, once. It runs
 --   after the CREATE TRIGGER, whose lock on shared.policies is held until
@@ -164,11 +183,14 @@ DECLARE
     from_peer BOOLEAN := coalesce(current_setting('app.replication_agent', true) = 'true', false);
     deleted   TIMESTAMPTZ;
 BEGIN
-    -- The applier takes this lock before it applies a peer's delete.
-    IF NOT from_peer THEN
-        PERFORM pg_advisory_xact_lock(hashtext('wslvault:policy'),
-                                      hashtext(NEW.tenant_id::text || '/' || NEW.name));
-    END IF;
+    -- The policy's lock, then its row, as the applier takes them (see the
+    -- header): a delete in flight commits first, and its tombstone is read
+    -- below.
+    PERFORM pg_advisory_xact_lock(hashtext('wslvault:policy'),
+                                  hashtext(NEW.tenant_id::text || '/' || NEW.name));
+    PERFORM 1 FROM shared.policies p
+    WHERE p.tenant_id = NEW.tenant_id AND p.name = NEW.name
+    FOR UPDATE;
 
     SELECT t.deleted_at INTO deleted
     FROM system.policy_tombstones t
@@ -195,7 +217,7 @@ $$;
 -- CREATE OR REPLACE, not DROP and CREATE: a DROP of the existing trigger (a
 -- second run) would hold ACCESS EXCLUSIVE, stopping policy reads too, until
 -- the backfill below commits.
-CREATE OR REPLACE TRIGGER trg_policies_tombstone
+CREATE OR REPLACE TRIGGER trg_tombstone_policy
     BEFORE INSERT ON shared.policies
     FOR EACH ROW EXECUTE FUNCTION system.trg_policy_tombstone();
 
