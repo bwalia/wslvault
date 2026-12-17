@@ -114,7 +114,10 @@ impl PgSecretBackend {
     /// row's lock (046), which peers order writes by.
     ///
     /// `version_id` is the version's id, which peers give their copy: deletes
-    /// and destroys name versions by it. Only a version that has just become
+    /// and destroys name versions by it. The version is marked `id_shared`
+    /// (057) here, in the same statement: nothing else sets it, so a version
+    /// written by a pod that predates 057's code, which announces no id,
+    /// stays legacy. Only a version that has just become
     /// current is announced, once: a peer that already holds the id takes the
     /// event as delivered again and skips it, so announcing a version a second
     /// time (to carry new labels, say) would change nothing there.
@@ -133,19 +136,23 @@ impl PgSecretBackend {
     ) -> Result<(), VaultError> {
         sqlx::query(
             r#"
+            WITH v AS (
+                UPDATE shared.secret_versions v SET id_shared = true
+                FROM shared.secrets s
+                WHERE v.secret_id = s.id AND v.version = s.current_version
+                  AND s.tenant_id = $2 AND s.path = $3
+                RETURNING s.tenant_id, s.path, v.id, v.ciphertext, v.dek_id, s.updated_at
+            )
             INSERT INTO system.replication_events (event_type, source_region, payload)
             SELECT 'secret_upsert', $1, jsonb_build_object(
-                       'tenant_id',       s.tenant_id,
-                       'path',            s.path,
+                       'tenant_id',       v.tenant_id,
+                       'path',            v.path,
                        'version_id',      v.id,
                        'ciphertext',      v.ciphertext,
                        'dek_id',          v.dek_id,
-                       'updated_at',      s.updated_at,
+                       'updated_at',      v.updated_at,
                        'custom_metadata', $4::jsonb)
-            FROM shared.secrets s
-            JOIN shared.secret_versions v
-              ON v.secret_id = s.id AND v.version = s.current_version
-            WHERE s.tenant_id = $2 AND s.path = $3
+            FROM v
             "#,
         )
         .bind(&self.region_id)
@@ -699,6 +706,27 @@ mod tests {
     }
 
     /// A pool and a new tenant, when `DATABASE_URL` is set.
+    /// (id, id_shared) of a secret's versions, by number.
+    async fn versions_shared(
+        pool: &DbPool,
+        tenant: uuid::Uuid,
+        path: &str,
+    ) -> Vec<(uuid::Uuid, Option<bool>)> {
+        let mut scope = pool.begin_tenant(&TenantId(tenant)).await.unwrap();
+        let held = sqlx::query_as(
+            "SELECT v.id, v.id_shared FROM shared.secret_versions v
+             JOIN shared.secrets s ON s.id = v.secret_id
+             WHERE s.tenant_id = $1 AND s.path = $2 ORDER BY v.version",
+        )
+        .bind(tenant)
+        .bind(path)
+        .fetch_all(scope.conn())
+        .await
+        .unwrap();
+        scope.commit().await.unwrap();
+        held
+    }
+
     async fn db_tenant() -> Option<(DbPool, uuid::Uuid)> {
         let url = std::env::var("DATABASE_URL").ok()?;
         let pool = DbPool::connect(&wslvault_core::config::DatabaseConfig {
@@ -800,25 +828,37 @@ mod tests {
             .initiate_rotation(&tid, path, "c4".into(), "dek".into(), "test", None, None)
             .await
             .unwrap();
+        let t = TenantId(tenant);
+        // Announced versions are shared; the candidate is not, until confirmed.
+        let shared = |held: Vec<(uuid::Uuid, Option<bool>)>| -> Vec<Option<bool>> {
+            held.into_iter().map(|v| v.1).collect()
+        };
+        let (y, n) = (Some(true), None);
+        assert_eq!(
+            shared(versions_shared(&pool, tenant, path).await),
+            [y, y, y, n]
+        );
         backend
             .confirm_rotation(&tid, path, &rotation, "test")
             .await
             .unwrap();
+        let held = versions_shared(&pool, tenant, path).await;
+        let ids: Vec<uuid::Uuid> = held.iter().map(|v| v.0).collect();
+        assert_eq!(shared(held), [y, y, y, y]);
 
-        let t = TenantId(tenant);
+        // A write by a pod that predates 057's code goes through the SQL
+        // function alone and announces no id: its version stays legacy.
         let mut scope = pool.begin_tenant(&t).await.unwrap();
-        let ids: Vec<uuid::Uuid> = sqlx::query_scalar(
-            "SELECT v.id FROM shared.secret_versions v
-             JOIN shared.secrets s ON s.id = v.secret_id
-             WHERE s.tenant_id = $1 AND s.path = $2 ORDER BY v.version",
-        )
-        .bind(tenant)
-        .bind(path)
-        .fetch_all(scope.conn())
-        .await
-        .unwrap();
+        sqlx::query("SELECT shared.vault_upsert_secret($1, 'app/old-pod', 'kv_v2', 'o1', 'dek')")
+            .bind(tenant)
+            .execute(scope.conn())
+            .await
+            .unwrap();
         scope.commit().await.unwrap();
-        assert_eq!(ids.len(), 4);
+        assert_eq!(
+            shared(versions_shared(&pool, tenant, "app/old-pod").await),
+            [n]
+        );
         let sent = |event_type: &'static str, field: &'static str| {
             sqlx::query_scalar::<_, serde_json::Value>(
                 "SELECT payload->$3 FROM system.replication_events
@@ -846,17 +886,20 @@ mod tests {
             .unwrap();
         scope.commit().await.unwrap();
 
-        // By id; a legacy version also by its hash, where its ciphertext is
-        // its own: v3 is v1's rollback copy, so neither carries one.
+        // By id, and by its hash where its ciphertext is its own, legacy or
+        // not: v3 is v1's rollback copy, so neither carries one.
         let c2 = "9c0abe51c6e6655d81de2d044d4fb194931f058c0426c67c7285d8f5657ed64a";
+        let c4 = "0012a3fa000c5dc26ee658c3c58e12cecd58d6455cec3d5621f0c787675b38aa";
         let named = |v: &[usize]| {
             serde_json::json!(v
                 .iter()
                 .map(|n| {
                     let mut r =
                         serde_json::json!({"id": ids[n - 1], "version": n, "legacy": *n < 3});
-                    if *n == 2 {
-                        r["sha256"] = serde_json::json!(c2);
+                    match n {
+                        2 => r["sha256"] = serde_json::json!(c2),
+                        4 => r["sha256"] = serde_json::json!(c4),
+                        _ => {}
                     }
                     r
                 })
