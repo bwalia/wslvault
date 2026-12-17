@@ -108,6 +108,8 @@ struct AuthError {
 /// 2. Rejects requests whose header is not in `Bearer <token>` form with HTTP 401.
 /// 3. Injects the extracted token as `X-Vault-Token` so downstream handlers can
 ///    forward it to backend services — identical to the gateway Lua behaviour.
+/// 4. Rejects a token that does not verify with HTTP 401, before the body is
+///    read. The backends verify it again, revocation included.
 ///
 /// When `state.auth_required` is false the middleware is a no-op (dev/test mode).
 async fn bearer_auth_middleware(
@@ -161,6 +163,21 @@ async fn bearer_auth_middleware(
         "x-vault-token",
         token.parse().expect("token is valid header value"),
     );
+
+    // Verify it here too, before the body is read. A token whose key is not
+    // yet known waits for the key set, and it must wait holding only its
+    // headers: forwarded as it stood, the backend would hold it while this
+    // service kept the body and its parsed copies (about 66 MiB for 2 MiB).
+    if let Err(e) = wslvault_core::auth::resolve_identity(request.headers()).await {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(AuthError {
+                error: "unauthenticated".into(),
+                message: e.0,
+            }),
+        )
+            .into_response();
+    }
 
     next.run(request).await
 }
@@ -433,4 +450,40 @@ async fn server_info() -> Json<ServerInfo> {
         protocol_version: "2024-11-05".into(),
         capabilities: vec!["tools".into()],
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tower::ServiceExt as _;
+
+    /// A token that does not verify is refused before the body is read, so a
+    /// forged one never holds a parsed body here while a backend waits on it.
+    #[tokio::test]
+    async fn a_token_that_does_not_verify_is_refused_before_the_body_is_read() {
+        let state = AppState {
+            secret_engine_url: "http://127.0.0.1:1".into(),
+            transit_engine_url: "http://127.0.0.1:1".into(),
+            audit: crate::audit::AuditClient::new("http://127.0.0.1:1").unwrap(),
+            lease_manager_url: "http://127.0.0.1:1".into(),
+            http: crate::http_client(Duration::from_secs(1)).unwrap(),
+            auth_required: true,
+        };
+        let app = Router::new()
+            .route(
+                "/v1/mcp",
+                post(|_: Json<serde_json::Value>| async { "reached" }),
+            )
+            .layer(middleware::from_fn_with_state(
+                state,
+                bearer_auth_middleware,
+            ));
+        let req = axum::http::Request::post("/v1/mcp")
+            .header("authorization", "Bearer not-a-token")
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from("{"))
+            .unwrap();
+        let res = app.oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+    }
 }

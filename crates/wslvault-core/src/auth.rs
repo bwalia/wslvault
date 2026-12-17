@@ -211,12 +211,13 @@ const JWKS_MIN_REFETCH: std::time::Duration = std::time::Duration::from_secs(10)
 /// Most requests held waiting for a fetch to find their `kid`, each for at most
 /// [`JWKS_MIN_REFETCH`] plus the fetch's 5 s timeout.
 ///
-/// A waiting request keeps its headers (hyper accepts about 400 KiB) and any
-/// body its handler parsed before authenticating (axum's default limit is
-/// 2 MiB). 1024 header-heavy forgeries measured 442 MiB, about 430 KiB each,
-/// so 64 hold about 28 MiB, well under the smallest pod limit (128 Mi). With a
-/// full parsed body as well, on the routes that parse before authenticating
-/// (transit and pki, 256 Mi), 64 could hold about 150 MiB. Legitimate waits
+/// A waiting request keeps its headers (hyper accepts about 400 KiB). 1024
+/// header-heavy forgeries measured 442 MiB, about 430 KiB each, so 64 hold
+/// about 28 MiB, well under the smallest pod limit (128 Mi). That holds only
+/// where the token is checked before the body is read ([`require_identity`],
+/// secret-engine's own layer, mcp-server's). A parsed 2 MiB body can take
+/// 24 MiB (pki's lists of strings) to 66 MiB (mcp-server's JSON values), and
+/// this cap cannot bound that. Legitimate waits
 /// are rare: a new tenant's first tokens within 10 s of this process's last
 /// fetch, or requests arriving during its first fetch. Past the cap those are
 /// refused as they were before waiting existed, and a retry works; a retired
@@ -659,6 +660,32 @@ pub fn is_platform_admin(identity: &Identity) -> bool {
     }
     let required = admin_policy_name();
     identity.policies.contains(&required)
+}
+
+/// Axum middleware: answer 401 `{"error": …}` to a request whose identity does
+/// not resolve, before any extractor reads its body.
+///
+/// A token with an unknown `kid` waits for the key set (see [`JwksCache`]).
+/// Checked here, it waits holding only its headers. Checked in the handler, it
+/// waits holding the parsed body too: 2 MiB of JSON parses to tens of MiB.
+/// Apply with `axum::middleware::from_fn(require_identity)` to routes that all
+/// need a caller.
+///
+/// ponytail: handlers resolve the identity again, costing one more revocation
+/// query; hand it over in the request's extensions if that ever shows.
+pub async fn require_identity(
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    match resolve_identity(request.headers()).await {
+        Ok(_) => next.run(request).await,
+        Err(e) => (
+            axum::http::StatusCode::UNAUTHORIZED,
+            axum::Json(serde_json::json!({ "error": e.0 })),
+        )
+            .into_response(),
+    }
 }
 
 /// Resolve the calling identity. See the module docs for the precedence order.
@@ -1699,5 +1726,14 @@ mod tests {
             );
         }
         assert_eq!(hits.load(SeqCst), 1, "one fetch between them");
+        // A failed fetch holds the floor too: forged kids arriving while the
+        // identity-service is failing must not fetch again inside it.
+        let late = {
+            let cache = cache.clone();
+            tokio::spawn(async move { cache.public_key_for("k-late").await })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert_eq!(hits.load(SeqCst), 1, "no fetch inside the floor");
+        late.abort();
     }
 }
