@@ -48,6 +48,14 @@ pub enum PkiError {
 }
 
 impl PkiError {
+    /// A request field the engine refuses (400).
+    pub fn invalid(field: &str, reason: impl Into<String>) -> Self {
+        PkiError::Vault(VaultError::ValidationError {
+            field: field.into(),
+            reason: reason.into(),
+        })
+    }
+
     /// Map to an HTTP status code for use in axum responses.
     pub fn http_status(&self) -> u16 {
         match self {
