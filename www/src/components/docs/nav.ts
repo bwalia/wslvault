@@ -16,7 +16,7 @@ export const DOCS_NAV = [
     title: "Using WSLVault",
     pages: [
       { slug: "authentication", title: "Authentication" },
-      { slug: "tenants-and-policies", title: "Tenants, policies and access control" },
+      { slug: "tenants-and-policies", title: "Tenants and policies" },
       { slug: "secrets", title: "Secrets" },
       { slug: "transit", title: "Transit encryption" },
       { slug: "pki", title: "PKI and certificates" },
@@ -35,7 +35,7 @@ export const DOCS_NAV = [
     title: "Reference",
     pages: [
       { slug: "api", title: "API overview" },
-      { slug: "security", title: "Security model" },
+      { slug: "security", title: "Security" },
     ],
   },
 ];
