@@ -64,7 +64,7 @@ lazy_static::lazy_static! {
     /// Per peer that has read from here: how old the next event it has to
     /// read is, 0 when it has read all it can be served. The outbox stops
     /// keeping events for a peer whose position has not moved for 14 days
-    /// (056); alert well before then.
+    /// (057); alert well before then.
     pub static ref PEER_UNREAD_SECONDS: GaugeVec = GaugeVec::new(
         Opts::new(
             "vault_replication_peer_unread_seconds",

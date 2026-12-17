@@ -5,7 +5,7 @@
 //! running are served, so no event can appear behind a position a peer has
 //! already read past (044_replication_cursor.sql).
 //!
-//! The outbox keeps 14 days of the events every peer has read (056): see
+//! The outbox keeps 14 days of the events every peer has read (057): see
 //! [`run_pruner`].
 
 use std::sync::Arc;

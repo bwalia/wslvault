@@ -1231,7 +1231,7 @@ mod tests {
     }
 
     /// Destroying a version rewrites the outbox events that carry its value
-    /// (056), found by the version_id they name: no ciphertext or DEK id,
+    /// (057), found by the version_id they name: no ciphertext or DEK id,
     /// marked destroyed, the rest kept. Another version's events are left,
     /// a rollback's copy of the same value included, and so is an event that
     /// names no version_id. The rotation sweep's revoke scrubs the same way.

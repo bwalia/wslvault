@@ -257,7 +257,7 @@ async fn apply_secret_upsert(
         .as_str()
         .ok_or_else(|| anyhow::anyhow!("missing path in secret_upsert payload"))?;
     // The version was destroyed at its origin after this event was written,
-    // and its value scrubbed from the outbox (056). It lands destroyed, as it
+    // and its value scrubbed from the outbox (057). It lands destroyed, as it
     // is there: version numbers stay aligned with the origin's, and a later
     // secret_destroy naming it finds it. A destroyed version's ciphertext and
     // DEK id are empty, and nothing reads them.
@@ -2287,7 +2287,7 @@ mod tests {
     }
 
     /// A peer's write whose version was destroyed there before this region
-    /// read it arrives scrubbed (056): no ciphertext or DEK id, and
+    /// read it arrives scrubbed (057): no ciphertext or DEK id, and
     /// `destroyed`. It lands as a destroyed version, so this region numbers
     /// the secret's versions as its origin does and reads the same live
     /// value; the destroy that follows, and the event delivered again, change

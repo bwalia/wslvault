@@ -1,4 +1,4 @@
--- 056: the replication outbox keeps 14 days of the events every peer has
+-- 057: the replication outbox keeps 14 days of the events every peer has
 -- read, and destroying a secret version wipes its value from the outbox too.
 --
 -- WHY
@@ -24,7 +24,7 @@
 --     is served what follows; one that last read an earlier event, or asks by
 --     offset, is refused with 409, which halts it, rather than served past a
 --     gap. The event itself stays as a stub, its payload {"pruned": true},
---     which is never served; an agent from before 056 that serves it anyway
+--     which is never served; an agent from before 057 that serves it anyway
 --     halts the agent it serves (consumer.rs).
 --
 --   NEVER rebaseline this outbox after a logical restore (pg_dump) with the

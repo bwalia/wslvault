@@ -231,7 +231,7 @@ async fn poll_peer(
 
     let events: Vec<ReplicationEvent> = resp.json().await?;
 
-    // The stub of a pruned outbox (056), which a peer's agent from before 056
+    // The stub of a pruned outbox (057), which a peer's agent from before 057
     // serves: the events before it are gone. Apply nothing, keep the cursor,
     // and halt, rather than carry on past the gap.
     if let Some(stub) = events
@@ -247,7 +247,7 @@ async fn poll_peer(
             _ => "roll its agent forward, then follow what it says".to_string(),
         };
         let reason = format!(
-            "this peer's outbox has been pruned up to event {}, but its agent predates 056 \
+            "this peer's outbox has been pruned up to event {}, but its agent predates 057 \
              and served it: the events this region had not read before it are gone. To \
              resume, losing them, {position}; or rebuild this region from a copy of the \
              peer's database",
@@ -850,7 +850,7 @@ mod tests {
         assert_eq!(hits.load(Ordering::SeqCst), before);
     }
 
-    /// A peer's agent from before 056 serves the stub of its pruned outbox:
+    /// A peer's agent from before 057 serves the stub of its pruned outbox:
     /// the events before it are gone. Nothing in the page applies, the cursor
     /// stays, and replication from the peer halts, naming the stub to resume
     /// from. A refusal halts a peer with no cursor saved yet as well.

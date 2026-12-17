@@ -248,7 +248,7 @@ postgresql:
 Note this is a **rebuild, not a migration**: PostgreSQL uses `local-path`, so
 the data stays on the old node. Dump and restore before switching: replaying
 region A's outbox does not rebuild region B. It holds only A's own writes, and
-only those of the last 14 days (056).
+only those of the last 14 days (057).
 
 After restoring a dump, run `SELECT system.rebaseline_outbox();` on the
 restored database before its replication-agent serves peers. **Never** use the
