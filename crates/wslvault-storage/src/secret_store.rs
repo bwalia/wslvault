@@ -464,6 +464,91 @@ pub async fn destroy_versions(
     Ok(row.get::<i32, _>("count") as u32)
 }
 
+/// A version as a delete or destroy names it to peers.
+///
+/// Each region numbers a secret's versions on its own, so a number names a
+/// different version in each region once their histories differ. The id does
+/// not: a replicated version keeps its origin's id. A version that reached a
+/// peer without it (written before ids were carried, or through an older
+/// agent) is matched there by its number and the hash of its ciphertext,
+/// which replication copies verbatim. See [`resolve_version_refs`].
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct VersionRef {
+    pub id: Uuid,
+    pub version: i32,
+    /// Hex SHA-256 of the version's ciphertext.
+    pub sha256: String,
+}
+
+/// The refs of the given versions that are not destroyed: what a delete or
+/// destroy of them names to peers. Call it before destroying, whose wiped
+/// ciphertext would hash to nothing.
+pub async fn version_refs(
+    conn: &mut PgConnection,
+    secret_id: &wslvault_core::SecretId,
+    versions: &[u32],
+) -> Result<Vec<VersionRef>, VaultError> {
+    let versions: Vec<i32> = versions.iter().map(|v| *v as i32).collect();
+    let rows: Vec<(Uuid, i32, String)> = sqlx::query_as(
+        "SELECT id, version, encode(sha256(convert_to(ciphertext, 'UTF8')), 'hex')
+         FROM shared.secret_versions
+         WHERE secret_id = $1 AND version = ANY($2) AND NOT destroyed
+         ORDER BY version",
+    )
+    .bind(secret_id.0)
+    .bind(&versions)
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(|e| VaultError::Database {
+        reason: e.to_string(),
+    })?;
+    Ok(rows
+        .into_iter()
+        .map(|(id, version, sha256)| VersionRef {
+            id,
+            version,
+            sha256,
+        })
+        .collect())
+}
+
+/// This region's numbers for the versions a peer's delete or destroy names,
+/// in the given secret only. A ref matches the version that has its id, or,
+/// when no version of the secret has it, the version at its number whose
+/// ciphertext hashes the same: the same encryption, so the same value, even
+/// where it did not arrive with the id. A ref that matches neither names a
+/// version this region never held (it lost here as the older write, or was
+/// never announced), pruned, or holds under another number; it is left out.
+pub async fn resolve_version_refs(
+    conn: &mut PgConnection,
+    secret_id: &wslvault_core::SecretId,
+    refs: &[VersionRef],
+) -> Result<Vec<i32>, VaultError> {
+    let ids: Vec<Uuid> = refs.iter().map(|r| r.id).collect();
+    let numbers: Vec<i32> = refs.iter().map(|r| r.version).collect();
+    let hashes: Vec<&str> = refs.iter().map(|r| r.sha256.as_str()).collect();
+    sqlx::query_scalar(
+        "SELECT v.version
+         FROM unnest($2::uuid[], $3::int[], $4::text[]) AS r(id, version, sha256)
+         JOIN shared.secret_versions v
+           ON v.secret_id = $1
+          AND (v.id = r.id
+               OR (v.version = r.version
+                   AND encode(sha256(convert_to(v.ciphertext, 'UTF8')), 'hex') = r.sha256
+                   AND NOT EXISTS (SELECT 1 FROM shared.secret_versions h
+                                   WHERE h.secret_id = $1 AND h.id = r.id)))",
+    )
+    .bind(secret_id.0)
+    .bind(&ids)
+    .bind(&numbers)
+    .bind(&hashes)
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(|e| VaultError::Database {
+        reason: e.to_string(),
+    })
+}
+
 /// Initiate a two-phase rotation for a secret. Returns (rotation_id, new_version).
 pub async fn initiate_rotation(
     conn: &mut PgConnection,
