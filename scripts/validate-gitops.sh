@@ -99,10 +99,13 @@ sys.exit(rc)
 PY
 
 # ─────────────────────────────────────────────────────────────────────────────
-note "chart lints and every region renders"
+note "chart lints and every region and environment renders"
 helm lint "$CHART" >/dev/null 2>&1 && ok "helm lint" || { bad "helm lint"; helm lint "$CHART" | sed 's/^/       /'; }
 
-for f in "$GITOPS"/regions/*.values.yaml; do
+# environments/ (INT) is not a region: it has no peers and its own keys, so the
+# roster, shared-Secret and image checks above and below skip it. Every check
+# on the rendered manifests covers it.
+for f in "$GITOPS"/regions/*.values.yaml "$GITOPS"/environments/*.values.yaml; do
   r="$(basename "$f" .values.yaml)"
   if helm template wslvault "$CHART" -n "wslvault-render-check" -f "$f" >"$OUT/$r.yaml" 2>"$OUT/$r.err"; then
     ok "$r renders ($(grep -c '^---' "$OUT/$r.yaml") documents)"

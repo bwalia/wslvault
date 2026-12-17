@@ -1,7 +1,7 @@
 # deploy/gitops: region configuration for the wslvault mesh
 
 This directory holds the **per-region Helm values** for the two production
-regions, plus validation for them. The regions are deployed by
+regions and for the INT environment, plus validation for them. The regions are deployed by
 **Ring Promoter**, not by Argo CD. See
 [`deploy/ring-promoter/README.md`](../ring-promoter/README.md) for the release
 pipeline.
@@ -11,6 +11,8 @@ deploy/gitops/
 ├── regions/
 │   ├── region-a.values.yaml  k3s1 / ns wslvault    (Ring Promoter ring int)
 │   └── region-b.values.yaml  k3s1 / ns wslvault-b  (Ring Promoter ring test)
+├── environments/
+│   └── int.values.yaml       k3s1 / ns wslvault-int (INT, see below)
 ├── applicationset.yaml       Argo CD manifests: NOT applied, see below
 ├── appproject.yaml           〃
 └── bootstrap/root-app.yaml   〃
@@ -100,6 +102,39 @@ The script checks the invariants that fail silently when broken:
 `.github/workflows/gitops-validate.yml` runs the same script on PRs, but GitHub
 Actions is currently disabled on this repository. Run it locally until the
 workflows are re-enabled.
+
+## INT
+
+INT (`environments/int.values.yaml`, namespace `wslvault-int`,
+https://int-vault.workstation.co.uk) is where a release runs before either
+production region. It is a single region with its own PostgreSQL, its own
+keys and no peers: nothing replicates between INT and production, and INT's
+keys cannot decrypt production data. That is why it lives outside `regions/`:
+the roster, shared-Secret and image checks apply to the production mesh only.
+Every check on rendered manifests covers it.
+
+Its Secrets (`wslvault-mesh-keys`, `wslvault-db-auth`) are created by hand in
+`wslvault-int`, never in Git; the values file lists their keys. Generate
+fresh ones and never copy production's.
+
+Ring Promoter does not deploy INT yet. Until it does, deploy a tag the way the
+Ring Promoter Job does, from a checkout of that tag:
+
+```bash
+export KUBECONFIG=~/.kube/k3s1.yaml
+ver=v1.0.N
+helm upgrade --install wslvault ./deploy/helm/wslvault -n wslvault-int \
+  -f deploy/gitops/environments/int.values.yaml \
+  --set global.imageTag=$ver --set ui.image.tag=$ver \
+  --set identityService.image.tag=$ver --set regionHealth.image.tag=$ver \
+  --set secretEngine.image.tag=$ver --set policyEngine.image.tag=$ver \
+  --set transitEngine.image.tag=$ver --set auditService.image.tag=$ver \
+  --set pkiEngine.image.tag=$ver --set mcpServer.image.tag=$ver \
+  --set cryptoService.image.tag=$ver --set replicationAgent.image.tag=$ver \
+  --wait --timeout 15m
+```
+
+Use the values file from `main`, not from the tag, when the tag predates it.
 
 ## Adding a region
 
