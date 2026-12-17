@@ -971,8 +971,9 @@ def cmd_rollback(a) -> None:
                 st, b = http("POST", f"{run['secrets']}/v1/secret/rollback/{q(e['path'])}", h,
                              body)
                 ok, how = st in (200, 201), f"rolled back to v{e['prior_version']} content"
-                if not ok and st in (403, 405):
-                    # Older servers refuse every rollback (403). Restore
+                if not ok and st in (403, 405, 501):
+                    # Older servers refuse every rollback (403), and one without
+                    # a database can't do it (501). Restore
                     # by re-writing the prior version's content, inside this process.
                     # Not on 404: the server refuses a deleted version on purpose.
                     st2, prior = http("GET", f"{run['secrets']}/v1/secret/data/{q(e['path'])}"

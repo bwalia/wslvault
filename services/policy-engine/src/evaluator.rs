@@ -543,31 +543,54 @@ mod tests {
         sources
     }
 
-    /// `source` before its first test module: a `#[cfg(test)]` whose item,
-    /// past comments and attributes, is a `mod`. Test modules come last
-    /// (clippy's `items_after_test_module`); a `#[cfg(test)]` on anything
-    /// else cuts nothing.
-    fn before_tests(source: &str) -> &str {
-        let mut from = 0;
-        while let Some(at) = source[from..].find("#[cfg(test)]").map(|i| from + i) {
-            let item = source[at..]
-                .lines()
-                .skip(1)
+    /// `source` without its test modules: each `#[cfg(test)]` whose item,
+    /// past comments and attributes, is a `mod` with a body, through the brace
+    /// that closes it. A test module can sit anywhere, so nothing after it is
+    /// dropped. The closing brace is found where rustfmt (checked by CI) puts
+    /// it, alone on a line at the attribute's indentation: braces in strings
+    /// (`b"not json {{{"`) would throw a count off. A string can only fake that
+    /// line before the real one, which keeps more of the module in, never
+    /// less of the code after it.
+    fn without_tests(source: &str) -> String {
+        const CFG_TEST: &str = "#[cfg(test)]";
+        let mut kept = String::new();
+        let mut rest = source;
+        while let Some(at) = rest.find(CFG_TEST) {
+            let indent = &rest[rest[..at].rfind('\n').map_or(0, |i| i + 1)..at];
+            let closing_line = format!("{indent}}}");
+            kept.push_str(&rest[..at]);
+            let after = &rest[at + CFG_TEST.len()..];
+            let mut lines = after.split_inclusive('\n');
+            let mut end = 0;
+            let item = lines
+                .by_ref()
+                .inspect(|l| end += l.len())
                 .map(str::trim)
-                .find(|l| !l.is_empty() && !l.starts_with("//") && !l.starts_with("#["));
-            if item.is_some_and(|l| l.starts_with("mod ") || l.contains(" mod ")) {
-                return &source[..at];
+                .find(|l| !l.is_empty() && !l.starts_with("//") && !l.starts_with("#["))
+                .unwrap_or_default();
+            if !(item.starts_with("mod ") || item.contains(" mod ")) || !item.contains('{') {
+                kept.push_str(CFG_TEST);
+                rest = after;
+                continue;
             }
-            from = at + 1;
+            // Unless it closes on its own line (`mod probe {}`).
+            if !item.ends_with('}') {
+                lines
+                    .inspect(|l| end += l.len())
+                    .find(|l| l.trim_end() == closing_line)
+                    .expect("the line that closes a test module");
+            }
+            rest = &after[end..];
         }
-        source
+        kept.push_str(rest);
+        kept
     }
 
-    /// The action each `authorize(` call in `source`, before its tests, passes
-    /// as a literal: the call's first string argument that is not a path. A
-    /// call that passes it in a variable is skipped.
+    /// The action each `authorize(` call in `source` passes as a literal: the
+    /// call's first string argument that is not a path. A call that passes it
+    /// in a variable is skipped.
     fn actions_asked_in(source: &str) -> Vec<&str> {
-        before_tests(source)
+        source
             .split("authorize(")
             .skip(1)
             .filter_map(|call| {
@@ -597,7 +620,8 @@ mod tests {
     fn every_action_the_services_ask_for_is_known() {
         let mut callers = Vec::new();
         for (file, source) in service_sources() {
-            let actions = actions_asked_in(&source);
+            let code = without_tests(&source);
+            let actions = actions_asked_in(&code);
             for action in &actions {
                 assert!(
                     Capability::from_action(action).is_some(),

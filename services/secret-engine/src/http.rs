@@ -4015,9 +4015,20 @@ mod rollback_tests {
             tenant: &str,
             body: Value,
         ) -> (StatusCode, Value) {
-            let _g = super::auth_tests::ENV_LOCK
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            // Waiting without blocking the thread: a refused rollback drops
+            // its read transaction, whose ROLLBACK sqlx sends from a task on
+            // this runtime. Blocked, the transaction stays open, and a table
+            // lock queued behind it (`a_list_whose_query_fails_is_an_error`)
+            // stalls the test holding ENV_LOCK.
+            let _g = loop {
+                match super::auth_tests::ENV_LOCK.try_lock() {
+                    Ok(g) => break g,
+                    Err(std::sync::TryLockError::Poisoned(e)) => break e.into_inner(),
+                    Err(std::sync::TryLockError::WouldBlock) => {
+                        tokio::time::sleep(std::time::Duration::from_millis(1)).await
+                    }
+                }
+            };
             std::env::set_var("VAULT_TRUST_GATEWAY_HEADERS", "true");
             let req = axum::http::Request::builder()
                 .method(method)
@@ -4343,5 +4354,29 @@ mod rollback_tests {
                     FROM shared.secret_versions v JOIN shared.secrets s ON s.id = v.secret_id
                     WHERE s.tenant_id = $1 AND s.path = $2";
         assert_eq!(sql(&pool, tenant, held).await, "2..11 10");
+    }
+
+    /// Without a `cas`, a rollback checks the version a write's CAS is checked
+    /// against: the current one, even deleted, not the latest a read gives.
+    #[tokio::test]
+    async fn a_rollback_over_a_deleted_current_version_needs_no_cas() {
+        let Some((_, tenant, _, rig)) = db_rig().await else {
+            return;
+        };
+        let t = tenant.to_string();
+        for value in ["one", "two", "three"] {
+            rig.write(&t, value).await;
+        }
+        let delete = json!({ "versions": [3] });
+        let (status, _) = rig
+            .send("POST", "/v1/secret/delete/app/db", &t, delete)
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, body) = rig.roll_back(&t, json!({ "target_version": 1 })).await;
+        assert_eq!(
+            (status, body),
+            (StatusCode::OK, json!({ "new_version": 4 }))
+        );
+        assert_eq!(rig.read(&t).await, ("one".to_string(), 4));
     }
 }
