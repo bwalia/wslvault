@@ -464,6 +464,123 @@ pub async fn destroy_versions(
     Ok(row.get::<i32, _>("count") as u32)
 }
 
+/// A version as a delete or destroy names it to peers.
+///
+/// Each region numbers a secret's versions on its own, so a number names a
+/// different version in each region once their histories differ. The id does
+/// not: a version announced with its id is held by it everywhere (056
+/// `id_shared`). A legacy version (written before 056, or by a pod or agent
+/// that predates it) has an id of its own in each region; see
+/// [`resolve_version_refs`] for when a peer matches it by number and hash.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct VersionRef {
+    pub id: Uuid,
+    pub version: i32,
+    /// The id is this region's own. Absent means false.
+    #[serde(default)]
+    pub legacy: bool,
+    /// Hex SHA-256 of the ciphertext, for a version that is not destroyed and
+    /// whose ciphertext no other live version of the secret has here. A
+    /// rollback copies its target's ciphertext, so a hash shared by two live
+    /// versions names neither. Copies destroyed earlier are invisible to that
+    /// check: a destroy wipes the ciphertext.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+}
+
+/// The refs of the given versions, destroyed ones included: what a delete or
+/// destroy of them names to peers. A version destroyed here, by an earlier
+/// destroy or the rotation grace sweep, which peers never hear of, may still
+/// be live there. Call it before destroying, whose wiped ciphertext would
+/// hash to nothing.
+pub async fn version_refs(
+    conn: &mut PgConnection,
+    secret_id: &wslvault_core::SecretId,
+    versions: &[u32],
+) -> Result<Vec<VersionRef>, VaultError> {
+    let versions: Vec<i32> = versions.iter().map(|v| *v as i32).collect();
+    let rows: Vec<(Uuid, i32, bool, Option<String>)> = sqlx::query_as(
+        "SELECT v.id, v.version, v.id_shared IS NOT TRUE,
+                CASE WHEN NOT v.destroyed
+                      AND NOT EXISTS (SELECT 1 FROM shared.secret_versions o
+                                      WHERE o.secret_id = v.secret_id AND o.id <> v.id
+                                        AND NOT o.destroyed AND o.ciphertext = v.ciphertext)
+                     THEN encode(sha256(convert_to(v.ciphertext, 'UTF8')), 'hex')
+                END
+         FROM shared.secret_versions v
+         WHERE v.secret_id = $1 AND v.version = ANY($2)
+         ORDER BY v.version",
+    )
+    .bind(secret_id.0)
+    .bind(&versions)
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(|e| VaultError::Database {
+        reason: e.to_string(),
+    })?;
+    Ok(rows
+        .into_iter()
+        .map(|(id, version, legacy, sha256)| VersionRef {
+            id,
+            version,
+            legacy,
+            sha256,
+        })
+        .collect())
+}
+
+/// This region's numbers for the versions a peer's delete or destroy names,
+/// in the given secret only.
+///
+/// A ref matches the version holding its id. Failing that, it matches the
+/// version here at its number whose ciphertext hashes the same and is the
+/// only live version of the secret with that ciphertext, unless both that
+/// version and the ref's are shared: two shared ids that differ are two
+/// versions. One side legacy is the mixed-version case: a version written in
+/// the region that upgraded first, which the other region's old agent stored
+/// under an id of its own. Copies destroyed earlier are invisible to the
+/// uniqueness check (a destroy wipes the ciphertext), so a rollback copy that
+/// a destroyed copy once shadowed can still be taken for the version named.
+/// Any other ref is left out: a version this region never held (the older
+/// write, or a rotation's candidate), pruned, or holds without a shared id
+/// under another number or beside a live copy of its value.
+pub async fn resolve_version_refs(
+    conn: &mut PgConnection,
+    secret_id: &wslvault_core::SecretId,
+    refs: &[VersionRef],
+) -> Result<Vec<i32>, VaultError> {
+    let ids: Vec<Uuid> = refs.iter().map(|r| r.id).collect();
+    let numbers: Vec<i32> = refs.iter().map(|r| r.version).collect();
+    let legacy: Vec<bool> = refs.iter().map(|r| r.legacy).collect();
+    let hashes: Vec<Option<&str>> = refs.iter().map(|r| r.sha256.as_deref()).collect();
+    sqlx::query_scalar(
+        "SELECT v.version
+         FROM unnest($2::uuid[], $3::int[], $4::bool[], $5::text[])
+              AS r(id, version, legacy, sha256)
+         JOIN shared.secret_versions v
+           ON v.secret_id = $1
+          AND (v.id = r.id
+               OR ((r.legacy OR v.id_shared IS NOT TRUE)
+                   AND v.version = r.version
+                   AND encode(sha256(convert_to(v.ciphertext, 'UTF8')), 'hex') = r.sha256
+                   AND NOT EXISTS (SELECT 1 FROM shared.secret_versions h
+                                   WHERE h.secret_id = $1 AND h.id = r.id)
+                   AND NOT EXISTS (SELECT 1 FROM shared.secret_versions o
+                                   WHERE o.secret_id = $1 AND o.id <> v.id
+                                     AND NOT o.destroyed AND o.ciphertext = v.ciphertext)))",
+    )
+    .bind(secret_id.0)
+    .bind(&ids)
+    .bind(&numbers)
+    .bind(&legacy)
+    .bind(&hashes)
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(|e| VaultError::Database {
+        reason: e.to_string(),
+    })
+}
+
 /// Initiate a two-phase rotation for a secret. Returns (rotation_id, new_version).
 pub async fn initiate_rotation(
     conn: &mut PgConnection,

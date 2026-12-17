@@ -83,6 +83,18 @@ lazy_static::lazy_static! {
         &["peer_region"]
     ).expect("valid metric definition");
 
+    /// Versions a peer's delete or destroy named that match no version here
+    /// (applier.rs `local_versions`). Rising steadily means the regions'
+    /// histories differ: a version this region holds under another number
+    /// stays readable here after the peer deleted it.
+    pub static ref VERSION_REFS_UNMATCHED: IntCounterVec = IntCounterVec::new(
+        Opts::new(
+            "vault_replication_version_refs_unmatched_total",
+            "Versions named by a peer's secret delete or destroy that match none here"
+        ),
+        &["source_region", "event_type"]
+    ).expect("valid metric definition");
+
     /// How long the oldest committed outbox event has been held back from
     /// peers by an older transaction still running in this Postgres cluster.
     /// Peers see such a hold as "caught up", so this is where it shows.
@@ -98,7 +110,7 @@ lazy_static::lazy_static! {
 /// twice) are logged rather than panicking the service, so a metrics setup
 /// mistake never brings down the data path.
 pub fn register_metrics() {
-    let collectors: [(&str, Box<dyn prometheus::core::Collector>); 10] = [
+    let collectors: [(&str, Box<dyn prometheus::core::Collector>); 11] = [
         (
             "vault_replication_lag_ms",
             Box::new(REPLICATION_LAG_MS.clone()),
@@ -135,6 +147,10 @@ pub fn register_metrics() {
         (
             "vault_replication_peer_pruned_past",
             Box::new(PEER_PRUNED_PAST.clone()),
+        ),
+        (
+            "vault_replication_version_refs_unmatched_total",
+            Box::new(VERSION_REFS_UNMATCHED.clone()),
         ),
     ];
     for (name, collector) in collectors {

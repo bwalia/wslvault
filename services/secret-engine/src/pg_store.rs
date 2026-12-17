@@ -113,6 +113,15 @@ impl PgSecretBackend {
     /// Built from the row as written: `updated_at` is when the write took the
     /// row's lock (046), which peers order writes by.
     ///
+    /// `version_id` is the version's id, which peers give their copy: deletes
+    /// and destroys name versions by it. The version is marked `id_shared`
+    /// (056) here, in the same statement: nothing else sets it, so a version
+    /// written by a pod that predates 056's code, which announces no id,
+    /// stays legacy. Only a version that has just become
+    /// current is announced, once: a peer that already holds the id takes the
+    /// event as delivered again and skips it, so announcing a version a second
+    /// time (to carry new labels, say) would change nothing there.
+    ///
     /// `custom_metadata` is the write's own, which sets the secret's labels
     /// (048): peers apply it as this write did. None from a rollback or a
     /// confirmed rotation, which set no labels, so peers keep theirs. Not the
@@ -127,18 +136,23 @@ impl PgSecretBackend {
     ) -> Result<(), VaultError> {
         sqlx::query(
             r#"
+            WITH v AS (
+                UPDATE shared.secret_versions v SET id_shared = true
+                FROM shared.secrets s
+                WHERE v.secret_id = s.id AND v.version = s.current_version
+                  AND s.tenant_id = $2 AND s.path = $3
+                RETURNING s.tenant_id, s.path, v.id, v.ciphertext, v.dek_id, s.updated_at
+            )
             INSERT INTO system.replication_events (event_type, source_region, payload)
             SELECT 'secret_upsert', $1, jsonb_build_object(
-                       'tenant_id',       s.tenant_id,
-                       'path',            s.path,
+                       'tenant_id',       v.tenant_id,
+                       'path',            v.path,
+                       'version_id',      v.id,
                        'ciphertext',      v.ciphertext,
                        'dek_id',          v.dek_id,
-                       'updated_at',      s.updated_at,
+                       'updated_at',      v.updated_at,
                        'custom_metadata', $4::jsonb)
-            FROM shared.secrets s
-            JOIN shared.secret_versions v
-              ON v.secret_id = s.id AND v.version = s.current_version
-            WHERE s.tenant_id = $2 AND s.path = $3
+            FROM v
             "#,
         )
         .bind(&self.region_id)
@@ -329,13 +343,17 @@ impl SecretStoreBackend for PgSecretBackend {
             return Ok(0);
         }
 
+        let refs = secret_store::version_refs(scope.conn(), &meta.id, &targets).await?;
         let deleted = secret_store::soft_delete_versions(scope.conn(), &meta.id, &targets).await?;
         // The canonical id, as secret_upsert carries it: peers order one
-        // secret's events by the tenant id and path they name.
+        // secret's events by the tenant id and path they name. Peers act on
+        // `version_refs`; `versions`, this region's numbers, is for agents
+        // that predate them.
         let payload = serde_json::json!({
             "tenant_id": tid.to_string(),
             "path": path,
             "versions": targets,
+            "version_refs": refs,
         });
         self.emit_replication_event(scope.conn(), "secret_delete", payload)
             .await?;
@@ -379,13 +397,15 @@ impl SecretStoreBackend for PgSecretBackend {
             return Ok(0);
         }
 
+        // Before the destroy wipes the ciphertext they hash.
+        let refs = secret_store::version_refs(scope.conn(), &meta.id, &targets).await?;
         let destroyed = secret_store::destroy_versions(scope.conn(), &meta.id, &targets).await?;
-        // The canonical id, as secret_upsert carries it: peers order one
-        // secret's events by the tenant id and path they name.
+        // As in soft_delete.
         let payload = serde_json::json!({
             "tenant_id": tid.to_string(),
             "path": path,
             "versions": targets,
+            "version_refs": refs,
         });
         self.emit_replication_event(scope.conn(), "secret_destroy", payload)
             .await?;
@@ -686,6 +706,27 @@ mod tests {
     }
 
     /// A pool and a new tenant, when `DATABASE_URL` is set.
+    /// (id, id_shared) of a secret's versions, by number.
+    async fn versions_shared(
+        pool: &DbPool,
+        tenant: uuid::Uuid,
+        path: &str,
+    ) -> Vec<(uuid::Uuid, Option<bool>)> {
+        let mut scope = pool.begin_tenant(&TenantId(tenant)).await.unwrap();
+        let held = sqlx::query_as(
+            "SELECT v.id, v.id_shared FROM shared.secret_versions v
+             JOIN shared.secrets s ON s.id = v.secret_id
+             WHERE s.tenant_id = $1 AND s.path = $2 ORDER BY v.version",
+        )
+        .bind(tenant)
+        .bind(path)
+        .fetch_all(scope.conn())
+        .await
+        .unwrap();
+        scope.commit().await.unwrap();
+        held
+    }
+
     async fn db_tenant() -> Option<(DbPool, uuid::Uuid)> {
         let url = std::env::var("DATABASE_URL").ok()?;
         let pool = DbPool::connect(&wslvault_core::config::DatabaseConfig {
@@ -754,6 +795,190 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(sent, vec![serde_json::json!(meta), serde_json::Value::Null]);
+    }
+
+    /// Peers learn each version's id when it becomes current, from a write, a
+    /// rollback or a confirmed rotation, and each only once. Deletes and
+    /// destroys name versions by id, number and the hash of the ciphertext
+    /// they had before a destroy wiped it.
+    #[tokio::test]
+    async fn events_name_versions_by_id() {
+        let Some((pool, tenant)) = db_tenant().await else {
+            return;
+        };
+        let backend = PgSecretBackend::new(pool.clone());
+        let tid = tenant.to_string();
+        let path = "app/ids";
+        for ct in ["c1", "c2"] {
+            backend
+                .put(
+                    &tid,
+                    path,
+                    ct.into(),
+                    "dek".into(),
+                    None,
+                    HashMap::new(),
+                    None,
+                )
+                .await
+                .unwrap();
+        }
+        backend.rollback(&tid, path, 1, "test").await.unwrap();
+        let (rotation, _) = backend
+            .initiate_rotation(&tid, path, "c4".into(), "dek".into(), "test", None, None)
+            .await
+            .unwrap();
+        let t = TenantId(tenant);
+        // Announced versions are shared; the candidate is not, until confirmed.
+        let shared = |held: Vec<(uuid::Uuid, Option<bool>)>| -> Vec<Option<bool>> {
+            held.into_iter().map(|v| v.1).collect()
+        };
+        let (y, n) = (Some(true), None);
+        assert_eq!(
+            shared(versions_shared(&pool, tenant, path).await),
+            [y, y, y, n]
+        );
+        backend
+            .confirm_rotation(&tid, path, &rotation, "test")
+            .await
+            .unwrap();
+        let held = versions_shared(&pool, tenant, path).await;
+        let ids: Vec<uuid::Uuid> = held.iter().map(|v| v.0).collect();
+        assert_eq!(shared(held), [y, y, y, y]);
+
+        // A write by a pod that predates 056's code goes through the SQL
+        // function alone and announces no id: its version stays legacy.
+        let mut scope = pool.begin_tenant(&t).await.unwrap();
+        sqlx::query("SELECT shared.vault_upsert_secret($1, 'app/old-pod', 'kv_v2', 'o1', 'dek')")
+            .bind(tenant)
+            .execute(scope.conn())
+            .await
+            .unwrap();
+        scope.commit().await.unwrap();
+        assert_eq!(
+            shared(versions_shared(&pool, tenant, "app/old-pod").await),
+            [n]
+        );
+        let sent = |event_type: &'static str, field: &'static str| {
+            sqlx::query_scalar::<_, serde_json::Value>(
+                "SELECT payload->$3 FROM system.replication_events
+                 WHERE event_type = $2 AND payload->>'tenant_id' = $1
+                 ORDER BY txid, seq",
+            )
+            .bind(&tid)
+            .bind(event_type)
+            .bind(field)
+            .fetch_all(pool.inner())
+        };
+        let announced: Vec<serde_json::Value> =
+            ids.iter().map(|id| serde_json::json!(id)).collect();
+        assert_eq!(
+            sent("secret_upsert", "version_id").await.unwrap(),
+            announced
+        );
+
+        // v1 and v2 as rows from before 056: their ids are this region's own.
+        let mut scope = pool.begin_tenant(&t).await.unwrap();
+        sqlx::query("UPDATE shared.secret_versions SET id_shared = NULL WHERE id = ANY($1)")
+            .bind(&ids[..2])
+            .execute(scope.conn())
+            .await
+            .unwrap();
+        scope.commit().await.unwrap();
+
+        // By id, and by its hash where its ciphertext is its own, legacy or
+        // not: v3 is v1's rollback copy, so neither carries one.
+        let c2 = "9c0abe51c6e6655d81de2d044d4fb194931f058c0426c67c7285d8f5657ed64a";
+        let c4 = "0012a3fa000c5dc26ee658c3c58e12cecd58d6455cec3d5621f0c787675b38aa";
+        let named = |v: &[usize]| {
+            serde_json::json!(v
+                .iter()
+                .map(|n| {
+                    let mut r =
+                        serde_json::json!({"id": ids[n - 1], "version": n, "legacy": *n < 3});
+                    match n {
+                        2 => r["sha256"] = serde_json::json!(c2),
+                        4 => r["sha256"] = serde_json::json!(c4),
+                        _ => {}
+                    }
+                    r
+                })
+                .collect::<Vec<_>>())
+        };
+        assert_eq!(backend.soft_delete(&tid, path, &[1]).await.unwrap(), 1);
+        assert_eq!(
+            sent("secret_delete", "version_refs").await.unwrap(),
+            vec![named(&[1])]
+        );
+        // Every version not destroyed, the deleted one included.
+        assert_eq!(backend.destroy(&tid, path, &[]).await.unwrap(), 4);
+        // Destroyed here already, maybe not at peers: named, by id only.
+        assert_eq!(backend.destroy(&tid, path, &[2, 3]).await.unwrap(), 0);
+        let destroyed_two = serde_json::json!([
+            {"id": ids[1], "version": 2, "legacy": true},
+            {"id": ids[2], "version": 3, "legacy": false},
+        ]);
+        assert_eq!(
+            sent("secret_destroy", "version_refs").await.unwrap(),
+            vec![named(&[1, 2, 3, 4]), destroyed_two]
+        );
+        assert_eq!(
+            sent("secret_destroy", "versions").await.unwrap(),
+            vec![serde_json::json!([4, 3, 2, 1]), serde_json::json!([2, 3])]
+        );
+    }
+
+    /// A version the rotation grace sweep destroyed here, which peers never
+    /// heard of, is still named when the user destroys it.
+    #[tokio::test]
+    async fn a_destroy_of_a_version_destroyed_here_still_names_it() {
+        let Some((pool, tenant)) = db_tenant().await else {
+            return;
+        };
+        let backend = PgSecretBackend::new(pool.clone());
+        let tid = tenant.to_string();
+        let path = "app/swept";
+        for ct in ["c1", "c2"] {
+            backend
+                .put(
+                    &tid,
+                    path,
+                    ct.into(),
+                    "dek".into(),
+                    None,
+                    HashMap::new(),
+                    None,
+                )
+                .await
+                .unwrap();
+        }
+        let mut scope = pool.begin_tenant(&TenantId(tenant)).await.unwrap();
+        let swept: uuid::Uuid = sqlx::query_scalar(
+            "UPDATE shared.secret_versions v SET ciphertext = '', dek_id = '', destroyed = true,
+                    status = 'revoked'
+             FROM shared.secrets s WHERE s.id = v.secret_id AND s.tenant_id = $1
+               AND s.path = $2 AND v.version = 1
+             RETURNING v.id",
+        )
+        .bind(tenant)
+        .bind(path)
+        .fetch_one(scope.conn())
+        .await
+        .unwrap();
+        scope.commit().await.unwrap();
+        backend.destroy(&tid, path, &[1]).await.unwrap();
+        let refs: serde_json::Value = sqlx::query_scalar(
+            "SELECT payload->'version_refs' FROM system.replication_events
+             WHERE event_type = 'secret_destroy' AND payload->>'tenant_id' = $1",
+        )
+        .bind(&tid)
+        .fetch_one(pool.inner())
+        .await
+        .unwrap();
+        assert_eq!(
+            refs,
+            serde_json::json!([{"id": swept, "version": 1, "legacy": false}])
+        );
     }
 
     /// Deletes and destroys wait for the secret's lock before choosing
