@@ -595,8 +595,11 @@ async fn apply_policy_update(
 
     // Upsert the policy.  We rely on the `(tenant_id, name)` unique constraint
     // and set `updated_at` to the remote event's timestamp so a future replay
-    // with the same timestamp is idempotent.
-    sqlx::query(
+    // with the same timestamp is idempotent. The insert trigger (054) takes
+    // the policy's lock and then its row, as every writer does, so a delete
+    // in flight commits first; it then drops this write if the policy was
+    // deleted here at or after it.
+    let written = sqlx::query(
         r#"
         INSERT INTO shared.policies (tenant_id, name, document, updated_at)
         VALUES ($1::uuid, $2, $3, $4)
@@ -611,7 +614,18 @@ async fn apply_policy_update(
     .bind(&document)
     .bind(remote_updated_at)
     .execute(&mut *pool)
-    .await?;
+    .await?
+    .rows_affected();
+    if written == 0 {
+        info!(
+            tenant_id,
+            policy = name,
+            source_region = %event.source_region,
+            "policy_update discarded: superseded here by a delete at or after it, \
+             or by a newer write"
+        );
+        return Ok(());
+    }
 
     info!(
         tenant_id,
@@ -626,9 +640,9 @@ async fn apply_policy_update(
 /// Apply a `policy_delete` event from a peer region.
 ///
 /// Last-write-wins against the local copy, like `policy_update`: a policy
-/// updated here after the peer deleted it survives.
-// ponytail: no tombstones, so a stale policy_update that arrives after this
-// delete re-creates the policy. Add a tombstone table if regions reorder events.
+/// updated here after the peer deleted it survives. Otherwise the delete
+/// leaves a tombstone (054), even when the policy hasn't arrived here yet, so
+/// no write of it older than the delete lands later.
 async fn apply_policy_delete(
     pool: &mut PgConnection,
     event: &ReplicationEvent,
@@ -639,6 +653,20 @@ async fn apply_policy_delete(
     let name = event.payload["name"]
         .as_str()
         .ok_or_else(|| anyhow::anyhow!("missing name in policy_delete payload"))?;
+
+    let deleted_at = written_at(event, "deleted_at");
+
+    // Every write of this policy takes the same lock (054's insert trigger).
+    // One still in flight would be invisible to the delete below, and land
+    // beside the tombstone.
+    sqlx::query(
+        "SELECT pg_advisory_xact_lock(hashtext('wslvault:policy'),
+                                      hashtext($1::uuid::text || '/' || $2))",
+    )
+    .bind(tenant_id)
+    .bind(name)
+    .execute(&mut *pool)
+    .await?;
 
     // Keep the delete trigger from emitting this delete back to its source.
     sqlx::query("SET LOCAL app.replication_agent = 'true'")
@@ -651,11 +679,37 @@ async fn apply_policy_delete(
     )
     .bind(tenant_id)
     .bind(name)
-    .bind(written_at(event, "deleted_at"))
+    .bind(deleted_at)
     .execute(&mut *pool)
     .await?
     .rows_affected();
 
+    // The tombstone, unless a newer write survived the delete. Of two
+    // deletes, the later time stands.
+    let tombstone = sqlx::query(
+        "INSERT INTO system.policy_tombstones AS t (tenant_id, name, deleted_at)
+         SELECT $1::uuid, $2, $3
+         WHERE NOT EXISTS (SELECT 1 FROM shared.policies
+                           WHERE tenant_id = $1::uuid AND name = $2)
+         ON CONFLICT (tenant_id, name) DO UPDATE
+             SET deleted_at = GREATEST(t.deleted_at, EXCLUDED.deleted_at)",
+    )
+    .bind(tenant_id)
+    .bind(name)
+    .bind(deleted_at)
+    .execute(&mut *pool)
+    .await?
+    .rows_affected();
+
+    if tombstone == 0 {
+        info!(
+            tenant_id,
+            policy = name,
+            source_region = %event.source_region,
+            "policy_delete discarded: the policy was written here after it"
+        );
+        return Ok(());
+    }
     info!(
         tenant_id,
         policy = name,
@@ -739,6 +793,15 @@ async fn apply_api_key_upsert(
     // Stop the local trigger re-emitting this write as a fresh outbox event,
     // which would bounce the row between regions forever.
     sqlx::query("SET LOCAL app.replication_agent = 'true'")
+        .execute(&mut *pool)
+        .await?;
+
+    // The enrolment row before the key's, as identity-service takes them (a
+    // rotation, a confirm, a login): in the other order a rotation and this
+    // event deadlock, and one of them fails. A key with no enrolment row here
+    // has nothing to take yet.
+    sqlx::query("SELECT 1 FROM shared.mfa_totp WHERE api_key_id = $1::uuid FOR UPDATE")
+        .bind(&id)
         .execute(&mut *pool)
         .await?;
 
@@ -966,8 +1029,8 @@ fn newer_codes(
 /// far as [`decide`] allows.
 ///
 /// The TOTP secret arrives wrapped under a tenant DEK that replicates on its
-/// own (`dek_upsert`), so it is stored as received. `last_used_step` stays
-/// local: each region keeps its own replay window.
+/// own (`dek_upsert`), so it is stored as received. Its replay window and
+/// wrong-code lockout merge with this region's (055): see the merge below.
 ///
 /// A recovery code spent anywhere stays spent. `used_at` is never cleared, or a
 /// late event could hand a used break-glass code back to whoever holds it.
@@ -1012,9 +1075,9 @@ async fn apply_api_key_mfa(
                      this region's; replacing this region's with it"
                 );
             }
-            // A different authenticator starts with its own replay window and
-            // no lockout: failures run up against the one it replaces say
-            // nothing about it.
+            // A different authenticator drops this region's replay window and
+            // lockout: failures run up against the one it replaces say
+            // nothing about it. The merge below brings in the peer's.
             sqlx::query(
                 r#"
                 INSERT INTO shared.mfa_totp (api_key_id, tenant_id, wrapped_secret, confirmed_at)
@@ -1027,7 +1090,11 @@ async fn apply_api_key_mfa(
                     failed_attempts = CASE WHEN shared.mfa_totp.wrapped_secret = EXCLUDED.wrapped_secret
                                            THEN shared.mfa_totp.failed_attempts ELSE 0 END,
                     locked_until    = CASE WHEN shared.mfa_totp.wrapped_secret = EXCLUDED.wrapped_secret
-                                           THEN shared.mfa_totp.locked_until END
+                                           THEN shared.mfa_totp.locked_until END,
+                    last_failed_at  = CASE WHEN shared.mfa_totp.wrapped_secret = EXCLUDED.wrapped_secret
+                                           THEN shared.mfa_totp.last_failed_at END,
+                    cleared_at      = CASE WHEN shared.mfa_totp.wrapped_secret = EXCLUDED.wrapped_secret
+                                           THEN shared.mfa_totp.cleared_at END
                 "#,
             )
             .bind(key_id)
@@ -1040,6 +1107,43 @@ async fn apply_api_key_mfa(
         }
         Enrolment::Keep { same: true } => true,
     };
+
+    // The replay window and lockout (055): never weaker than either side's.
+    // A side's failures and lock count unless the other side saw a correct
+    // code after its last failure, as a correct code clears them in one
+    // region. A field the peer does not send (it predates 055) is NULL, which
+    // changes nothing here. In SQL, not serde: a lock set by hand is
+    // 'infinity', which Postgres reads and chrono does not.
+    //
+    // Failures or a lock here with no time predate 055 and were missed by its
+    // backfill: dated now, as the backfill dates them. Taking the peer's older
+    // time instead would let its next event, even a re-delivery, lift the lock.
+    sqlx::query(
+        r#"
+        UPDATE shared.mfa_totp t SET
+            last_used_step  = GREATEST(t.last_used_step, p.last_used_step),
+            failed_attempts = GREATEST(
+                CASE WHEN h.failed_at <= p.cleared_at THEN 0 ELSE t.failed_attempts END,
+                CASE WHEN p.last_failed_at <= t.cleared_at THEN 0 ELSE p.failed_attempts END),
+            locked_until    = GREATEST(
+                CASE WHEN h.failed_at <= p.cleared_at THEN NULL ELSE t.locked_until END,
+                CASE WHEN p.last_failed_at <= t.cleared_at THEN NULL ELSE p.locked_until END),
+            last_failed_at  = GREATEST(h.failed_at, p.last_failed_at),
+            cleared_at      = GREATEST(t.cleared_at, p.cleared_at)
+        FROM jsonb_to_record($2::jsonb) AS p(
+            last_used_step bigint, failed_attempts integer, locked_until timestamptz,
+            last_failed_at timestamptz, cleared_at timestamptz),
+            (SELECT COALESCE(last_failed_at,
+                             CASE WHEN failed_attempts > 0 OR locked_until IS NOT NULL
+                                  THEN clock_timestamp() END) AS failed_at
+               FROM shared.mfa_totp WHERE api_key_id = $1::uuid) AS h
+        WHERE t.api_key_id = $1::uuid
+        "#,
+    )
+    .bind(key_id)
+    .bind(&mfa)
+    .execute(&mut *pool)
+    .await?;
 
     // A different authenticator brings its own codes. For the same one, the
     // set generated last wins.
@@ -1712,6 +1816,591 @@ mod tests {
         .unwrap();
         assert_eq!(left, 0, "the peer's delete must apply");
         assert_eq!(emitted("peer").await.unwrap(), 0, "and must not echo");
+    }
+
+    /// policy-engine's and identity's write (`policy_store::put_policy`).
+    const PUT_POLICY: &str = "INSERT INTO shared.policies (tenant_id, name, document)
+         VALUES ($1, $2, '{}')
+         ON CONFLICT (tenant_id, name)
+         DO UPDATE SET document = EXCLUDED.document, updated_at = now()";
+
+    /// A tenant for the policy tests, inserted as the app role may.
+    async fn policy_tenant(pool: &DbPool) -> uuid::Uuid {
+        let t = uuid::Uuid::now_v7();
+        let mut scope = pool.begin_cross_tenant("test: seed").await.unwrap();
+        sqlx::query(
+            "INSERT INTO system.tenants (id, slug, display_name, tier, root_key_id)
+             VALUES ($1, $2, 'policy tombstones', 'shared', 'test')",
+        )
+        .bind(t)
+        .bind(format!("repl-tomb-{t}"))
+        .execute(scope.conn())
+        .await
+        .unwrap();
+        scope.commit().await.unwrap();
+        t
+    }
+
+    /// Run `sql` (tenant, name bound) as a local write of the tenant.
+    async fn local_policy_write(pool: &DbPool, t: uuid::Uuid, sql: &str, name: &str) {
+        let mut scope = pool.begin_tenant(&TenantId(t)).await.unwrap();
+        sqlx::query(sql)
+            .bind(t)
+            .bind(name)
+            .execute(scope.conn())
+            .await
+            .unwrap();
+        scope.commit().await.unwrap();
+    }
+
+    /// The policy's updated_at, its tombstone's deleted_at, and how many
+    /// events this region announced for the tenant.
+    async fn policy_state(
+        pool: &DbPool,
+        t: uuid::Uuid,
+        name: &str,
+    ) -> (
+        Option<chrono::DateTime<chrono::Utc>>,
+        Option<chrono::DateTime<chrono::Utc>>,
+        i64,
+    ) {
+        let mut scope = pool.begin_cross_tenant("test: read").await.unwrap();
+        sqlx::query_as(
+            "SELECT (SELECT updated_at FROM shared.policies WHERE tenant_id = $1 AND name = $2),
+                    (SELECT deleted_at FROM system.policy_tombstones
+                     WHERE tenant_id = $1 AND name = $2),
+                    (SELECT count(*) FROM system.replication_events
+                     WHERE payload->>'tenant_id' = $1::text)",
+        )
+        .bind(t)
+        .bind(name)
+        .fetch_one(scope.conn())
+        .await
+        .unwrap()
+    }
+
+    fn policy_update(
+        t: uuid::Uuid,
+        name: &str,
+        at: chrono::DateTime<chrono::Utc>,
+    ) -> ReplicationEvent {
+        peer_event(
+            "policy_update",
+            serde_json::json!({
+                "tenant_id": t, "name": name, "document": {"from": "peer"}, "updated_at": at,
+            }),
+        )
+    }
+
+    fn policy_delete(
+        t: uuid::Uuid,
+        name: &str,
+        at: chrono::DateTime<chrono::Utc>,
+    ) -> ReplicationEvent {
+        peer_event(
+            "policy_delete",
+            serde_json::json!({ "tenant_id": t, "name": name, "deleted_at": at }),
+        )
+    }
+
+    /// Run `work` while `holder` keeps its transaction open. Once `work` is
+    /// blocked on it, commit `holder`, and return what `work` returned.
+    async fn behind<T: Send + 'static>(
+        pool: &DbPool,
+        mut holder: wslvault_storage::tenant_scope::ScopedTx<'_>,
+        work: impl std::future::Future<Output = T> + Send + 'static,
+    ) -> T {
+        let task = tokio::spawn(work);
+        blocked_on(pool, &mut holder, &task).await;
+        holder.commit().await.unwrap();
+        task.await.unwrap()
+    }
+
+    /// Wait until `task` is blocked on `holder`'s transaction.
+    async fn blocked_on<T>(
+        pool: &DbPool,
+        holder: &mut wslvault_storage::tenant_scope::ScopedTx<'_>,
+        task: &tokio::task::JoinHandle<T>,
+    ) {
+        let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(holder.conn())
+            .await
+            .unwrap();
+        let blocked = || {
+            sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+                                WHERE $1 = ANY(pg_blocking_pids(pid)))",
+            )
+            .bind(pid)
+            .fetch_one(pool.inner())
+        };
+        for _ in 0..200 {
+            if blocked().await.unwrap() {
+                break;
+            }
+            assert!(
+                !task.is_finished(),
+                "it did not wait for the open transaction"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert!(
+            blocked().await.unwrap(),
+            "it never blocked on the open transaction"
+        );
+    }
+
+    /// The policy's lock, as 054's insert trigger and the applier take it.
+    const LOCK_POLICY: &str = "SELECT pg_advisory_xact_lock(hashtext('wslvault:policy'),
+                                       hashtext($1::uuid::text || '/' || $2))";
+
+    /// A local delete leaves a tombstone at exactly the time its event tells
+    /// the peer. A peer's write no newer than that is dropped, ties included,
+    /// and a newer one lands and clears the tombstone. Nothing is echoed.
+    #[tokio::test]
+    async fn a_local_delete_keeps_a_peers_older_write_out() {
+        let Some(pool) = db().await else { return };
+        let t = policy_tenant(&pool).await;
+        local_policy_write(&pool, t, PUT_POLICY, "p").await;
+        local_policy_write(
+            &pool,
+            t,
+            "DELETE FROM shared.policies WHERE tenant_id = $1 AND name = $2",
+            "p",
+        )
+        .await;
+
+        let mut scope = pool.begin_cross_tenant("test: read").await.unwrap();
+        let sent: chrono::DateTime<chrono::Utc> = sqlx::query_scalar(
+            "SELECT (payload->>'deleted_at')::timestamptz FROM system.replication_events
+             WHERE event_type = 'policy_delete' AND payload->>'tenant_id' = $1::text",
+        )
+        .bind(t)
+        .fetch_one(scope.conn())
+        .await
+        .unwrap();
+        scope.commit().await.unwrap();
+        let (row, tomb, events) = policy_state(&pool, t, "p").await;
+        assert_eq!(
+            (row, tomb),
+            (None, Some(sent)),
+            "the tombstone holds what the peer is sent"
+        );
+
+        for at in [sent - chrono::Duration::seconds(1), sent] {
+            apply_event(&pool, &policy_update(t, "p", at), "lww", "here")
+                .await
+                .unwrap();
+            assert_eq!(
+                policy_state(&pool, t, "p").await,
+                (None, Some(sent), events),
+                "a peer's write at {at} brought back a policy deleted at {sent}"
+            );
+        }
+
+        let after = sent + chrono::Duration::microseconds(1);
+        apply_event(&pool, &policy_update(t, "p", after), "lww", "here")
+            .await
+            .unwrap();
+        assert_eq!(
+            policy_state(&pool, t, "p").await,
+            (Some(after), None, events)
+        );
+    }
+
+    /// A local delete of a peer's write stamped in our future (the peer's
+    /// clock runs ahead) is timed after that write, so the peer's
+    /// `DELETE ... WHERE updated_at <= D` removes it there too, rather than
+    /// keep it live where it was deleted here.
+    #[tokio::test]
+    async fn a_local_delete_follows_a_peers_write_from_its_future() {
+        use chrono::SubsecRound as _;
+        let Some(pool) = db().await else { return };
+        let t = policy_tenant(&pool).await;
+        let ahead = (chrono::Utc::now() + chrono::Duration::hours(1)).trunc_subsecs(6);
+        apply_event(&pool, &policy_update(t, "p", ahead), "lww", "here")
+            .await
+            .unwrap();
+        local_policy_write(
+            &pool,
+            t,
+            "DELETE FROM shared.policies WHERE tenant_id = $1 AND name = $2",
+            "p",
+        )
+        .await;
+
+        let mut scope = pool.begin_cross_tenant("test: read").await.unwrap();
+        let sent: chrono::DateTime<chrono::Utc> = sqlx::query_scalar(
+            "SELECT (payload->>'deleted_at')::timestamptz FROM system.replication_events
+             WHERE event_type = 'policy_delete' AND payload->>'tenant_id' = $1::text",
+        )
+        .bind(t)
+        .fetch_one(scope.conn())
+        .await
+        .unwrap();
+        scope.commit().await.unwrap();
+        let after = ahead + chrono::Duration::microseconds(1);
+        assert_eq!(
+            sent, after,
+            "the delete was timed before the write it removed"
+        );
+        let (row, tomb, _) = policy_state(&pool, t, "p").await;
+        assert_eq!((row, tomb), (None, Some(after)));
+    }
+
+    /// A peer's delete leaves a tombstone even before its policy arrives,
+    /// and keeps the later of two deletes. It loses to a newer local write,
+    /// and leaves no tombstone beside it; a tie goes to the delete.
+    #[tokio::test]
+    async fn a_peers_delete_leaves_a_tombstone_unless_a_newer_write_survives() {
+        use chrono::SubsecRound as _;
+        let Some(pool) = db().await else { return };
+        let t = policy_tenant(&pool).await;
+        let deleted = chrono::Utc::now().trunc_subsecs(6);
+
+        apply_event(&pool, &policy_delete(t, "early", deleted), "lww", "here")
+            .await
+            .unwrap();
+        let older = deleted - chrono::Duration::seconds(10);
+        apply_event(&pool, &policy_delete(t, "early", older), "lww", "here")
+            .await
+            .unwrap();
+        apply_event(&pool, &policy_update(t, "early", older), "lww", "here")
+            .await
+            .unwrap();
+        assert_eq!(
+            policy_state(&pool, t, "early").await,
+            (None, Some(deleted), 0),
+            "the late create landed, or the older delete moved the tombstone back"
+        );
+
+        local_policy_write(&pool, t, PUT_POLICY, "kept").await;
+        let (Some(written), None, _) = policy_state(&pool, t, "kept").await else {
+            panic!("no local policy");
+        };
+        let before = written - chrono::Duration::microseconds(1);
+        apply_event(&pool, &policy_delete(t, "kept", before), "lww", "here")
+            .await
+            .unwrap();
+        let (row, tomb, _) = policy_state(&pool, t, "kept").await;
+        assert_eq!((row, tomb), (Some(written), None));
+
+        apply_event(&pool, &policy_delete(t, "kept", written), "lww", "here")
+            .await
+            .unwrap();
+        let (row, tomb, _) = policy_state(&pool, t, "kept").await;
+        assert_eq!((row, tomb), (None, Some(written)));
+    }
+
+    /// A local re-create clears the tombstone and is stamped after it, even
+    /// when the peer's clock runs ahead, and tells the peer that time.
+    #[tokio::test]
+    async fn a_local_recreate_clears_the_tombstone_and_follows_it() {
+        use chrono::SubsecRound as _;
+        let Some(pool) = db().await else { return };
+        let t = policy_tenant(&pool).await;
+        let ahead = (chrono::Utc::now() + chrono::Duration::hours(1)).trunc_subsecs(6);
+        apply_event(&pool, &policy_delete(t, "p", ahead), "lww", "here")
+            .await
+            .unwrap();
+
+        local_policy_write(&pool, t, PUT_POLICY, "p").await;
+        let stamped = ahead + chrono::Duration::microseconds(1);
+        assert_eq!(policy_state(&pool, t, "p").await, (Some(stamped), None, 1));
+        let mut scope = pool.begin_cross_tenant("test: read").await.unwrap();
+        let sent: chrono::DateTime<chrono::Utc> = sqlx::query_scalar(
+            "SELECT (payload->>'updated_at')::timestamptz FROM system.replication_events
+             WHERE event_type = 'policy_update' AND payload->>'tenant_id' = $1::text",
+        )
+        .bind(t)
+        .fetch_one(scope.conn())
+        .await
+        .unwrap();
+        assert_eq!(sent, stamped);
+    }
+
+    /// A peer's write that meets a local delete in flight waits for it, and
+    /// then loses to its tombstone rather than recreate the policy.
+    #[tokio::test]
+    async fn a_peers_write_waits_for_a_local_delete_in_flight() {
+        let Some(pool) = db().await else { return };
+        let t = policy_tenant(&pool).await;
+        local_policy_write(&pool, t, PUT_POLICY, "p").await;
+
+        let mut deleting = pool.begin_tenant(&TenantId(t)).await.unwrap();
+        sqlx::query("DELETE FROM shared.policies WHERE tenant_id = $1 AND name = 'p'")
+            .bind(t)
+            .execute(deleting.conn())
+            .await
+            .unwrap();
+        let deleted: chrono::DateTime<chrono::Utc> = sqlx::query_scalar(
+            "SELECT deleted_at FROM system.policy_tombstones WHERE tenant_id = $1 AND name = 'p'",
+        )
+        .bind(t)
+        .fetch_one(deleting.conn())
+        .await
+        .unwrap();
+        // Newer than the row it deletes, older than the delete.
+        let write = policy_update(t, "p", deleted - chrono::Duration::microseconds(1));
+        let applier = pool.clone();
+        behind(&pool, deleting, async move {
+            apply_event(&applier, &write, "lww", "here").await
+        })
+        .await
+        .unwrap();
+        assert_eq!(policy_state(&pool, t, "p").await, (None, Some(deleted), 2));
+    }
+
+    /// A peer's delete that meets a local create in flight waits for it, and
+    /// then deletes it: the policy never survives beside its tombstone.
+    #[tokio::test]
+    async fn a_peers_delete_waits_for_a_local_create_in_flight() {
+        use chrono::SubsecRound as _;
+        let Some(pool) = db().await else { return };
+        let t = policy_tenant(&pool).await;
+        let ahead = (chrono::Utc::now() + chrono::Duration::hours(1)).trunc_subsecs(6);
+
+        let mut creating = pool.begin_tenant(&TenantId(t)).await.unwrap();
+        sqlx::query(PUT_POLICY)
+            .bind(t)
+            .bind("p")
+            .execute(creating.conn())
+            .await
+            .unwrap();
+        let delete = policy_delete(t, "p", ahead);
+        let applier = pool.clone();
+        behind(&pool, creating, async move {
+            apply_event(&applier, &delete, "lww", "here").await
+        })
+        .await
+        .unwrap();
+        let (row, tomb, _) = policy_state(&pool, t, "p").await;
+        assert_eq!((row, tomb), (None, Some(ahead)));
+    }
+
+    /// A local create that meets a peer's delete in flight (here, a
+    /// transaction doing what the applier does) waits for it, and then
+    /// follows its tombstone rather than survive beside it.
+    #[tokio::test]
+    async fn a_local_create_waits_for_a_peers_delete_in_flight() {
+        use chrono::SubsecRound as _;
+        let Some(pool) = db().await else { return };
+        let t = policy_tenant(&pool).await;
+        let ahead = (chrono::Utc::now() + chrono::Duration::hours(1)).trunc_subsecs(6);
+
+        let mut applying = pool
+            .begin_cross_tenant("test: a peer's delete")
+            .await
+            .unwrap();
+        sqlx::query(LOCK_POLICY)
+            .bind(t)
+            .bind("p")
+            .execute(applying.conn())
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO system.policy_tombstones (tenant_id, name, deleted_at)
+             VALUES ($1, 'p', $2)",
+        )
+        .bind(t)
+        .bind(ahead)
+        .execute(applying.conn())
+        .await
+        .unwrap();
+        let local = pool.clone();
+        behind(&pool, applying, async move {
+            local_policy_write(&local, t, PUT_POLICY, "p").await
+        })
+        .await;
+        let (row, tomb, _) = policy_state(&pool, t, "p").await;
+        assert_eq!(
+            (row, tomb),
+            (Some(ahead + chrono::Duration::microseconds(1)), None)
+        );
+    }
+
+    /// A local create and a local delete of one policy, either in flight
+    /// when the other starts, never leave the policy live beside its
+    /// tombstone: a create waits for a delete and follows its tombstone, and
+    /// a delete waits for a create and deletes what it wrote.
+    #[tokio::test]
+    async fn a_local_create_and_delete_never_leave_both() {
+        let Some(pool) = db().await else { return };
+        let t = policy_tenant(&pool).await;
+        const DELETE: &str = "DELETE FROM shared.policies WHERE tenant_id = $1 AND name = $2";
+        local_policy_write(&pool, t, PUT_POLICY, "p").await;
+
+        let mut deleting = pool.begin_tenant(&TenantId(t)).await.unwrap();
+        sqlx::query(DELETE)
+            .bind(t)
+            .bind("p")
+            .execute(deleting.conn())
+            .await
+            .unwrap();
+        let deleted: chrono::DateTime<chrono::Utc> = sqlx::query_scalar(
+            "SELECT deleted_at FROM system.policy_tombstones WHERE tenant_id = $1 AND name = 'p'",
+        )
+        .bind(t)
+        .fetch_one(deleting.conn())
+        .await
+        .unwrap();
+        let local = pool.clone();
+        behind(&pool, deleting, async move {
+            local_policy_write(&local, t, PUT_POLICY, "p").await
+        })
+        .await;
+        let (Some(created), tomb, _) = policy_state(&pool, t, "p").await else {
+            panic!("the create was lost");
+        };
+        assert_eq!(
+            tomb, None,
+            "the create left the delete's tombstone beside it"
+        );
+        assert!(
+            created > deleted,
+            "the create came before the delete it overrode"
+        );
+
+        let mut creating = pool.begin_tenant(&TenantId(t)).await.unwrap();
+        let written: chrono::DateTime<chrono::Utc> =
+            sqlx::query_scalar(&format!("{PUT_POLICY} RETURNING updated_at"))
+                .bind(t)
+                .bind("p")
+                .fetch_one(creating.conn())
+                .await
+                .unwrap();
+        let local = pool.clone();
+        behind(&pool, creating, async move {
+            local_policy_write(&local, t, DELETE, "p").await
+        })
+        .await;
+        let (row, Some(tomb), _) = policy_state(&pool, t, "p").await else {
+            panic!("the delete left no tombstone");
+        };
+        assert_eq!(row, None, "the policy outlived its delete");
+        assert!(
+            tomb > written,
+            "the delete came before the write it removed"
+        );
+    }
+
+    /// A peer's write takes the policy's lock before its row (in 054's
+    /// trigger), as every writer does: a local write holding the lock and
+    /// then taking the row does not deadlock with it.
+    #[tokio::test]
+    async fn a_peers_write_takes_the_policy_lock_before_its_row() {
+        let Some(pool) = db().await else { return };
+        let t = policy_tenant(&pool).await;
+        local_policy_write(&pool, t, PUT_POLICY, "p").await;
+        let (Some(written), None, _) = policy_state(&pool, t, "p").await else {
+            panic!("no local policy");
+        };
+
+        let mut local = pool.begin_tenant(&TenantId(t)).await.unwrap();
+        sqlx::query(LOCK_POLICY)
+            .bind(t)
+            .bind("p")
+            .execute(local.conn())
+            .await
+            .unwrap();
+        let later = written + chrono::Duration::seconds(1);
+        let write = policy_update(t, "p", later);
+        let applier = pool.clone();
+        let task = tokio::spawn(async move { apply_event(&applier, &write, "lww", "here").await });
+        blocked_on(&pool, &mut local, &task).await;
+        sqlx::query("SELECT 1 FROM shared.policies WHERE tenant_id = $1 AND name = 'p' FOR UPDATE")
+            .bind(t)
+            .execute(local.conn())
+            .await
+            .expect("the local write deadlocked with the peer's");
+        local.commit().await.unwrap();
+        task.await.unwrap().unwrap();
+        let (row, _, _) = policy_state(&pool, t, "p").await;
+        assert_eq!(row, Some(later));
+    }
+
+    /// The upsert a replication-agent from before 054 runs, which takes no
+    /// lock of its own, waits for a peer's delete in flight all the same
+    /// (the insert trigger takes the lock), and then loses to its tombstone.
+    #[tokio::test]
+    async fn an_old_agents_write_waits_for_a_peers_delete_in_flight() {
+        use chrono::SubsecRound as _;
+        let Some(pool) = db().await else { return };
+        let t = policy_tenant(&pool).await;
+        let ahead = (chrono::Utc::now() + chrono::Duration::hours(1)).trunc_subsecs(6);
+
+        let mut applying = pool
+            .begin_cross_tenant("test: a peer's delete")
+            .await
+            .unwrap();
+        sqlx::query(LOCK_POLICY)
+            .bind(t)
+            .bind("p")
+            .execute(applying.conn())
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO system.policy_tombstones (tenant_id, name, deleted_at)
+             VALUES ($1, 'p', $2)",
+        )
+        .bind(t)
+        .bind(ahead)
+        .execute(applying.conn())
+        .await
+        .unwrap();
+        let old = pool.clone();
+        behind(&pool, applying, async move {
+            let mut scope = old.begin_cross_tenant("test: an old agent").await.unwrap();
+            sqlx::query("SET LOCAL app.replication_agent = 'true'")
+                .execute(scope.conn())
+                .await
+                .unwrap();
+            sqlx::query(
+                "INSERT INTO shared.policies (tenant_id, name, document, updated_at)
+                 VALUES ($1, 'p', '{}', now())
+                 ON CONFLICT (tenant_id, name) DO UPDATE
+                     SET document = EXCLUDED.document, updated_at = EXCLUDED.updated_at
+                 WHERE shared.policies.updated_at <= EXCLUDED.updated_at",
+            )
+            .bind(t)
+            .execute(scope.conn())
+            .await
+            .unwrap();
+            scope.commit().await.unwrap();
+        })
+        .await;
+        let (row, tomb, _) = policy_state(&pool, t, "p").await;
+        assert_eq!((row, tomb), (None, Some(ahead)));
+    }
+
+    /// A local write of a policy during its tenant's erasure waits for the
+    /// erasure holding no lock on the policy (054's trigger fires after the
+    /// insert guard), so the erasure deletes the policy rather than deadlock.
+    #[tokio::test]
+    async fn a_write_during_its_tenants_erasure_holds_nothing_it_needs() {
+        let Some(pool) = db().await else { return };
+        let t = policy_tenant(&pool).await;
+        local_policy_write(&pool, t, PUT_POLICY, "p").await;
+
+        // What system.erase_tenant takes first, and then deletes.
+        let mut erasing = pool.begin_cross_tenant("test: an erasure").await.unwrap();
+        sqlx::query("SELECT 1 FROM system.tenants WHERE id = $1 FOR UPDATE")
+            .bind(t)
+            .execute(erasing.conn())
+            .await
+            .unwrap();
+        let local = pool.clone();
+        let task = tokio::spawn(async move {
+            local_policy_write(&local, t, PUT_POLICY, "p").await;
+        });
+        blocked_on(&pool, &mut erasing, &task).await;
+        sqlx::query("DELETE FROM shared.policies WHERE tenant_id = $1")
+            .bind(t)
+            .execute(erasing.conn())
+            .await
+            .expect("the erasure deadlocked with the write");
+        erasing.commit().await.unwrap();
+        task.await.unwrap();
     }
 
     type HeldLabels = (String, Vec<String>, String, Vec<String>);
@@ -2955,5 +3644,1000 @@ mod enrolment_tests {
         // empty one.
         assert!(newer_codes(&set(None), None));
         assert!(!newer_codes(&set(None), Some(at(100))));
+    }
+}
+
+#[cfg(test)]
+mod mfa_state_tests {
+    //! 055: a key's replay window and lockout cross regions, and a peer's
+    //! event takes the key's enrolment row before the key's. Need Postgres;
+    //! skipped when DATABASE_URL is unset. Every row goes through a scope, so
+    //! they pass as the RLS-bound app role too.
+    use super::*;
+    use wslvault_storage::mfa_store;
+
+    /// Times in a test are seconds past this, in 2030: ahead of the clock.
+    const BASE: f64 = 1_900_000_000.0;
+
+    /// An enrolment's replay window and lockout.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    struct State {
+        step: i64,
+        failed: i32,
+        locked: Option<f64>,
+        failed_at: Option<f64>,
+        cleared: Option<f64>,
+    }
+
+    const CLEAR: State = State {
+        step: 0,
+        failed: 0,
+        locked: None,
+        failed_at: None,
+        cleared: None,
+    };
+
+    fn time(secs: Option<f64>) -> serde_json::Value {
+        match secs {
+            None => serde_json::Value::Null,
+            Some(s) if s.is_infinite() => "infinity".into(),
+            Some(s) => chrono::DateTime::from_timestamp((BASE + s) as i64, 0)
+                .unwrap()
+                .to_rfc3339()
+                .into(),
+        }
+    }
+
+    /// A peer's `mfa` for `secret`, confirmed at `confirmed`, with `state` as
+    /// 055 sends it, or none as a peer before 055.
+    fn peer_mfa(secret: &str, confirmed: f64, state: Option<State>) -> serde_json::Value {
+        let mut mfa = serde_json::json!({
+            "wrapped_secret": secret,
+            "confirmed_at": time(Some(confirmed)),
+            "recovery_codes": [],
+        });
+        if let Some(s) = state {
+            mfa["last_used_step"] = s.step.into();
+            mfa["failed_attempts"] = s.failed.into();
+            mfa["locked_until"] = time(s.locked);
+            mfa["last_failed_at"] = time(s.failed_at);
+            mfa["cleared_at"] = time(s.cleared);
+        }
+        mfa
+    }
+
+    fn from_peer(payload: serde_json::Value) -> ReplicationEvent {
+        ReplicationEvent {
+            id: uuid::Uuid::now_v7(),
+            event_type: "api_key_upsert".into(),
+            source_region: "peer".into(),
+            payload,
+            vector_clock: serde_json::json!({}),
+            created_at: chrono::Utc::now(),
+            txid: None,
+            seq: None,
+        }
+    }
+
+    /// A peer's api_key_upsert for `key`: a copy of its fields, and `mfa`.
+    fn upsert(tenant: uuid::Uuid, key: uuid::Uuid, mfa: serde_json::Value) -> ReplicationEvent {
+        use base64::Engine as _;
+        from_peer(serde_json::json!({
+            "id": key.to_string(),
+            "tenant_id": tenant.to_string(),
+            "name": "k",
+            "key_hash_b64": base64::engine::general_purpose::STANDARD.encode(key.as_bytes()),
+            "key_prefix": "wslv_mfa",
+            "created_by": "test",
+            "updated_at": null,
+            "mfa": mfa,
+        }))
+    }
+
+    async fn apply(pool: &DbPool, event: ReplicationEvent) -> anyhow::Result<()> {
+        apply_event(pool, &event, "lww", "local").await
+    }
+
+    async fn pool() -> Option<DbPool> {
+        let url = std::env::var("DATABASE_URL").ok()?;
+        let config = wslvault_core::config::DatabaseConfig {
+            url,
+            ..Default::default()
+        };
+        Some(
+            DbPool::connect(&config)
+                .await
+                .expect("DATABASE_URL is set but unreachable"),
+        )
+    }
+
+    /// A tenant, and a key in it enrolled with `secret`: confirmed at
+    /// `confirmed`, or pending.
+    async fn enrolled(
+        pool: &DbPool,
+        secret: &str,
+        confirmed: Option<f64>,
+    ) -> (uuid::Uuid, uuid::Uuid) {
+        let (tenant, key) = (uuid::Uuid::now_v7(), uuid::Uuid::now_v7());
+        let mut setup = pool.begin_cross_tenant("test setup").await.unwrap();
+        sqlx::query(
+            "INSERT INTO system.tenants (id, slug, display_name, tier, root_key_id)
+             VALUES ($1, $2, 'mfa state test', 'shared', 'test')",
+        )
+        .bind(tenant)
+        .bind(format!("mfa-state-{tenant}"))
+        .execute(setup.conn())
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO shared.api_keys (id, tenant_id, name, key_hash, key_prefix, created_by)
+             VALUES ($1, $2, 'k', $3, 'wslv_mfa', 'test')",
+        )
+        .bind(key)
+        .bind(tenant)
+        .bind(key.as_bytes().to_vec())
+        .execute(setup.conn())
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO shared.mfa_totp (api_key_id, tenant_id, wrapped_secret, confirmed_at)
+             VALUES ($1, $2, $3, to_timestamp($4 + $5))",
+        )
+        .bind(key)
+        .bind(tenant)
+        .bind(secret)
+        .bind(confirmed)
+        .bind(BASE)
+        .execute(setup.conn())
+        .await
+        .unwrap();
+        setup.commit().await.unwrap();
+        (tenant, key)
+    }
+
+    async fn remove(pool: &DbPool, tenant: uuid::Uuid) {
+        let mut cleanup = pool.begin_cross_tenant("test cleanup").await.unwrap();
+        for sql in [
+            "DELETE FROM shared.api_keys WHERE tenant_id = $1",
+            "DELETE FROM system.tenants WHERE id = $1",
+        ] {
+            sqlx::query(sql)
+                .bind(tenant)
+                .execute(cleanup.conn())
+                .await
+                .unwrap();
+        }
+        cleanup.commit().await.unwrap();
+    }
+
+    /// Set the enrolment's state as the applier writes it: unstamped, and
+    /// announced to no one.
+    async fn set_state(pool: &DbPool, key: uuid::Uuid, s: State) {
+        let mut scope = pool.begin_cross_tenant("test setup").await.unwrap();
+        sqlx::query("SET LOCAL app.replication_agent = 'true'")
+            .execute(scope.conn())
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE shared.mfa_totp
+                SET last_used_step = $2, failed_attempts = $3,
+                    locked_until = to_timestamp($4 + $7),
+                    last_failed_at = to_timestamp($5 + $7),
+                    cleared_at = to_timestamp($6 + $7)
+              WHERE api_key_id = $1",
+        )
+        .bind(key)
+        .bind(s.step)
+        .bind(s.failed)
+        .bind(s.locked)
+        .bind(s.failed_at)
+        .bind(s.cleared)
+        .bind(BASE)
+        .execute(scope.conn())
+        .await
+        .unwrap();
+        scope.commit().await.unwrap();
+    }
+
+    async fn state(pool: &DbPool, key: uuid::Uuid) -> State {
+        let mut scope = pool.begin_cross_tenant("test read").await.unwrap();
+        let (step, failed, locked, failed_at, cleared) =
+            sqlx::query_as::<_, (i64, i32, Option<f64>, Option<f64>, Option<f64>)>(
+                "SELECT last_used_step, failed_attempts,
+                        extract(epoch FROM locked_until)::float8 - $2,
+                        extract(epoch FROM last_failed_at)::float8 - $2,
+                        extract(epoch FROM cleared_at)::float8 - $2
+                   FROM shared.mfa_totp WHERE api_key_id = $1",
+            )
+            .bind(key)
+            .bind(BASE)
+            .fetch_one(scope.conn())
+            .await
+            .unwrap();
+        scope.commit().await.unwrap();
+        State {
+            step,
+            failed,
+            locked,
+            failed_at,
+            cleared,
+        }
+    }
+
+    async fn secret(pool: &DbPool, key: uuid::Uuid) -> String {
+        let mut scope = pool.begin_cross_tenant("test read").await.unwrap();
+        let secret =
+            sqlx::query_scalar("SELECT wrapped_secret FROM shared.mfa_totp WHERE api_key_id = $1")
+                .bind(key)
+                .fetch_one(scope.conn())
+                .await
+                .unwrap();
+        scope.commit().await.unwrap();
+        secret
+    }
+
+    /// The key's api_key_upsert payloads, oldest first.
+    async fn sent(pool: &DbPool, key: uuid::Uuid) -> Vec<serde_json::Value> {
+        sqlx::query_scalar(
+            "SELECT payload FROM system.replication_events
+             WHERE event_type = 'api_key_upsert' AND payload->>'id' = $1
+             ORDER BY created_at, id",
+        )
+        .bind(key.to_string())
+        .fetch_all(pool.inner())
+        .await
+        .unwrap()
+    }
+
+    /// A local state, then a peer's event for the same authenticator.
+    async fn merged(pool: &DbPool, here: State, peer: Option<State>) -> State {
+        let (tenant, key) = enrolled(pool, "dek:w", Some(0.0)).await;
+        set_state(pool, key, here).await;
+        apply(pool, upsert(tenant, key, peer_mfa("dek:w", 0.0, peer)))
+            .await
+            .unwrap();
+        let after = state(pool, key).await;
+        remove(pool, tenant).await;
+        after
+    }
+
+    /// A login's step, a wrong code's count and lock, and a correct code's
+    /// clear each announce the key once, and a peer applying the events ends
+    /// in the same state, as a key it never held (a rotation's) too. A
+    /// pending enrolment's attempts announce nothing.
+    #[tokio::test]
+    async fn a_logins_replay_window_and_lockout_reach_the_peer() {
+        let Some(pool) = pool().await else {
+            return;
+        };
+        let (tenant, key) = enrolled(&pool, "dek:w", Some(0.0)).await;
+        let tid = TenantId(tenant);
+        let before = sent(&pool, key).await.len();
+
+        // One transaction each, as identity-service commits them.
+        let mut scope = pool.begin_tenant(&tid).await.unwrap();
+        assert!(mfa_store::try_consume_step(scope.conn(), key, 100)
+            .await
+            .unwrap());
+        scope.commit().await.unwrap();
+        let mut scope = pool.begin_tenant(&tid).await.unwrap();
+        for _ in 0..5 {
+            mfa_store::record_failed_code(scope.conn(), key, 5, 900, 86_400)
+                .await
+                .unwrap();
+        }
+        scope.commit().await.unwrap();
+        let locked = state(&pool, key).await;
+        let mut scope = pool.begin_tenant(&tid).await.unwrap();
+        mfa_store::clear_failed_codes(scope.conn(), key)
+            .await
+            .unwrap();
+        scope.commit().await.unwrap();
+        let cleared = state(&pool, key).await;
+
+        assert_eq!(locked.failed, 5);
+        assert!(locked.locked.is_some() && locked.failed_at.is_some() && locked.cleared.is_none());
+        assert_eq!((cleared.failed, cleared.locked), (0, None));
+        assert!(
+            cleared.cleared > locked.failed_at,
+            "a correct code is stamped after the failures it clears: {cleared:?}"
+        );
+        let sent_here = sent(&pool, key).await;
+        assert_eq!(sent_here.len(), before + 3, "one event per transaction");
+        let [login, wrong, right] = [0, 1, 2].map(|i| sent_here[before + i]["mfa"].clone());
+        assert_eq!(login["last_used_step"], 100);
+        assert_eq!(wrong["failed_attempts"], 5);
+        assert!(wrong["locked_until"].is_string() && wrong["last_failed_at"].is_string());
+        assert_eq!(right["failed_attempts"], 0);
+        assert!(right["locked_until"].is_null() && right["cleared_at"].is_string());
+
+        // The peer: the key's copy, under an id it never held.
+        let copy = uuid::Uuid::now_v7();
+        let as_copy = |i: usize| {
+            use base64::Engine as _;
+            let mut payload = sent_here[before + i].clone();
+            payload["id"] = copy.to_string().into();
+            payload["name"] = "copy".into();
+            payload["key_hash_b64"] = base64::engine::general_purpose::STANDARD
+                .encode(copy.as_bytes())
+                .into();
+            from_peer(payload)
+        };
+        apply(&pool, as_copy(1)).await.unwrap();
+        let copy_locked = state(&pool, copy).await;
+        apply(&pool, as_copy(2)).await.unwrap();
+        let copy_cleared = state(&pool, copy).await;
+        let echoes = sent(&pool, copy).await.len();
+
+        // A pending enrolment's attempts stay where it was started.
+        let (other, pending) = enrolled(&pool, "dek:pending", None).await;
+        let quiet = sent(&pool, pending).await.len();
+        let mut scope = pool.begin_tenant(&TenantId(other)).await.unwrap();
+        mfa_store::record_failed_code(scope.conn(), pending, 5, 900, 86_400)
+            .await
+            .unwrap();
+        assert!(mfa_store::try_consume_step(scope.conn(), pending, 7)
+            .await
+            .unwrap());
+        scope.commit().await.unwrap();
+        let mut scope = pool.begin_tenant(&TenantId(other)).await.unwrap();
+        mfa_store::clear_failed_codes(scope.conn(), pending)
+            .await
+            .unwrap();
+        scope.commit().await.unwrap();
+        let pending_sent = sent(&pool, pending).await.len();
+
+        remove(&pool, tenant).await;
+        remove(&pool, other).await;
+        assert_eq!(copy_locked, locked, "the peer is locked as this region is");
+        assert_eq!(copy_cleared, cleared, "and cleared by the correct code");
+        assert_eq!(echoes, 0, "applying announces nothing back");
+        assert_eq!(
+            pending_sent, quiet,
+            "a pending enrolment's attempts announce nothing"
+        );
+    }
+
+    /// A peer raises this region's replay window and lockout, and clears
+    /// failures only with a correct code entered after them. A re-delivered,
+    /// late or pre-055 event weakens nothing.
+    #[tokio::test]
+    async fn a_peer_never_weakens_the_replay_window_or_lockout() {
+        let Some(pool) = pool().await else {
+            return;
+        };
+        let here = State {
+            step: 100,
+            failed: 6,
+            locked: Some(5000.0),
+            failed_at: Some(10.0),
+            cleared: Some(1.0),
+        };
+        let late = State {
+            step: 90,
+            failed: 2,
+            locked: None,
+            failed_at: Some(5.0),
+            cleared: Some(1.0),
+        };
+        assert_eq!(merged(&pool, here, Some(late)).await, here, "a late event");
+        assert_eq!(merged(&pool, here, None).await, here, "an event before 055");
+
+        let busier = State {
+            step: 120,
+            failed: 7,
+            locked: Some(9000.0),
+            failed_at: Some(12.0),
+            cleared: Some(1.0),
+        };
+        assert_eq!(merged(&pool, here, Some(busier)).await, busier);
+
+        // A correct code the peer took after the failures here clears them...
+        let right = State {
+            step: 130,
+            failed: 0,
+            locked: None,
+            failed_at: Some(5.0),
+            cleared: Some(20.0),
+        };
+        assert_eq!(
+            merged(&pool, here, Some(right)).await,
+            State {
+                step: 130,
+                failed_at: Some(10.0),
+                ..right
+            }
+        );
+        // ...but not failures here after it.
+        let since = State {
+            failed_at: Some(30.0),
+            ..here
+        };
+        assert_eq!(
+            merged(&pool, since, Some(right)).await,
+            State {
+                step: 130,
+                cleared: Some(20.0),
+                ..since
+            }
+        );
+
+        // A correct code here drops the peer's failures before it, not after.
+        let cleared_here = State {
+            step: 100,
+            failed: 0,
+            locked: None,
+            failed_at: Some(10.0),
+            cleared: Some(20.0),
+        };
+        let earlier = State {
+            step: 50,
+            failed: 5,
+            locked: Some(5000.0),
+            failed_at: Some(15.0),
+            cleared: None,
+        };
+        assert_eq!(
+            merged(&pool, cleared_here, Some(earlier)).await,
+            State {
+                failed_at: Some(15.0),
+                ..cleared_here
+            }
+        );
+        let later = State {
+            failed_at: Some(25.0),
+            ..earlier
+        };
+        assert_eq!(
+            merged(&pool, cleared_here, Some(later)).await,
+            State {
+                failed: 5,
+                locked: Some(5000.0),
+                failed_at: Some(25.0),
+                ..cleared_here
+            }
+        );
+
+        // A lock set by hand to 'infinity' reaches the peer.
+        let forever = State {
+            locked: Some(f64::INFINITY),
+            failed_at: Some(12.0),
+            ..here
+        };
+        assert_eq!(merged(&pool, here, Some(forever)).await, forever);
+    }
+
+    /// The state goes with the authenticator. One the peer confirmed first
+    /// replaces this region's, with the peer's state for it; one it confirmed
+    /// later is not taken, and neither is its state.
+    #[tokio::test]
+    async fn a_different_authenticator_brings_its_own_state() {
+        let Some(pool) = pool().await else {
+            return;
+        };
+        let (tenant, key) = enrolled(&pool, "dek:mine", Some(100.0)).await;
+        // A correct code here after the peer's failures with its own.
+        set_state(
+            &pool,
+            key,
+            State {
+                step: 500,
+                failed: 0,
+                locked: None,
+                failed_at: Some(50.0),
+                cleared: Some(70.0),
+            },
+        )
+        .await;
+        let theirs = State {
+            step: 300,
+            failed: 1,
+            locked: None,
+            failed_at: Some(60.0),
+            cleared: None,
+        };
+        apply(
+            &pool,
+            upsert(tenant, key, peer_mfa("dek:theirs", 10.0, Some(theirs))),
+        )
+        .await
+        .unwrap();
+        let took = (secret(&pool, key).await, state(&pool, key).await);
+
+        let another = State {
+            step: 999,
+            failed: 5,
+            locked: Some(5000.0),
+            failed_at: Some(80.0),
+            cleared: None,
+        };
+        apply(
+            &pool,
+            upsert(tenant, key, peer_mfa("dek:another", 200.0, Some(another))),
+        )
+        .await
+        .unwrap();
+        let kept = (secret(&pool, key).await, state(&pool, key).await);
+        remove(&pool, tenant).await;
+
+        assert_eq!(took, ("dek:theirs".to_string(), theirs));
+        assert_eq!(kept, took);
+    }
+
+    /// A wrong code here after a correct code merged from a peer whose clock
+    /// runs ahead still counts as after it. The applier's writes keep the
+    /// peer's times.
+    #[tokio::test]
+    async fn a_wrong_code_here_counts_after_a_peers_correct_one() {
+        let Some(pool) = pool().await else {
+            return;
+        };
+        let (tenant, key) = enrolled(&pool, "dek:w", Some(0.0)).await;
+        let long_ago = State {
+            failed: 2,
+            failed_at: Some(-200_000_000.0),
+            ..CLEAR
+        };
+        set_state(&pool, key, long_ago).await;
+        let peer = State {
+            cleared: Some(0.0),
+            ..CLEAR
+        };
+        apply(
+            &pool,
+            upsert(tenant, key, peer_mfa("dek:w", 0.0, Some(peer))),
+        )
+        .await
+        .unwrap();
+        let merged = state(&pool, key).await;
+        let mut scope = pool.begin_tenant(&TenantId(tenant)).await.unwrap();
+        mfa_store::record_failed_code(scope.conn(), key, 5, 900, 86_400)
+            .await
+            .unwrap();
+        scope.commit().await.unwrap();
+        let failed = state(&pool, key).await;
+        remove(&pool, tenant).await;
+
+        assert_eq!(
+            merged,
+            State {
+                failed: 0,
+                cleared: Some(0.0),
+                ..long_ago
+            }
+        );
+        assert_eq!(failed.failed, 1);
+        assert!(
+            failed.failed_at > failed.cleared,
+            "the failure is stamped after the correct code: {failed:?}"
+        );
+    }
+
+    /// identity-service takes a key's enrolment row before the key's row (a
+    /// rotation, a confirm). A peer's event for the key does too: it waits
+    /// for a rotation in flight, which goes on to revoke the key and commits,
+    /// and then applies. In the other order the two deadlocked, and one of
+    /// them failed.
+    #[tokio::test]
+    async fn a_peers_event_waits_for_a_rotation_instead_of_deadlocking() {
+        let Some(pool) = pool().await else {
+            return;
+        };
+        let (tenant, key) = enrolled(&pool, "dek:w", Some(0.0)).await;
+        let mut rotation = pool.begin_tenant(&TenantId(tenant)).await.unwrap();
+        sqlx::query("SELECT 1 FROM shared.mfa_totp WHERE api_key_id = $1 FOR UPDATE")
+            .bind(key)
+            .execute(rotation.conn())
+            .await
+            .unwrap();
+        let holder: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(rotation.conn())
+            .await
+            .unwrap();
+
+        let event = upsert(
+            tenant,
+            key,
+            peer_mfa(
+                "dek:w",
+                0.0,
+                Some(State {
+                    failed: 3,
+                    failed_at: Some(1.0),
+                    ..CLEAR
+                }),
+            ),
+        );
+        let applying = {
+            let pool = pool.clone();
+            tokio::spawn(async move { apply(&pool, event).await })
+        };
+        // Until the event is seen waiting on the rotation (or 5 s pass).
+        let mut waited = false;
+        for _ in 0..50 {
+            waited = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+                  WHERE $1 = ANY (pg_blocking_pids(pid)))",
+            )
+            .bind(holder)
+            .fetch_one(pool.inner())
+            .await
+            .unwrap();
+            if waited || applying.is_finished() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+
+        // The rotation revokes the key, as `replace_in_db` does next.
+        sqlx::query("SET LOCAL lock_timeout = '3s'")
+            .execute(rotation.conn())
+            .await
+            .unwrap();
+        let revoked = sqlx::query("UPDATE shared.api_keys SET revoked_at = now() WHERE id = $1")
+            .bind(key)
+            .execute(rotation.conn())
+            .await;
+        let committed = match &revoked {
+            Ok(_) => rotation.commit().await.map_err(|e| e.to_string()),
+            Err(e) => {
+                let _ = rotation.rollback().await;
+                Err(e.to_string())
+            }
+        };
+        let applied = applying.await.unwrap();
+        let after = state(&pool, key).await;
+        remove(&pool, tenant).await;
+
+        assert!(waited, "the event waited for the rotation's enrolment row");
+        assert!(committed.is_ok(), "the rotation committed: {committed:?}");
+        assert!(applied.is_ok(), "and the event applied: {applied:?}");
+        assert_eq!(after.failed, 3);
+    }
+
+    /// Seconds past BASE in 2020: before the clock.
+    const PAST: f64 = -300_000_000.0;
+
+    /// A row with failures and a lock but no time for them, as every row from
+    /// before 055 was, is dated when it is written (055 dates the existing
+    /// ones at the migration). A peer's correct code from before then, after a
+    /// wrong one, can't lift the lock, however often it is delivered. Left
+    /// undated, the first delivery took the peer's older times and the second
+    /// lifted the lock.
+    #[tokio::test]
+    async fn a_lock_from_before_055_survives_a_peers_older_correct_code() {
+        let Some(pool) = pool().await else {
+            return;
+        };
+        let (tenant, key) = enrolled(&pool, "dek:w", Some(0.0)).await;
+        let undated = State {
+            step: 100,
+            failed: 6,
+            locked: Some(5000.0),
+            failed_at: None,
+            cleared: None,
+        };
+        set_state(&pool, key, undated).await;
+        lock_survives_older_correct_code(&pool, tenant, key).await;
+    }
+
+    /// The same, for a row no trigger has seen since: one from before 055
+    /// that its backfill missed. The applier dates it now, so a peer's correct
+    /// code from before now can't lift its lock, and one from after can.
+    #[tokio::test]
+    async fn a_lock_the_backfill_missed_survives_a_peers_older_correct_code() {
+        let Some(pool) = pool().await else {
+            return;
+        };
+        let Some((tenant, key)) = missed_by_the_backfill(&pool).await else {
+            return;
+        };
+        lock_survives_older_correct_code(&pool, tenant, key).await;
+
+        let Some((tenant, key)) = missed_by_the_backfill(&pool).await else {
+            return;
+        };
+        let right_since = State {
+            cleared: Some(10.0),
+            ..CLEAR
+        };
+        apply(
+            &pool,
+            upsert(tenant, key, peer_mfa("dek:w", 0.0, Some(right_since))),
+        )
+        .await
+        .unwrap();
+        let cleared = state(&pool, key).await;
+        remove(&pool, tenant).await;
+        assert_eq!((cleared.failed, cleared.locked), (0, None), "{cleared:?}");
+    }
+
+    /// A key whose lock (6 failures, until 5000) has no time, written past
+    /// 055's trigger as before 055. None unless this is the table's owner,
+    /// the only role that can disable the trigger.
+    async fn missed_by_the_backfill(pool: &DbPool) -> Option<(uuid::Uuid, uuid::Uuid)> {
+        let (tenant, key) = enrolled(pool, "dek:w", Some(0.0)).await;
+        let mut setup = pool.begin_cross_tenant("test setup").await.unwrap();
+        let disable = "ALTER TABLE shared.mfa_totp DISABLE TRIGGER trg_mfa_totp_touch";
+        if let Err(e) = sqlx::query(disable).execute(setup.conn()).await {
+            let denied = e
+                .as_database_error()
+                .is_some_and(|d| d.code().as_deref() == Some("42501"));
+            assert!(denied, "{e}");
+            eprintln!("skipped: not the owner of shared.mfa_totp");
+            setup.rollback().await.unwrap();
+            remove(pool, tenant).await;
+            return None;
+        }
+        sqlx::query("SET LOCAL app.replication_agent = 'true'")
+            .execute(setup.conn())
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE shared.mfa_totp
+                SET last_used_step = 100, failed_attempts = 6,
+                    locked_until = to_timestamp($2 + 5000)
+              WHERE api_key_id = $1",
+        )
+        .bind(key)
+        .bind(BASE)
+        .execute(setup.conn())
+        .await
+        .unwrap();
+        // The deferred emit trigger runs now (a no-op under the flag): a
+        // table with trigger events pending can't be altered.
+        for sql in [
+            "SET CONSTRAINTS ALL IMMEDIATE",
+            "ALTER TABLE shared.mfa_totp ENABLE TRIGGER trg_mfa_totp_touch",
+        ] {
+            sqlx::query(sql).execute(setup.conn()).await.unwrap();
+        }
+        setup.commit().await.unwrap();
+        let missed = state(pool, key).await;
+        if missed.failed_at.is_some() {
+            remove(pool, tenant).await;
+            panic!("the row was dated on the way in: {missed:?}");
+        }
+        Some((tenant, key))
+    }
+
+    /// A peer's wrong code then correct one, both from before the clock,
+    /// delivered twice to `key`, whose lock (6 failures, until 5000) survives
+    /// each delivery, dated after the peer's code. Removes `tenant`.
+    async fn lock_survives_older_correct_code(pool: &DbPool, tenant: uuid::Uuid, key: uuid::Uuid) {
+        let typo_then_right = State {
+            step: 50,
+            failed: 0,
+            locked: None,
+            failed_at: Some(PAST + 5.0),
+            cleared: Some(PAST + 10.0),
+        };
+        let mut after = Vec::new();
+        for _ in 0..2 {
+            apply(
+                pool,
+                upsert(tenant, key, peer_mfa("dek:w", 0.0, Some(typo_then_right))),
+            )
+            .await
+            .unwrap();
+            after.push(state(pool, key).await);
+        }
+        remove(pool, tenant).await;
+
+        for s in after {
+            assert_eq!(
+                (s.failed, s.locked),
+                (6, Some(5000.0)),
+                "the lock survives: {s:?}"
+            );
+            assert!(
+                s.failed_at > s.cleared,
+                "dated after the peer's code: {s:?}"
+            );
+        }
+    }
+
+    /// Through the triggers, as identity-service and an operator write: a
+    /// lock set by hand alone is stamped and announced; a correct code is
+    /// stamped after the last failure, even one dated ahead of the clock; and
+    /// a count without its time is dated when it is written: a copy
+    /// (carry_enrolment on a pod from before 055), or one written after a
+    /// correct code dated ahead of the clock, which it is dated after.
+    #[tokio::test]
+    async fn the_times_are_stamped_through_the_triggers() {
+        let Some(pool) = pool().await else {
+            return;
+        };
+        let (tenant, key) = enrolled(&pool, "dek:w", Some(0.0)).await;
+        let tid = TenantId(tenant);
+        let old = State {
+            failed: 2,
+            failed_at: Some(PAST),
+            ..CLEAR
+        };
+        set_state(&pool, key, old).await;
+        let before = sent(&pool, key).await.len();
+        let mut scope = pool.begin_tenant(&tid).await.unwrap();
+        sqlx::query("UPDATE shared.mfa_totp SET locked_until = 'infinity' WHERE api_key_id = $1")
+            .bind(key)
+            .execute(scope.conn())
+            .await
+            .unwrap();
+        scope.commit().await.unwrap();
+        let by_hand = state(&pool, key).await;
+        let announced = sent(&pool, key).await;
+
+        // A failure dated ahead of the clock, then a correct code here.
+        let ahead = State {
+            failed: 3,
+            failed_at: Some(0.0),
+            ..CLEAR
+        };
+        set_state(&pool, key, ahead).await;
+        let mut scope = pool.begin_tenant(&tid).await.unwrap();
+        mfa_store::clear_failed_codes(scope.conn(), key)
+            .await
+            .unwrap();
+        scope.commit().await.unwrap();
+        let cleared = state(&pool, key).await;
+
+        // A count with no time, after a correct code dated ahead of the
+        // clock: as a hand edit, or a peer's row its backfill missed, leaves it.
+        let no_time = State {
+            failed: 1,
+            cleared: Some(10.0),
+            ..CLEAR
+        };
+        set_state(&pool, key, no_time).await;
+        let undated = state(&pool, key).await;
+
+        // The rotation of a pod from before 055: main's carry_enrolment.
+        set_state(&pool, key, by_hand).await;
+        let copy = uuid::Uuid::now_v7();
+        let mut setup = pool.begin_cross_tenant("test setup").await.unwrap();
+        sqlx::query(
+            "INSERT INTO shared.api_keys (id, tenant_id, name, key_hash, key_prefix, created_by)
+             VALUES ($1, $2, 'rotated', $3, 'wslv_mfa', 'test')",
+        )
+        .bind(copy)
+        .bind(tenant)
+        .bind(copy.as_bytes().to_vec())
+        .execute(setup.conn())
+        .await
+        .unwrap();
+        setup.commit().await.unwrap();
+        let mut scope = pool.begin_tenant(&tid).await.unwrap();
+        sqlx::query(
+            "INSERT INTO shared.mfa_totp
+                 (api_key_id, tenant_id, wrapped_secret, last_used_step, confirmed_at,
+                  failed_attempts, locked_until)
+             SELECT $2, tenant_id, $3, last_used_step, confirmed_at, failed_attempts, locked_until
+               FROM shared.mfa_totp
+              WHERE api_key_id = $1 AND confirmed_at IS NOT NULL",
+        )
+        .bind(key)
+        .bind(copy)
+        .bind("dek:rewrapped")
+        .execute(scope.conn())
+        .await
+        .unwrap();
+        scope.commit().await.unwrap();
+        let carried = state(&pool, copy).await;
+        remove(&pool, tenant).await;
+
+        assert_eq!((by_hand.failed, by_hand.locked), (2, Some(f64::INFINITY)));
+        assert!(
+            by_hand.failed_at > old.failed_at,
+            "a lock set alone is stamped: {by_hand:?}"
+        );
+        assert_eq!(announced.len(), before + 1, "and announced");
+        assert_eq!(announced[before]["mfa"]["locked_until"], "infinity");
+        assert_eq!((cleared.failed, cleared.locked), (0, None));
+        assert!(
+            cleared.cleared > ahead.failed_at,
+            "a correct code is stamped after the last failure: {cleared:?}"
+        );
+        assert_eq!((carried.failed, carried.locked), (2, Some(f64::INFINITY)));
+        assert!(
+            carried.failed_at.is_some(),
+            "a copy without its times is dated: {carried:?}"
+        );
+        assert!(
+            undated.failed_at > undated.cleared,
+            "a count without its time is dated after the last clear: {undated:?}"
+        );
+    }
+
+    /// The times go with the authenticator. One taken by an applier from
+    /// before 055 (main's statement, which resets the count and lock only)
+    /// starts with none; a writer that sets them keeps what it set; and a
+    /// pending enrolment restarted with a new secret keeps its own.
+    #[tokio::test]
+    async fn a_replaced_authenticator_leaves_its_times_behind() {
+        let Some(pool) = pool().await else {
+            return;
+        };
+        let (tenant, key) = enrolled(&pool, "dek:mine", Some(100.0)).await;
+        let mine = State {
+            step: 500,
+            failed: 0,
+            locked: None,
+            failed_at: Some(50.0),
+            cleared: Some(70.0),
+        };
+        set_state(&pool, key, mine).await;
+        let mut scope = pool.begin_cross_tenant("old applier").await.unwrap();
+        sqlx::query("SET LOCAL app.replication_agent = 'true'")
+            .execute(scope.conn())
+            .await
+            .unwrap();
+        sqlx::query(
+            r#"
+            INSERT INTO shared.mfa_totp (api_key_id, tenant_id, wrapped_secret, confirmed_at)
+            VALUES ($1::uuid, $2::uuid, $3, $4)
+            ON CONFLICT (api_key_id) DO UPDATE SET
+                wrapped_secret  = EXCLUDED.wrapped_secret,
+                confirmed_at    = EXCLUDED.confirmed_at,
+                last_used_step  = CASE WHEN shared.mfa_totp.wrapped_secret = EXCLUDED.wrapped_secret
+                                       THEN shared.mfa_totp.last_used_step ELSE 0 END,
+                failed_attempts = CASE WHEN shared.mfa_totp.wrapped_secret = EXCLUDED.wrapped_secret
+                                       THEN shared.mfa_totp.failed_attempts ELSE 0 END,
+                locked_until    = CASE WHEN shared.mfa_totp.wrapped_secret = EXCLUDED.wrapped_secret
+                                       THEN shared.mfa_totp.locked_until END
+            "#,
+        )
+        .bind(key)
+        .bind(tenant)
+        .bind("dek:theirs")
+        .bind(chrono::Utc::now())
+        .execute(scope.conn())
+        .await
+        .unwrap();
+        scope.commit().await.unwrap();
+        let taken = state(&pool, key).await;
+
+        let mut scope = pool.begin_cross_tenant("an applier").await.unwrap();
+        sqlx::query("SET LOCAL app.replication_agent = 'true'")
+            .execute(scope.conn())
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE shared.mfa_totp
+                SET wrapped_secret = 'dek:another',
+                    last_failed_at = to_timestamp($2 + 80), cleared_at = to_timestamp($2 + 90)
+              WHERE api_key_id = $1",
+        )
+        .bind(key)
+        .bind(BASE)
+        .execute(scope.conn())
+        .await
+        .unwrap();
+        scope.commit().await.unwrap();
+        let set = state(&pool, key).await;
+
+        let (other, pending) = enrolled(&pool, "dek:pending", None).await;
+        let half = State {
+            failed: 2,
+            failed_at: Some(5.0),
+            cleared: Some(1.0),
+            ..CLEAR
+        };
+        set_state(&pool, pending, half).await;
+        let mut scope = pool.begin_tenant(&TenantId(other)).await.unwrap();
+        mfa_store::upsert_pending(scope.conn(), pending, other, "dek:again")
+            .await
+            .unwrap();
+        scope.commit().await.unwrap();
+        let restarted = state(&pool, pending).await;
+        remove(&pool, tenant).await;
+        remove(&pool, other).await;
+
+        assert_eq!(taken, CLEAR, "the old applier's take leaves no times");
+        assert_eq!(
+            (set.failed_at, set.cleared),
+            (Some(80.0), Some(90.0)),
+            "times a writer sets are kept"
+        );
+        assert_eq!(restarted, half, "a pending enrolment keeps its own");
     }
 }

@@ -2484,7 +2484,8 @@ fn enrolment_changed() -> axum::response::Response {
 const MFA_MAX_FAILURES: i32 = 5;
 /// How long the first lockout lasts. Each further wrong code doubles it.
 const MFA_LOCKOUT_SECS: i32 = 15 * 60;
-/// The longest lockout: one guess a day, per region.
+/// The longest lockout: one guess a day. The lock reaches every region (055),
+/// but when it ends each region takes one guess before it hears of another's.
 const MFA_MAX_LOCKOUT_SECS: i32 = 24 * 60 * 60;
 
 /// Count a wrong code against the key, under the lockout schedule. Every
@@ -4664,8 +4665,8 @@ mod rotation_tests {
             .unwrap();
 
         // Enrolled as the routes do it: the secret wrapped for this key,
-        // confirmed at an earlier step, recovery codes (one spent), and locked
-        // out by five wrong codes.
+        // confirmed at an earlier step, recovery codes (one spent), a wrong
+        // code then a correct one, and locked out by five wrong codes.
         let secret = crate::mfa::generate_secret().unwrap();
         let wrapped = crypto
             .wrap(tenant.to_string(), secret.as_bytes(), totp_aad(old.id))
@@ -4690,6 +4691,10 @@ mod rotation_tests {
                 .await
                 .unwrap()
         );
+        count_wrong_code(scope.conn(), old.id).await.unwrap();
+        mfa_store::clear_failed_codes(scope.conn(), old.id)
+            .await
+            .unwrap();
         for _ in 0..5 {
             count_wrong_code(scope.conn(), old.id).await.unwrap();
         }
@@ -4798,13 +4803,31 @@ mod rotation_tests {
             .expect("the new key has the authenticator");
         assert!(enrolment.is_active());
         assert_eq!(enrolment.last_used_step, used_step, "replay window kept");
-        let failures: i32 =
-            sqlx::query_scalar("SELECT failed_attempts FROM shared.mfa_totp WHERE api_key_id = $1")
-                .bind(new_id)
+        // The wrong-code count and lock, and the times that order them
+        // against a peer's (055).
+        type Lockout = (
+            i32,
+            Option<DateTime<Utc>>,
+            Option<DateTime<Utc>>,
+            Option<DateTime<Utc>>,
+        );
+        let mut lockouts = Vec::new();
+        for id in [old.id, new_id] {
+            lockouts.push(
+                sqlx::query_as::<_, Lockout>(
+                    "SELECT failed_attempts, locked_until, last_failed_at, cleared_at
+                       FROM shared.mfa_totp WHERE api_key_id = $1",
+                )
+                .bind(id)
                 .fetch_one(scope.conn())
                 .await
-                .unwrap();
-        assert_eq!(failures, 5, "wrong-code count kept");
+                .unwrap(),
+            );
+        }
+        assert_eq!(lockouts[1], lockouts[0], "wrong-code count kept");
+        let (failures, locked, failed_at, cleared) = lockouts[1];
+        assert_eq!(failures, 5);
+        assert!(locked.is_some() && cleared.is_some() && failed_at > cleared);
         // Wrapped for the new key, in the same tenant: the old key's AAD no
         // longer opens it.
         let unwrapped = crypto
