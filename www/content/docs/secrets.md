@@ -457,6 +457,7 @@ The native API answers errors as `{"code": "...", "message": "..."}`:
 | 410 | `version_destroyed` | The version was destroyed |
 | 429 | `quota_exceeded` | The tenant's write quota is used up |
 | 500 | `encryption_failed`, `decryption_failed` | The value could not be encrypted or decrypted |
+| 501 | `unsupported_operation` | A rollback on a secret-engine without a database (`DATABASE_URL` unset), which is not a production setup |
 | 503 | `service_unavailable` | The policy service could not be reached (requests fail closed) |
 | 503 | `tenant_lookup_failed` | The tenant could not be checked (same operations as `tenant_inactive`) |
 

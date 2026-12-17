@@ -10,14 +10,12 @@ How versions work:
 - Schema migrations ship inside the Helm chart and run automatically when you upgrade. They are forward-only: rolling back the images does not roll back the schema.
 - **Upgrading from v1.0.34 or earlier?** Before you upgrade, read the whole v1.0.60 entry, and the upgrade notes of every later entry up to the version you are installing.
 
-## Unreleased
-
-Merged to `main` after v1.0.69, and not yet in a tagged release.
+## v1.0.70 — 17 December 2026
 
 ### Security
 
 - PKI `sign` built its certificate from the CSR: it kept the key usages and extended key usages the CSR asked for, its whole subject (such as `O=system:masters`, which Kubernetes reads as the client's groups), and subject alternative names other than DNS names and IP addresses, unchecked. A second common name, or one in another string type, also escaped the role's check. The certificate now takes only the CSR's public key: its subject is the one common name the role allows, its subject alternative names the DNS names and IP addresses the role allows, and its usages the role's `key_usages`. It is never a CA. ([#172](https://github.com/bwalia/wslvault/pull/172))
-- `sign` now requires proof of possession: the CSR's signature must verify with the CSR's own key. The key must also be of the role's type: for `ecdsa-p256`, a P-256 key in uncompressed form, in a CSR signed with ECDSA and SHA-256 or SHA-384. Before, a key whose algorithm identifiers named P-256 could hold another kind of key. ([#172](https://github.com/bwalia/wslvault/pull/172))
+- `sign` now binds the CSR's key to the role's key type: an `ecdsa-p256` role takes only a valid P-256 key, in a CSR signed with ECDSA. Before, it signed whatever key the CSR carried, including one whose algorithm identifiers said P-256 but which held an Ed25519 or RSA key. The CSR's signature was, and still is, checked against its own key. ([#172](https://github.com/bwalia/wslvault/pull/172))
 - Names with spaces, NUL bytes or empty labels passed the role's check and reached certificates. Every common name and DNS name, on `issue` and `sign`, must now be a hostname. ([#172](https://github.com/bwalia/wslvault/pull/172))
 - A certificate that could not be recorded was still returned, and its serial could never be revoked. `issue` and `sign` now answer 500 and return nothing. ([#172](https://github.com/bwalia/wslvault/pull/172))
 
@@ -34,13 +32,13 @@ Merged to `main` after v1.0.69, and not yet in a tagged release.
 ### Upgrade notes
 
 - No migration and no configuration change. Only pki-engine changes.
-- Nothing changes in where pki-engine keeps its data: it uses PostgreSQL whenever `DATABASE_URL` is set, and the chart has set it since v1.0.60.
+- Nothing changes in where pki-engine keeps its data: it uses PostgreSQL whenever `DATABASE_URL` is set, and the chart has set it since v1.0.36.
 - During the rollout, old pods still sign the old way, and the CRL number can fall back to 1 when an old pod answers.
 - **Don't put `digital_signature` or `key_encipherment` on a role** until every pki-engine pod runs this release, and take them off every role before rolling pki-engine back: earlier releases read such a role as having no usages, and give its certificates no extended key usage, which leaves them good for any purpose.
 - A role saved without `key_usages` by an earlier release keeps none, and its certificates stay unrestricted in purpose. Set `key_usages` on each such role and save it.
 - A role saved earlier with `rsa-2048` or `rsa-4096` still loads, but cannot issue, and signs only RSA CSRs of at least its size, signed with RSA PKCS#1 v1.5 and SHA-256, SHA-384 or SHA-512. Save it again as `ecdsa-p256` to issue from it.
 - Clients of `sign` get the role's usages and the common name alone, whatever their CSR asks for. Set `key_usages` on the role to what they need.
-- Now refused with 400: a CSR without a common name or with more than one; names with an underscore (`_acme-challenge.example.com`) or a trailing dot; a wildcard with fewer than two labels after `*` (`*.com`); for a P-256 role, a CSR signed with anything but ECDSA with SHA-256 or SHA-384 (SHA-512 included) or holding a compressed point; for an RSA role, RSA-PSS and SHA-1.
+- Now refused with 400: a CSR without a common name or with more than one; names with an underscore (`_acme-challenge.example.com`) or a trailing dot; a wildcard with fewer than two labels after `*` (`*.com`); a CSR whose key is not of the role's type, such as an RSA, Ed25519 or P-384 key for a P-256 role; an RSA CSR signed with SHA-1; and CSR subject alternative names other than DNS names and IP addresses. CSRs signed with ECDSA and SHA-512, or with RSA-PSS, and P-256 keys in compressed form were already refused.
 - A CA imported earlier whose keyUsage lacks cRLSign keeps failing every CRL request with 400, and importing one is now refused. Import a CA that allows cRLSign.
 
 ## v1.0.69 — 17 December 2026
@@ -69,7 +67,7 @@ Merged to `main` after v1.0.69, and not yet in a tagged release.
 - No migration and no new values. The services can roll in any order, in either region.
 - If you deploy without the Helm chart, set `REGION_ID` to the region's id on every service that has a database.
 - Events already written keep `default`, and need not be rewritten. Secrets that already differ between the regions because of such a tie stay different until they are next written; nothing detects them.
-- The `source_region="default"` series of `vault_replication_conflicts_total` and `vault_replication_version_refs_unmatched_total` stop growing, and series named after your regions start. Update any dashboard or alert that filters on `default`.
+- The `region="default"` series of `vault_replication_conflicts_total` and the `source_region="default"` series of `vault_replication_version_refs_unmatched_total` stop growing, and series named after your regions start. Update any dashboard or alert that filters on `default`.
 - With `replicationAgent.conflictStrategy: vector_clock`, the region whose id sorts later now wins every concurrent write to an existing secret, and the other region's writes to it never apply. Use `last_write_wins`, the default.
 
 ## v1.0.67 — 17 December 2026

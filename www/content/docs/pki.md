@@ -4,6 +4,8 @@ The PKI engine gives each tenant its own certificate authority. You create or im
 
 ## Before you start
 
+This page describes v1.0.70 and later. Earlier releases check much less when they sign a CSR or import a CA: if you run one, read [Releases before v1.0.70](#releases-before-v1070) first.
+
 The examples use `$VAULT_ADDR` and `$VAULT_TOKEN`, as in [Secrets](/docs/secrets#before-you-start). The CA, its roles and its certificates belong to the tenant named in your token.
 
 **A new tenant's `default` policy grants nothing under `pki/`.** Certificate issuance is granted deliberately: write a policy for each job (see [Policy paths](#policy-paths)) and attach it to the API keys or roles that need it. Until then every PKI request answers `403`.
@@ -39,7 +41,7 @@ jq -n --rawfile cert ca.pem --rawfile key ca-key.pem '{cert_pem: $cert, key_pem:
 
 Import answers `200` with `{"cert_pem": "..."}`. It replaces any CA the tenant already has, so certificates issued by the old CA no longer chain to the one the engine serves.
 
-Import checks the CA before it stores it:
+From v1.0.70, import checks the CA before it stores it:
 
 - `cert_pem` must be exactly one `CERTIFICATE` PEM block, with nothing before or after it.
 - The certificate must have basicConstraints CA:TRUE and, if it has a keyUsage extension, keyCertSign and cRLSign.
@@ -94,7 +96,7 @@ curl -sS -X POST "$VAULT_ADDR/v1/pki/roles/web" \
 | `allow_subdomains` | `false` | Allow any name ending in `.<entry>`, such as `api.example.com` or `a.b.example.com`. |
 | `allow_bare_domains` | `false` | Allow the entry itself, such as `example.com`. |
 | `max_ttl_seconds` | `86400` | The longest validity a certificate may have. |
-| `key_type` | `ecdsa-p256` | The key type of issued certificates, and the key type a CSR signed under the role must have. Only ECDSA P-256 (`ecdsa-p256`) is accepted; any other key type answers `400`. |
+| `key_type` | `ecdsa-p256` | The key type of issued certificates, and the key type a CSR signed under the role must have. Only ECDSA P-256 is accepted: `ecdsa-p256`, or its aliases `ec` and `ecdsa`. Any other value answers `400`. |
 | `key_usages` | `["server_auth", "client_auth"]` | Usages of every certificate from `issue` and `sign`. The extended key usages are `server_auth`, `client_auth`, `code_signing`, `email_protection`, `time_stamping` and `ocsp_signing`. `digital_signature` and `key_encipherment` set the keyUsage extension instead; `key_encipherment` does not suit an ECDSA key. A list with no extended key usage (`[]`, or key usages only) leaves certificates unrestricted in purpose. An unknown value answers `400`. |
 | `allow_ip_sans` | `false` | Allow IP addresses as subject alternative names. |
 
@@ -122,7 +124,7 @@ curl -sS -X POST "$VAULT_ADDR/v1/pki/issue/web" \
 ```
 
 - The common name is always added as a DNS subject alternative name. It and every name in `alt_names` must be allowed by the role.
-- Every name must also be a hostname: ASCII letters, digits and hyphens, in labels of 1 to 63 characters that neither start nor end with a hyphen, and 253 characters at most. Underscores (`_acme-challenge.example.com`) and a trailing dot (`api.example.com.`) are refused; HashiCorp Vault's `enforce_hostnames` accepts a trailing dot. `*` may only be the whole first label, with at least two labels after it: `*.example.com`, not `*.com`. Send internationalised names as punycode.
+- From v1.0.70, every name must also be a hostname: ASCII letters, digits and hyphens, in labels of 1 to 63 characters that neither start nor end with a hyphen, and 253 characters at most. Underscores (`_acme-challenge.example.com`) and a trailing dot (`api.example.com.`) are refused; HashiCorp Vault's `enforce_hostnames` accepts a trailing dot. `*` may only be the whole first label, with at least two labels after it: `*.example.com`, not `*.com`. Send internationalised names as punycode.
 - `ip_sans` (a list of addresses) is accepted only if the role has `allow_ip_sans`. An entry that is not a valid IP address answers `400`, naming it.
 - `ttl_seconds` is capped at the role's `max_ttl_seconds`. Leaving it out, or sending 0, gives the maximum.
 - A name the role does not allow, or that is not a hostname, answers `400`.
@@ -157,9 +159,9 @@ jq -n --rawfile csr api.csr '{csr: $csr, ttl_seconds: 604800}' \
 }
 ```
 
-The engine checks the CSR against the role. Each refusal answers `400`:
+From v1.0.70, the engine checks the CSR against the role. Each refusal answers `400`:
 
-- **Key.** For an `ecdsa-p256` role, the key must be a P-256 key in uncompressed form, and the CSR signed with ECDSA and SHA-256 or SHA-384. Other curves, Ed25519, RSA, compressed points and ECDSA with SHA-512 are refused.
+- **Key.** For an `ecdsa-p256` role, the key must be a P-256 key, and the CSR signed with ECDSA. Other curves, Ed25519 and RSA are refused (`role constraint violated:`). Use SHA-256 or SHA-384 and an uncompressed point: a CSR signed with SHA-512, or with its point in compressed form, fails the signature check below (`invalid CSR: CSR signature verification failed: …`).
 - **Proof of possession.** The CSR's signature must verify with the CSR's own key, which shows that the caller holds the private key.
 - **Common name.** Exactly one, as a UTF8String, PrintableString, IA5String or NumericString. It must be a hostname the role allows (see [Issue a certificate](#issue-a-certificate)). A CSR without one is refused.
 - **Subject alternative names.** Every DNS name must be a hostname the role allows. IP addresses (v4 or v6) need `allow_ip_sans`. Any other kind, such as a URI or an email address, is refused.
@@ -237,10 +239,21 @@ The `error` message starts with the kind of refusal:
 
 | Message starts with | When |
 |---|---|
-| `role constraint violated:` | A name, IP address, kind of subject alternative name or CSR key that the role does not allow |
-| `invalid CSR:` | A CSR that does not parse, whose signature does not verify, or that lacks exactly one readable common name |
+| `role constraint violated:` | A name, IP address, kind of subject alternative name or CSR key type that the role does not allow |
+| `invalid CSR:` | A CSR that does not parse, whose signature does not verify (including ECDSA with SHA-512 and compressed P-256 points), or that lacks exactly one readable common name |
 | `validation error: <field>:` | A request field that is refused: `key_type`, `key_usages`, `ip_sans`, `name` (not a hostname), `cert_pem` or `key_pem` |
 | `certificate generation failed:` | The engine could not build or sign the certificate |
+
+## Releases before v1.0.70
+
+v1.0.69 and earlier behave differently, in ways that matter for security:
+
+- **`sign` takes most of the certificate from the CSR.** The certificate keeps the key usages and extended key usages the CSR asks for (the role's `key_usages` are not applied), the CSR's whole subject (for example `O=system:masters`, which Kubernetes reads as the client's groups), and its URI, email and other subject alternative names, unchecked. Only the first common name is checked against the role, and a CSR without one passes. The CSR's key is not checked against the role's `key_type`. Grant `pki/sign/<role>` only to callers you would trust with any usage and any name, or use `issue`. Sign P-256 CSRs with SHA-256: one signed with SHA-384 gets a certificate that OpenSSL cannot load.
+- **Import checks only that `cert_pem` is PEM.** It does not parse the certificate or look at the key, and it replaces the tenant's CA. Check that the certificate is a CA and that the key matches it before you import.
+- **A certificate can be issued without being recorded.** If recording it fails, the certificate is still returned, and its serial can never be revoked.
+- **An unknown `key_type` silently becomes `ecdsa-p256`.** `rsa-2048` and `rsa-4096` are accepted, but key generation then fails. Unknown `key_usages` are dropped without an error, a role created without `key_usages` gets none (its certificates are unrestricted in purpose), and the role response does not show them.
+- **The CRL number is always 1.** Compare `thisUpdate` to tell CRLs apart. The CRL's authority key identifier is a SHA-256 of the CA's key, so for an imported CA whose key identifier is a SHA-1, as OpenSSL makes it, `openssl verify -crl_check` cannot find the CRL.
+- **Names are not checked for hostname syntax.** Any name the role's domains match goes into the certificate, even with spaces or empty labels. `ip_sans` entries that are not IP addresses are dropped without an error.
 
 ## Limitations
 
