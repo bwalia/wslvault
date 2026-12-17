@@ -213,20 +213,14 @@ async fn poll_peer(
             Ok(body) if !body.is_empty() => body,
             _ => format!("peer refused our position ({status})"),
         };
-        sqlx::query(
-            "UPDATE system.region_sequences SET halted_reason = $2, updated_at = now()
-             WHERE region_id = $1",
-        )
-        .bind(&peer.region_id)
-        .bind(&reason)
-        .execute(pool.inner())
-        .await?;
+        halt(pool, &peer.region_id, &reason).await?;
         error!(
             peer_region = %peer.region_id,
             reason,
             "halted replication from this peer. To replay its outbox, delete its rows in \
              system.replication_parked, then set sequence to 0, and cursor_txid, cursor_seq, \
-             cursor_event_id and halted_reason to NULL, in its row of system.region_sequences"
+             cursor_event_id and halted_reason to NULL, in its row of system.region_sequences; \
+             unless the reason says its outbox was pruned: then follow the reason"
         );
         return Ok(0);
     }
@@ -236,6 +230,33 @@ async fn poll_peer(
     }
 
     let events: Vec<ReplicationEvent> = resp.json().await?;
+
+    // The stub of a pruned outbox (057), which a peer's agent from before 057
+    // serves: the events before it are gone. Apply nothing, keep the cursor,
+    // and halt, rather than carry on past the gap.
+    if let Some(stub) = events
+        .iter()
+        .find(|e| e.payload.get("pruned") == Some(&serde_json::json!(true)))
+    {
+        let position = match (stub.txid, stub.seq) {
+            (Some(txid), Some(seq)) => format!(
+                "set cursor_txid = '{txid}', cursor_seq = {seq}, cursor_event_id = '{}' and \
+                 halted_reason = NULL in its row of system.region_sequences",
+                stub.id
+            ),
+            _ => "roll its agent forward, then follow what it says".to_string(),
+        };
+        let reason = format!(
+            "this peer's outbox has been pruned up to event {}, but its agent predates 057 \
+             and served it: the events this region had not read before it are gone. To \
+             resume, losing them, {position}; or rebuild this region from a copy of the \
+             peer's database",
+            stub.id
+        );
+        halt(pool, &peer.region_id, &reason).await?;
+        error!(peer_region = %peer.region_id, reason, "halted replication from this peer");
+        return Ok(0);
+    }
 
     // Replication lag: how far behind the peer's newest event we are at the
     // moment we finish reading it. Measured from the event's own created_at so
@@ -314,6 +335,21 @@ async fn poll_peer(
         .set(parked as f64);
 
     Ok(events.len())
+}
+
+/// Stop replicating from a peer until an operator clears `reason`. A peer
+/// with no cursor saved yet gets a row for it.
+async fn halt(pool: &DbPool, region_id: &str, reason: &str) -> anyhow::Result<()> {
+    sqlx::query(
+        "INSERT INTO system.region_sequences (region_id, halted_reason) VALUES ($1, $2)
+         ON CONFLICT (region_id) DO UPDATE
+         SET halted_reason = EXCLUDED.halted_reason, updated_at = now()",
+    )
+    .bind(region_id)
+    .bind(reason)
+    .execute(pool.inner())
+    .await?;
+    Ok(())
 }
 
 /// Keep an event to apply later: one that failed (`error`), or one waiting
@@ -812,5 +848,105 @@ mod tests {
         let before = hits.load(Ordering::SeqCst);
         assert_eq!(poll().await.unwrap(), 0);
         assert_eq!(hits.load(Ordering::SeqCst), before);
+    }
+
+    /// A peer's agent from before 057 serves the stub of its pruned outbox:
+    /// the events before it are gone. Nothing in the page applies, the cursor
+    /// stays, and replication from the peer halts, naming the stub to resume
+    /// from. A refusal halts a peer with no cursor saved yet as well.
+    #[tokio::test]
+    async fn a_served_stub_halts_replication() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let Ok(url) = std::env::var("DATABASE_URL") else {
+            return;
+        };
+        let pool = DbPool::connect(&wslvault_core::config::DatabaseConfig {
+            url,
+            ..Default::default()
+        })
+        .await
+        .expect("DATABASE_URL is set but unreachable");
+
+        // The stub, then an event that would fail and park if applied. The
+        // stub may carry more: a destroy that raced the prune marks it.
+        let stub = ReplicationEvent {
+            event_type: "policy_update".into(),
+            payload: serde_json::json!({"pruned": true, "destroyed": true}),
+            ..event(Some((100, 7)))
+        };
+        let next = ReplicationEvent {
+            event_type: "policy_update".into(),
+            payload: serde_json::json!({
+                "tenant_id": uuid::Uuid::now_v7().to_string(), "name": "after-stub", "document": {}
+            }),
+            ..event(Some((100, 8)))
+        };
+        let stub_id = stub.id;
+        let page = serde_json::to_value([stub, next]).unwrap();
+        // The page first, then a refusal.
+        let hits = Arc::new(AtomicUsize::new(0));
+        let app = axum::Router::new().route(
+            "/v1/replication/events",
+            axum::routing::get({
+                let hits = hits.clone();
+                move || async move {
+                    if hits.fetch_add(1, Ordering::SeqCst) == 0 {
+                        Ok(axum::Json(page))
+                    } else {
+                        Err((axum::http::StatusCode::CONFLICT, "pruned".to_string()))
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let peer = |name: &str| crate::config::PeerEndpoint {
+            region_id: format!("{name}-{}", uuid::Uuid::now_v7()),
+            url: url.clone(),
+        };
+        let (served, refused) = (peer("stub-test"), peer("stub-test-new"));
+        let config = ReplicationAgentConfig {
+            local_region: "here".into(),
+            listen_addr: String::new(),
+            peer_endpoints: vec![served.clone(), refused.clone()],
+            poll_interval_ms: 500,
+            batch_size: 100,
+            conflict_strategy: "lww".into(),
+            peer_token: None,
+        };
+        let client = reqwest::Client::new();
+
+        assert_eq!(
+            fetch_and_apply_events(&client, &pool, &served, &config)
+                .await
+                .unwrap(),
+            0
+        );
+        let (cursor, halted) = get_cursor(&pool, &served.region_id).await.unwrap();
+        assert_eq!(cursor, Cursor::default(), "the cursor moved past the gap");
+        let halted = halted.expect("not halted at the stub");
+        assert!(
+            halted.contains(&format!(
+                "cursor_txid = '100', cursor_seq = 7, cursor_event_id = '{stub_id}'"
+            )),
+            "{halted}"
+        );
+        let parked: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM system.replication_parked WHERE peer_region = $1",
+        )
+        .bind(&served.region_id)
+        .fetch_one(pool.inner())
+        .await
+        .unwrap();
+        assert_eq!(parked, 0, "applied the stub's page");
+
+        fetch_and_apply_events(&client, &pool, &refused, &config)
+            .await
+            .unwrap();
+        let (_, halted) = get_cursor(&pool, &refused.region_id).await.unwrap();
+        assert_eq!(halted.as_deref(), Some("pruned"));
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
     }
 }

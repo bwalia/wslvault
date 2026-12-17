@@ -246,8 +246,15 @@ postgresql:
 ```
 
 Note this is a **rebuild, not a migration**: PostgreSQL uses `local-path`, so
-the data stays on the old node. Let region A replicate the content back into
-the rebuilt region B, or dump and restore before switching.
+the data stays on the old node. Dump and restore before switching: replaying
+region A's outbox does not rebuild region B. It holds only A's own writes, and
+only those of the last 14 days (057).
+
+After restoring a dump, run `SELECT system.rebaseline_outbox();` on the
+restored database before its replication-agent serves peers. **Never** use the
+older `UPDATE system.replication_events SET txid = '1'`: it leaves the position
+the outbox was pruned up to (`system.replication_pruned`) behind, and every
+peer is refused.
 
 ### 5.1 DNS
 
