@@ -452,8 +452,8 @@ impl KvStore {
     /// Soft-delete specific versions of a secret.
     ///
     /// Deleted versions are marked with a `deleted_at` timestamp. Their ciphertext
-    /// is retained and they can be undeleted (not implemented here but reserved for
-    /// future use). Already-deleted or destroyed versions are silently skipped.
+    /// is retained, but they can no longer be read, and there is no undelete yet.
+    /// Already-deleted or destroyed versions are silently skipped.
     pub async fn soft_delete(
         &self,
         tenant_id: &str,

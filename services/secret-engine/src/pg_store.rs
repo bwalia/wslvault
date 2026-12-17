@@ -225,28 +225,13 @@ impl SecretStoreBackend for PgSecretBackend {
         version: Option<u32>,
     ) -> Result<VersionEntry, VaultError> {
         let tid = Self::parse_tenant_id(tenant_id)?;
-        // One scope for all three queries. Besides setting the tenant that RLS
-        // resolves against, it makes the metadata read, the version resolution
-        // and the version fetch a consistent snapshot — previously a concurrent
-        // delete between the second and third query could return a version the
-        // second had just certified as live.
+        // The scope sets the tenant RLS resolves against. It is no snapshot:
+        // each statement sees what had committed when it began, so the
+        // latest version is chosen and fetched in one (see
+        // `get_secret_version`). With none live, the secret reads as absent.
         let mut scope = self.pool.begin_tenant(&tid).await?;
         let meta = secret_store::get_secret_metadata(scope.conn(), &tid, path).await?;
-
-        let target_version = match version {
-            Some(v) => v,
-            None => secret_store::latest_live_version(scope.conn(), &meta.id).await?,
-        };
-
-        if target_version == 0 {
-            // Every version is deleted or destroyed — the secret reads as absent.
-            return Err(VaultError::SecretNotFound {
-                path: path.to_string(),
-                version: None,
-            });
-        }
-
-        let sv = secret_store::get_secret_version(scope.conn(), &meta.id, target_version).await?;
+        let sv = secret_store::get_secret_version(scope.conn(), &meta.id, path, version).await?;
         scope.commit().await?;
 
         Ok(VersionEntry {
@@ -522,7 +507,9 @@ impl SecretStoreBackend for PgSecretBackend {
         let tid = Self::parse_tenant_id(tenant_id)?;
         let mut scope = self.pool.begin_tenant(&tid).await?;
         let meta = secret_store::get_secret_metadata(scope.conn(), &tid, path).await?;
-        let sv = secret_store::get_secret_version(scope.conn(), &meta.id, target_version).await?;
+        let sv =
+            secret_store::get_secret_version(scope.conn(), &meta.id, path, Some(target_version))
+                .await?;
         scope.commit().await?;
         // A deleted version is refused above, as a read of it is. A
         // candidate is not a version of the secret yet, and an expired one's

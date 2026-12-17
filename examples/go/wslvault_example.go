@@ -197,7 +197,7 @@ func main() {
 		deleteRequest{Versions: []int{writeResp.Version}}, nil); err != nil {
 		fatalf("delete secret: %v", err)
 	}
-	fmt.Println("    Deleted (soft — data retained for undelete).")
+	fmt.Println("    Deleted (soft — no longer readable; kept until destroyed).")
 
 	fmt.Println("\nDone! All WSLVault operations completed successfully.")
 }

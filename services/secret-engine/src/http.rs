@@ -4282,6 +4282,9 @@ mod rollback_tests {
         };
         let not_found = (StatusCode::NOT_FOUND, "not_found".to_string());
         assert_eq!(refused(2, None).await, not_found);
+        let (_, body) = rig.roll_back(&t, json!({ "target_version": 2 })).await;
+        let named = body["message"].as_str().unwrap().contains("\"app/db\"");
+        assert!(named, "{body}");
         assert_eq!(
             refused(1, None).await,
             (StatusCode::GONE, "version_destroyed".to_string())
@@ -4425,6 +4428,15 @@ mod rollback_tests {
                         why.is_string(),
                         "{mount} {version:?}: {body}"
                     );
+                    // Not found names the path, on either backend.
+                    let text = match mount {
+                        "secret" => &body["message"],
+                        _ => &body["errors"][0],
+                    };
+                    if status == StatusCode::NOT_FOUND {
+                        let named = text.as_str().unwrap().contains("\"app/db\"");
+                        assert!(named, "{mount} {version:?}: {body}");
+                    }
                     (status, value)
                 }
             };

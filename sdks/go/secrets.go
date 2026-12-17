@@ -60,8 +60,9 @@ func (s *SecretsClient) Put(ctx context.Context, path string, data map[string]in
 }
 
 // Delete soft-deletes specific versions of a secret. Pass an empty slice (or
-// nil) to delete the current (latest) version. Soft-deleted versions can be
-// recovered; use [Destroy] for permanent deletion.
+// nil) to delete the current (latest) version. A soft-deleted version can no
+// longer be read, and there is no undelete yet; its ciphertext stays stored
+// until [Destroy] wipes it.
 func (s *SecretsClient) Delete(ctx context.Context, path string, versions []int) error {
 	if versions == nil {
 		versions = []int{}
@@ -70,8 +71,8 @@ func (s *SecretsClient) Delete(ctx context.Context, path string, versions []int)
 	return s.c.do(ctx, "POST", "/v1/secret/delete/"+escapePath(path), requestOptions{body: body, expectBody: false}, nil)
 }
 
-// Destroy permanently removes specific versions of a secret. Unlike [Delete],
-// destroyed versions cannot be recovered.
+// Destroy permanently removes specific versions of a secret, wiping the
+// ciphertext that [Delete] keeps.
 func (s *SecretsClient) Destroy(ctx context.Context, path string, versions []int) error {
 	if versions == nil {
 		versions = []int{}

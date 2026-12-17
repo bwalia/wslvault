@@ -953,7 +953,7 @@ def cmd_rollback(a) -> None:
                                 f"this run; someone changed it since. Skipped (use --force).")
                 continue
             if e["prior_version"] is None:
-                # Created by this run: soft-delete (recoverable), optionally destroy.
+                # Created by this run: soft-delete (kept, unreadable), optionally destroy.
                 st, b = http("POST", f"{run['secrets']}/v1/secret/delete/{q(e['path'])}", h,
                              {"versions": [e["new_version"]]})
                 ok = st in (200, 204)

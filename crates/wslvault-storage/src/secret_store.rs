@@ -156,6 +156,11 @@ pub async fn get_secret_metadata(
     })
 }
 
+/// The versions a read that names none may serve: neither soft-deleted,
+/// destroyed nor pending. One condition for [`latest_live_version`] and
+/// [`get_secret_version`], so they cannot disagree.
+const LIVE: &str = "deleted_at IS NULL AND destroyed = false AND status <> 'pending'";
+
 /// Highest version of a secret that is neither soft-deleted, destroyed nor
 /// pending. Returns 0 when no live version remains.
 ///
@@ -174,14 +179,11 @@ pub async fn latest_live_version(
     conn: &mut PgConnection,
     secret_id: &wslvault_core::SecretId,
 ) -> Result<u32, VaultError> {
-    let row = sqlx::query(
+    let row = sqlx::query(&format!(
         "SELECT COALESCE(MAX(version), 0) AS version
          FROM shared.secret_versions
-         WHERE secret_id = $1
-           AND deleted_at IS NULL
-           AND destroyed = false
-           AND status <> 'pending'",
-    )
+         WHERE secret_id = $1 AND {LIVE}"
+    ))
     .bind(secret_id.0)
     .fetch_one(&mut *conn)
     .await
@@ -215,35 +217,42 @@ pub fn check_readable(
     Ok(())
 }
 
-/// Retrieve a specific version of a secret, if it may be read: see
-/// [`check_readable`].
+/// Retrieve a version of the secret at `path`, if it may be read: see
+/// [`check_readable`]. `None` is the latest live version (see
+/// [`latest_live_version`]), chosen and fetched in one statement: chosen
+/// first and fetched second, a delete committed between the two made a read
+/// fail while an older version was live.
 pub async fn get_secret_version(
     conn: &mut PgConnection,
     secret_id: &wslvault_core::SecretId,
-    version: u32,
+    path: &str,
+    version: Option<u32>,
 ) -> Result<SecretVersion, VaultError> {
-    let row = sqlx::query(
+    let row = sqlx::query(&format!(
         "SELECT version, ciphertext, dek_id, custom_metadata, created_at, deleted_at, destroyed,
                 COALESCE(status, 'active') AS status,
                 created_by, deprecated_at, revoked_at
          FROM shared.secret_versions
-         WHERE secret_id = $1 AND version = $2",
-    )
+         WHERE secret_id = $1 AND CASE WHEN $2::int IS NULL THEN {LIVE} ELSE version = $2 END
+         ORDER BY version DESC
+         LIMIT 1"
+    ))
     .bind(secret_id.0)
-    .bind(version as i32)
+    .bind(version.map(|v| v as i32))
     .fetch_optional(&mut *conn)
     .await
     .map_err(|e| VaultError::Database {
         reason: e.to_string(),
     })?
     .ok_or_else(|| VaultError::SecretNotFound {
-        path: String::new(),
-        version: Some(version),
+        path: path.to_string(),
+        version,
     })?;
 
+    let version = row.get::<i32, _>("version") as u32;
     let destroyed: bool = row.get("destroyed");
     let deleted_at = row.get("deleted_at");
-    check_readable("", version, deleted_at, destroyed)?;
+    check_readable(path, version, deleted_at, destroyed)?;
 
     let custom_metadata: serde_json::Value = row.get("custom_metadata");
     let custom_map: HashMap<String, String> =
@@ -255,7 +264,7 @@ pub async fn get_secret_version(
         .unwrap_or_default();
 
     Ok(SecretVersion {
-        version: row.get::<i32, _>("version") as u32,
+        version,
         ciphertext: row.get("ciphertext"),
         dek_id: row.get("dek_id"),
         custom_metadata: custom_map,
@@ -1145,11 +1154,9 @@ mod tests {
             let meta = get_secret_metadata(scope.conn(), tid, "app/rotated")
                 .await
                 .unwrap();
-            let v = match version {
-                Some(v) => v,
-                None => latest_live_version(scope.conn(), &meta.id).await.unwrap(),
-            };
-            let sv = get_secret_version(scope.conn(), &meta.id, v).await.unwrap();
+            let sv = get_secret_version(scope.conn(), &meta.id, "app/rotated", version)
+                .await
+                .unwrap();
             scope.commit().await.unwrap();
             (sv.version, sv.ciphertext)
         }
