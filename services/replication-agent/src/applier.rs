@@ -1060,21 +1060,29 @@ async fn apply_api_key_mfa(
     // region. A field the peer does not send (it predates 055) is NULL, which
     // changes nothing here. In SQL, not serde: a lock set by hand is
     // 'infinity', which Postgres reads and chrono does not.
+    //
+    // Failures or a lock here with no time predate 055 and were missed by its
+    // backfill: dated now, as the backfill dates them. Taking the peer's older
+    // time instead would let its next event, even a re-delivery, lift the lock.
     sqlx::query(
         r#"
         UPDATE shared.mfa_totp t SET
             last_used_step  = GREATEST(t.last_used_step, p.last_used_step),
             failed_attempts = GREATEST(
-                CASE WHEN t.last_failed_at <= p.cleared_at THEN 0 ELSE t.failed_attempts END,
+                CASE WHEN h.failed_at <= p.cleared_at THEN 0 ELSE t.failed_attempts END,
                 CASE WHEN p.last_failed_at <= t.cleared_at THEN 0 ELSE p.failed_attempts END),
             locked_until    = GREATEST(
-                CASE WHEN t.last_failed_at <= p.cleared_at THEN NULL ELSE t.locked_until END,
+                CASE WHEN h.failed_at <= p.cleared_at THEN NULL ELSE t.locked_until END,
                 CASE WHEN p.last_failed_at <= t.cleared_at THEN NULL ELSE p.locked_until END),
-            last_failed_at  = GREATEST(t.last_failed_at, p.last_failed_at),
+            last_failed_at  = GREATEST(h.failed_at, p.last_failed_at),
             cleared_at      = GREATEST(t.cleared_at, p.cleared_at)
         FROM jsonb_to_record($2::jsonb) AS p(
             last_used_step bigint, failed_attempts integer, locked_until timestamptz,
-            last_failed_at timestamptz, cleared_at timestamptz)
+            last_failed_at timestamptz, cleared_at timestamptz),
+            (SELECT COALESCE(last_failed_at,
+                             CASE WHEN failed_attempts > 0 OR locked_until IS NOT NULL
+                                  THEN clock_timestamp() END) AS failed_at
+               FROM shared.mfa_totp WHERE api_key_id = $1::uuid) AS h
         WHERE t.api_key_id = $1::uuid
         "#,
     )
@@ -3671,6 +3679,93 @@ mod mfa_state_tests {
             cleared: None,
         };
         set_state(&pool, key, undated).await;
+        lock_survives_older_correct_code(&pool, tenant, key).await;
+    }
+
+    /// The same, for a row no trigger has seen since: one from before 055
+    /// that its backfill missed. The applier dates it now, so a peer's correct
+    /// code from before now can't lift its lock, and one from after can.
+    #[tokio::test]
+    async fn a_lock_the_backfill_missed_survives_a_peers_older_correct_code() {
+        let Some(pool) = pool().await else {
+            return;
+        };
+        let Some((tenant, key)) = missed_by_the_backfill(&pool).await else {
+            return;
+        };
+        lock_survives_older_correct_code(&pool, tenant, key).await;
+
+        let Some((tenant, key)) = missed_by_the_backfill(&pool).await else {
+            return;
+        };
+        let right_since = State {
+            cleared: Some(10.0),
+            ..CLEAR
+        };
+        apply(
+            &pool,
+            upsert(tenant, key, peer_mfa("dek:w", 0.0, Some(right_since))),
+        )
+        .await
+        .unwrap();
+        let cleared = state(&pool, key).await;
+        remove(&pool, tenant).await;
+        assert_eq!((cleared.failed, cleared.locked), (0, None), "{cleared:?}");
+    }
+
+    /// A key whose lock (6 failures, until 5000) has no time, written past
+    /// 055's trigger as before 055. None unless this is the table's owner,
+    /// the only role that can disable the trigger.
+    async fn missed_by_the_backfill(pool: &DbPool) -> Option<(uuid::Uuid, uuid::Uuid)> {
+        let (tenant, key) = enrolled(pool, "dek:w", Some(0.0)).await;
+        let mut setup = pool.begin_cross_tenant("test setup").await.unwrap();
+        let disable = "ALTER TABLE shared.mfa_totp DISABLE TRIGGER trg_mfa_totp_touch";
+        if let Err(e) = sqlx::query(disable).execute(setup.conn()).await {
+            let denied = e
+                .as_database_error()
+                .is_some_and(|d| d.code().as_deref() == Some("42501"));
+            assert!(denied, "{e}");
+            eprintln!("skipped: not the owner of shared.mfa_totp");
+            setup.rollback().await.unwrap();
+            remove(pool, tenant).await;
+            return None;
+        }
+        sqlx::query("SET LOCAL app.replication_agent = 'true'")
+            .execute(setup.conn())
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE shared.mfa_totp
+                SET last_used_step = 100, failed_attempts = 6,
+                    locked_until = to_timestamp($2 + 5000)
+              WHERE api_key_id = $1",
+        )
+        .bind(key)
+        .bind(BASE)
+        .execute(setup.conn())
+        .await
+        .unwrap();
+        // The deferred emit trigger runs now (a no-op under the flag): a
+        // table with trigger events pending can't be altered.
+        for sql in [
+            "SET CONSTRAINTS ALL IMMEDIATE",
+            "ALTER TABLE shared.mfa_totp ENABLE TRIGGER trg_mfa_totp_touch",
+        ] {
+            sqlx::query(sql).execute(setup.conn()).await.unwrap();
+        }
+        setup.commit().await.unwrap();
+        let missed = state(pool, key).await;
+        if missed.failed_at.is_some() {
+            remove(pool, tenant).await;
+            panic!("the row was dated on the way in: {missed:?}");
+        }
+        Some((tenant, key))
+    }
+
+    /// A peer's wrong code then correct one, both from before the clock,
+    /// delivered twice to `key`, whose lock (6 failures, until 5000) survives
+    /// each delivery, dated after the peer's code. Removes `tenant`.
+    async fn lock_survives_older_correct_code(pool: &DbPool, tenant: uuid::Uuid, key: uuid::Uuid) {
         let typo_then_right = State {
             step: 50,
             failed: 0,
@@ -3681,14 +3776,14 @@ mod mfa_state_tests {
         let mut after = Vec::new();
         for _ in 0..2 {
             apply(
-                &pool,
+                pool,
                 upsert(tenant, key, peer_mfa("dek:w", 0.0, Some(typo_then_right))),
             )
             .await
             .unwrap();
-            after.push(state(&pool, key).await);
+            after.push(state(pool, key).await);
         }
-        remove(&pool, tenant).await;
+        remove(pool, tenant).await;
 
         for s in after {
             assert_eq!(
@@ -3706,8 +3801,9 @@ mod mfa_state_tests {
     /// Through the triggers, as identity-service and an operator write: a
     /// lock set by hand alone is stamped and announced; a correct code is
     /// stamped after the last failure, even one dated ahead of the clock; and
-    /// a copy of the count without its times (carry_enrolment on a pod from
-    /// before 055) is dated when it is written.
+    /// a count without its time is dated when it is written: a copy
+    /// (carry_enrolment on a pod from before 055), or one written after a
+    /// correct code dated ahead of the clock, which it is dated after.
     #[tokio::test]
     async fn the_times_are_stamped_through_the_triggers() {
         let Some(pool) = pool().await else {
@@ -3745,6 +3841,16 @@ mod mfa_state_tests {
             .unwrap();
         scope.commit().await.unwrap();
         let cleared = state(&pool, key).await;
+
+        // A count with no time, after a correct code dated ahead of the
+        // clock: as a hand edit, or a peer's row its backfill missed, leaves it.
+        let no_time = State {
+            failed: 1,
+            cleared: Some(10.0),
+            ..CLEAR
+        };
+        set_state(&pool, key, no_time).await;
+        let undated = state(&pool, key).await;
 
         // The rotation of a pod from before 055: main's carry_enrolment.
         set_state(&pool, key, by_hand).await;
@@ -3796,6 +3902,10 @@ mod mfa_state_tests {
         assert!(
             carried.failed_at.is_some(),
             "a copy without its times is dated: {carried:?}"
+        );
+        assert!(
+            undated.failed_at > undated.cleared,
+            "a count without its time is dated after the last clear: {undated:?}"
         );
     }
 
