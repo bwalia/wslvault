@@ -51,6 +51,12 @@ export default function DocsLayout({ children }: { children: React.ReactNode }) 
           </nav>
           <div className="foot-meta">
             <div className="foot-note">© {new Date().getFullYear()} WSLVault · Open source</div>
+            <div className="foot-note">
+              Sponsored by{" "}
+              <a className="foot-sponsor" href="https://www.workstation.co.uk/en" rel="sponsored noopener">
+                workstation.co.uk
+              </a>
+            </div>
             <a
               className="foot-version"
               href={SITE_SHA ? `${GITHUB}/commit/${SITE_SHA}` : `${GITHUB}/tree/main`}
