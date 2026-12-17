@@ -109,11 +109,12 @@ locally until it is re-enabled.
 
 INT (`environments/int.values.yaml`, namespace `wslvault-int`) is where a
 release is meant to run before either production region. It is **not** Ring
-Promoter's `int` ring: seeding that ring deploys production region-a. INT will
-be served at https://int-vault.workstation.co.uk once its edge proxy route and
-DNS record exist; neither does yet. It is a single region with its own PostgreSQL, its own
-keys and no peers: nothing replicates between INT and production, and INT's
-keys cannot decrypt production data. That is why it lives outside `regions/`:
+Promoter's `int` ring: seeding that ring deploys production region-a. INT is
+served at https://int-vault.workstation.co.uk. Its DNS record and edge vhost
+come from `.github/wslproxy/data/`, applied by `.github/workflows/edge.yml`.
+It is a single region with its own PostgreSQL, its own keys and no peers:
+nothing replicates between INT and production, and INT's keys cannot decrypt
+production data. That is why it lives outside `regions/`:
 the roster, shared-Secret and image checks apply to the production mesh only.
 Every check on rendered manifests covers it.
 

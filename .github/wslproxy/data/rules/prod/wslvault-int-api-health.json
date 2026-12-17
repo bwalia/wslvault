@@ -1,0 +1,39 @@
+{
+  "id": "wslvault-int-api-health",
+  "name": "wslvault-int-api-health",
+  "profile_id": "prod",
+  "priority": 10,
+  "version": 1,
+  "rules_tags": [
+    "wslvault",
+    "int"
+  ],
+  "match": {
+    "rules": {
+      "path": "/health",
+      "path_key": "starts_with",
+      "jwt_token_validation": "equals"
+    },
+    "response": {
+      "code": 305,
+      "allow": false,
+      "auto_redirect_https": false,
+      "is_consul": false,
+      "strip_path": false,
+      "redirect_uri": "${ORIGIN_INT}",
+      "routing": {
+        "mode": "least_conn"
+      },
+      "backends": [
+        {
+          "address": "${ORIGIN_INT}",
+          "weight": 100,
+          "label": "wslvault INT (ns wslvault-int) via vps003 traefik-edge :80"
+        }
+      ]
+    }
+  },
+  "servers": [
+    "host:int-vault.workstation.co.uk"
+  ]
+}

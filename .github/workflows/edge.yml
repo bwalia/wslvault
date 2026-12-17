@@ -1,0 +1,167 @@
+name: Edge (DNS and WSL Proxy)
+
+# Public hosts are declared once, as WSL Proxy vhosts under
+# .github/wslproxy/data/servers/prod/. Each vhost gives its name, its CNAME
+# target (dns_cname_target) and the rules that route it (rules/prod/). This
+# workflow makes Cloudflare and the edges match those files:
+#
+#   1. dns       a DNS-only CNAME <server_name> -> <dns_cname_target>
+#                (scripts/edge-dns.sh: creates it if missing, corrects it if
+#                it differs, and refuses a name holding any other record type)
+#   2. wslproxy  on each edge, every rule and vhost whose live copy differs
+#                from Git in any field Git sets is imported, then every record
+#                is read back and compared again. The import answers 200 even
+#                for a record it did not save, so only the read-back counts.
+#
+# It runs when these files change, before every Ring Promoter deploy (ci.yml),
+# and by hand. A dry run reports what differs and changes nothing. Only main
+# may change anything.
+#
+# GATEWAYS are the edges serving traffic: a failure there fails the run.
+# STANDBY_GATEWAYS keep the same config for a failover of edge.pop0.uk: a
+# failure there is a warning, so a standby outage does not block a deploy.
+#
+# Origins stay out of this public repository. A rule names ${ORIGIN_INT}, and
+# the import fills it from the WSLPROXY_ORIGIN_INT secret.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/wslproxy/**
+      - .github/workflows/edge.yml
+      - scripts/edge-dns.sh
+  workflow_call:
+    secrets:
+      CLOUDFLARE_API_TOKEN: {required: true}
+      WSLPROXY_ADMIN_EMAIL: {required: true}
+      WSLPROXY_ADMIN_PASSWORD: {required: true}
+      WSLPROXY_ORIGIN_INT: {required: true}
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Report what differs from Git, and change nothing
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: edge
+  cancel-in-progress: false
+
+env:
+  DATA: .github/wslproxy/data
+  GATEWAYS: https://lon1.pop0.uk
+  STANDBY_GATEWAYS: https://lon2.pop0.uk
+  DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || false }}
+
+jobs:
+  dns:
+    name: Cloudflare CNAMEs
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Ensure each vhost's CNAME
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: |
+          set -euo pipefail
+          args=()
+          if [ "$DRY_RUN" = true ]; then
+            args=(--dry-run)
+          elif [ "$GITHUB_REF" != refs/heads/main ]; then
+            echo "::error::only main may change DNS; use a dry run on $GITHUB_REF"; exit 1
+          fi
+          for f in "$DATA"/servers/prod/*.json; do
+            [ "$(jq -r .dns_record_type "$f")" = CNAME ] ||
+              { echo "::error::$f: dns_record_type must be CNAME"; exit 1; }
+            # -e: a missing field fails here instead of reading as "null".
+            name=$(jq -er .server_name "$f")
+            target=$(jq -er .dns_cname_target "$f")
+            ./scripts/edge-dns.sh "$name" "$target" "${args[@]}"
+          done
+
+  wslproxy:
+    name: WSL Proxy vhosts
+    needs: dns
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Bring every edge in step with Git
+        env:
+          EMAIL: ${{ secrets.WSLPROXY_ADMIN_EMAIL }}
+          PW: ${{ secrets.WSLPROXY_ADMIN_PASSWORD }}
+          ORIGIN_INT: ${{ secrets.WSLPROXY_ORIGIN_INT }}
+        run: |
+          set -euo pipefail
+          if [ "$DRY_RUN" != true ] && [ "$GITHUB_REF" != refs/heads/main ]; then
+            echo "::error::only main may change the edges; use a dry run on $GITHUB_REF"; exit 1
+          fi
+          for v in EMAIL PW ORIGIN_INT; do
+            [ -n "${!v}" ] || { echo "::error::the secret behind $v is not set"; exit 1; }
+          done
+          fill() {
+            jq -s 'walk(if type == "string" then gsub("\\$\\{ORIGIN_INT\\}"; env.ORIGIN_INT) else . end)' "$@"
+          }
+          rules=$(fill "$DATA"/rules/prod/*.json)
+          # config_status=true makes the edge write the vhost and serve it.
+          servers=$(fill "$DATA"/servers/prod/*.json | jq 'map(.config_status = true)')
+          if grep -q 'ORIGIN_[A-Z0-9_]*}' <<<"$rules$servers"; then
+            echo "::error::a placeholder has no value"; exit 1
+          fi
+
+          # stale <gateway> <token> <dataType> <records>: print the id of each
+          # record whose live copy differs from Git in any field Git sets. A
+          # record the edge does not hold reads as {} and so differs.
+          stale() {
+            local id rec live
+            for id in $(jq -r '.[].id' <<<"$4"); do
+              rec=$(jq -c --arg id "$id" '.[] | select(.id == $id)' <<<"$4")
+              live=$(curl -sS --fail --max-time 30 -A 'Mozilla/5.0' -H "Authorization: Bearer $2" \
+                -H 'x-platform: react-admin' "$1/api/$3/$id?_format=json&profile_id=prod" |
+                jq -c '.data // .') || live='{}'
+              printf '%s\n%s\n' "$rec" "$live" |
+                jq -es '.[0] as $git | .[1] as $live | $git | to_entries | all(.value == $live[.key])' \
+                >/dev/null || echo "$3/$id"
+            done
+          }
+
+          # push <gateway>: import what differs, then check the edge again. It
+          # runs in an `||` list, where set -e does not apply, so every step
+          # checks its own status.
+          push() {
+            local gw=$1 token diff dt arr code
+            token=$(jq -n '{email: env.EMAIL, password: env.PW}' |
+              curl -sS --max-time 30 -A 'Mozilla/5.0' -X POST "$gw/api/user/login" \
+                -H 'Content-Type: application/json' --data-binary @- |
+              jq -r '.data.accessToken // empty') || true
+            [ -n "$token" ] || { echo "$gw: login failed"; return 1; }
+            echo "::add-mask::$token"
+            diff=$(stale "$gw" "$token" rules "$rules"; stale "$gw" "$token" servers "$servers")
+            if [ -z "$diff" ]; then echo "$gw: in step with Git"; return 0; fi
+            echo "$gw: differs from Git: $(tr '\n' ' ' <<<"$diff")"
+            [ "$DRY_RUN" != true ] || return 0
+            # Rules first, so the vhosts' rule ids resolve. "servers" is plural:
+            # it is the directory the edge reads vhosts from.
+            for dt in rules servers; do
+              if [ "$dt" = rules ]; then arr=$rules; else arr=$servers; fi
+              code=$(jq -c --arg t "$dt" '{data: ., dataType: $t}' <<<"$arr" |
+                curl -sS -o /dev/null -w '%{http_code}' --max-time 60 -A 'Mozilla/5.0' \
+                  -H "Authorization: Bearer $token" -H 'x-platform: react-admin' \
+                  -H 'Content-Type: application/json' \
+                  -X POST "$gw/api/projects/import?_format=json" --data-binary @-) || return 1
+              [ "$code" = 200 ] || { echo "$gw: the import of $dt answered $code"; return 1; }
+            done
+            diff=$(stale "$gw" "$token" rules "$rules"; stale "$gw" "$token" servers "$servers")
+            [ -z "$diff" ] || { echo "$gw: still differs after the import: $(tr '\n' ' ' <<<"$diff")"; return 1; }
+            echo "$gw: now in step with Git"
+          }
+
+          for gw in $GATEWAYS; do
+            push "$gw" || { echo "::error::$gw is not in step with Git"; exit 1; }
+          done
+          for gw in $STANDBY_GATEWAYS; do
+            push "$gw" || echo "::warning::standby $gw is not in step with Git; re-run this workflow once it is back"
+          done
