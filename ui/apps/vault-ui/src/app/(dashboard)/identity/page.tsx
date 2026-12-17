@@ -163,34 +163,37 @@ export default function IdentityPage() {
   // 401, which signs out and unmounts this page, and the new key with it. So
   // hold the session (no SWR fetch, see `sessionHold`) from before the request
   // until the reveal closes, and don't refresh the list with the dead token.
+  // The hold is taken and, on failure, released inside the action, so a
+  // double-click that `run` ignores touches it not at all.
   const onRotate = useCallback(() => {
     if (!rotateTarget) return
     const own = rotateTarget.id === principalId
-    if (own) sessionHold.active = true
-    void rotate
-      .run(
-        async () => {
+    void rotate.run(
+      async () => {
+        if (own) sessionHold.active = true
+        try {
           const res = requireKeyResponse(
             await vaultMutate(api.identity.rotateApiKey(rotateTarget.id), 'POST', {}),
           )
           if (!own) await swrMutate(APIKEYS_KEY)
           return res
+        } catch (err) {
+          if (own) sessionHold.active = false
+          throw err
+        }
+      },
+      {
+        fallback: 'Failed to rotate API key',
+        onSuccess: res => {
+          // Reveal the new key BEFORE dismissing the modal. If this ordering is
+          // ever reversed and the reveal throws, the only copy of the new key
+          // is gone and the old one is already dead server-side.
+          setRotatedKeyValue(res.key)
+          setRotatedOwnKey(own)
+          setRotateTarget(null)
         },
-        {
-          fallback: 'Failed to rotate API key',
-          onSuccess: res => {
-            // Reveal the new key BEFORE dismissing the modal. If this ordering is
-            // ever reversed and the reveal throws, the only copy of the new key
-            // is gone and the old one is already dead server-side.
-            setRotatedKeyValue(res.key)
-            setRotatedOwnKey(own)
-            setRotateTarget(null)
-          },
-        },
-      )
-      .then(ok => {
-        if (!ok && own) sessionHold.active = false
-      })
+      },
+    )
   }, [rotate, rotateTarget, vaultMutate, principalId])
 
   const closeRotated = useCallback(() => {

@@ -359,16 +359,22 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   // Log out the moment the token expires rather than waiting for the next
   // request to 401. Otherwise the UI keeps rendering as if authenticated and
   // every action fails with a confusing message.
+  //
+  // Not while the session is held (`sessionHold`): signing out unmounts the
+  // page holding it, and with it the new key it is showing. The expiry is
+  // checked again every second until the hold is released, so a session that
+  // expired meanwhile still ends, whoever released it and however.
   useEffect(() => {
     if (!state.expiresAt) return
-    const ms = state.expiresAt - Date.now()
-    if (ms <= 0) {
-      logout()
-      return
+    let timer: ReturnType<typeof setTimeout>
+    const expire = () => {
+      if (sessionHold.active) timer = setTimeout(expire, 1000)
+      else logout()
     }
     // setTimeout clamps above ~24.8 days; vault tokens are hours, but guard
     // anyway so a bogus expiry can't fire immediately.
-    const timer = setTimeout(logout, Math.min(ms, 2_147_483_647))
+    const ms = state.expiresAt - Date.now()
+    timer = setTimeout(expire, Math.min(Math.max(ms, 0), 2_147_483_647))
     return () => clearTimeout(timer)
   }, [state.expiresAt, logout])
 
