@@ -283,7 +283,8 @@ pub struct KubernetesRoleConfig {
     /// JWKS mode checks `aud`, so a token minted for the API server — or for
     /// any other consumer — is not accepted here.
     ///
-    /// Required in JWKS mode: a role without it refuses every login there.
+    /// Required in JWKS mode: a role without it, or with an empty one, refuses
+    /// every login there.
     /// TokenReview mode may leave it unset; the API server then checks the
     /// token against its own audiences, so any token valid for the API server
     /// (such as a pod's default mounted token) is accepted.
@@ -396,7 +397,11 @@ impl KubernetesManager {
             // Refused at login (see `authenticate`); said at startup too, so a
             // deploy shows it before the first login does. The other roles
             // keep working.
-            for (name, _) in config.roles.iter().filter(|(_, r)| r.audience.is_none()) {
+            for (name, _) in config
+                .roles
+                .iter()
+                .filter(|(_, r)| r.audience.as_deref().is_none_or(str::is_empty))
+            {
                 error!(role = %name, "{}", KubernetesError::MissingAudience(name.clone()));
             }
         }
@@ -473,6 +478,7 @@ impl KubernetesManager {
                 let audience = role
                     .audience
                     .as_deref()
+                    .filter(|a| !a.is_empty())
                     .ok_or_else(|| KubernetesError::MissingAudience(role_name.to_string()))?;
                 self.validate_via_jwks(sa_jwt, audience).await?
             }
@@ -1678,19 +1684,21 @@ mod tests {
         (KubernetesManager::new(config).unwrap(), mint)
     }
 
-    /// JWKS mode: the token must carry `aud` and `iss`, and `aud` must hold
-    /// the role's audience, so a token the cluster minted for another service
-    /// cannot be replayed here. A role without an audience loads, without
-    /// taking the other roles down, and refuses every login with an error
-    /// telling the operator to set it.
+    /// JWKS mode: the token must carry `exp`, `iss` and `aud`, its `iss` must
+    /// be the issuer and its `aud` must hold the role's audience, so a token
+    /// the cluster minted for another service cannot be replayed here. A role
+    /// without an audience, or with an empty one, loads without taking the
+    /// other roles down, and refuses every login with an error telling the
+    /// operator to set it.
     #[tokio::test]
     async fn jwks_login_requires_the_role_audience() {
         use serde_json::json;
 
         let roles = format!(
-            r#"{{"pinned":{},"bare":{}}}"#,
+            r#"{{"pinned":{},"bare":{},"empty":{}}}"#,
             role_json(GOOD_TENANT, r#","audience":"wslvault""#),
             role_json(GOOD_TENANT, ""),
+            role_json(GOOD_TENANT, r#","audience":"""#),
         );
         let (mgr, mint) = jwks_manager(&roles).await;
 
@@ -1707,6 +1715,9 @@ mod tests {
             json!({ "aud": "another-service" }),
             json!({ "aud": null }),
             json!({ "iss": null }),
+            json!({ "aud": 123 }),
+            json!({ "iss": "https://other" }),
+            json!({ "exp": null }),
         ] {
             let err = mgr
                 .authenticate(&mint(overrides.clone()), "pinned")
@@ -1718,11 +1729,13 @@ mod tests {
             );
         }
 
-        for overrides in [json!({ "aud": ["another-service"] }), json!({})] {
-            let err = mgr
-                .authenticate(&mint(overrides), "bare")
-                .await
-                .unwrap_err();
+        for (role, overrides) in [
+            ("bare", json!({ "aud": ["another-service"] })),
+            ("bare", json!({})),
+            ("empty", json!({ "aud": [""] })),
+            ("empty", json!({})),
+        ] {
+            let err = mgr.authenticate(&mint(overrides), role).await.unwrap_err();
             assert!(matches!(err, KubernetesError::MissingAudience(_)), "{err}");
             assert!(err.to_string().contains("set `audience`"), "{err}");
         }
