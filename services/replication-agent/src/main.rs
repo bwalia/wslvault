@@ -81,7 +81,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
 
     // Prune the outbox peers have read (056).
-    tokio::spawn(producer::run_pruner(pool.clone(), Arc::clone(&elector)));
+    let peers = agent_config
+        .peer_endpoints
+        .iter()
+        .map(|p| p.region_id.clone())
+        .collect();
+    tokio::spawn(producer::run_pruner(
+        pool.clone(),
+        Arc::clone(&elector),
+        peers,
+    ));
 
     // Serve the HTTP replication API + health probes + metrics.
     let http_addr = agent_config

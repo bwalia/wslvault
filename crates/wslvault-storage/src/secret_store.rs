@@ -1405,5 +1405,24 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(count(events[0]).await.unwrap(), 0);
+
+        // A version_id that is not a UUID maps nothing, and never fails the
+        // write that emits it.
+        for bad in [
+            serde_json::json!(null),
+            serde_json::json!("not-a-uuid"),
+            serde_json::json!(5),
+        ] {
+            let id: Uuid = sqlx::query_scalar(
+                "INSERT INTO system.replication_events (event_type, source_region, payload)
+                 VALUES ('secret_upsert', 'here', jsonb_build_object('version_id', $1::jsonb))
+                 RETURNING id",
+            )
+            .bind(&bad)
+            .fetch_one(pool.inner())
+            .await
+            .unwrap_or_else(|e| panic!("version_id {bad} failed the write: {e}"));
+            assert_eq!(count(id).await.unwrap(), 0);
+        }
     }
 }

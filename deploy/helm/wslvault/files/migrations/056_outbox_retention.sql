@@ -16,12 +16,21 @@
 --     agent's leader deletes events older than 14 days that every peer whose
 --     position moved in the last 14 days has read, oldest first, in small
 --     batches, along idx_replication_events_cursor. A peer that has not moved
---     for 14 days (gone, halted, or stuck) no longer holds them back.
---   - The newest event pruned stays as a stub, its payload {"pruned": true},
---     at the head of the outbox. It is never served. A peer that last read it
+--     for 14 days (gone, halted, or stuck) no longer holds them back. Each
+--     configured peer gets a row as having read nothing, so one that has not
+--     asked since the upgrade holds everything back for its first 14 days.
+--   - system.replication_pruned holds the position the outbox has been
+--     pruned up to: the newest event pruned. A peer that last read that event
 --     is served what follows; one that last read an earlier event, or asks by
 --     offset, is refused with 409, which halts it, rather than served past a
---     gap.
+--     gap. The event itself stays as a stub, its payload {"pruned": true},
+--     which is never served; an agent from before 056 that serves it anyway
+--     halts the agent it serves (consumer.rs).
+--
+--   NEVER rebaseline this outbox after a logical restore (pg_dump) with the
+--   UPDATE system.replication_events SET txid = '1' that 044 describes: it
+--   leaves system.replication_pruned behind, and the producer then refuses
+--   every peer. Run SELECT system.rebaseline_outbox(); instead.
 --   - system.replication_event_versions maps a version's id to the
 --     secret_upsert events that carry its value: the version_id they name.
 --     A trigger on the outbox fills it; an event's rows go when it is pruned.
@@ -53,6 +62,31 @@ CREATE TABLE IF NOT EXISTS system.replication_peer_reads (
     seq         bigint      NOT NULL,
     moved_at    timestamptz NOT NULL DEFAULT now()
 );
+
+-- One row once the outbox has been pruned: the newest event pruned.
+CREATE TABLE IF NOT EXISTS system.replication_pruned (
+    id        int         PRIMARY KEY DEFAULT 1 CHECK (id = 1),
+    txid      xid8        NOT NULL,
+    seq       bigint      NOT NULL,
+    event_id  uuid        NOT NULL,
+    pruned_at timestamptz NOT NULL DEFAULT now()
+);
+
+-- After a logical restore: the restored events keep the old cluster's
+-- transaction ids. Put them below every transaction id here, in the order
+-- they were written (seq is one sequence), with the stub, and the position
+-- pruned up to, below them all. Peers' positions here go: they name the old
+-- cluster's.
+CREATE OR REPLACE FUNCTION system.rebaseline_outbox()
+RETURNS void
+LANGUAGE sql
+AS $$
+    UPDATE system.replication_events
+    SET txid = '1',
+        seq = CASE WHEN id = (SELECT event_id FROM system.replication_pruned) THEN 0 ELSE seq END;
+    UPDATE system.replication_pruned SET txid = '1', seq = 0;
+    DELETE FROM system.replication_peer_reads;
+$$;
 
 -- Rewrite the outbox events that carry a version's value once that value is
 -- destroyed.
@@ -102,7 +136,10 @@ DROP TRIGGER IF EXISTS replication_events_map_version ON system.replication_even
 CREATE TRIGGER replication_events_map_version
     AFTER INSERT ON system.replication_events
     FOR EACH ROW
-    WHEN (NEW.event_type = 'secret_upsert' AND NEW.payload ? 'version_id')
+    -- Only a version_id that casts: a trigger must never fail a user's write.
+    WHEN (NEW.event_type = 'secret_upsert'
+          AND (NEW.payload->>'version_id')
+              ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$')
     EXECUTE FUNCTION system.map_event_version();
 
 DO $$
@@ -112,6 +149,7 @@ BEGIN
         RETURN;
     END IF;
     GRANT SELECT, INSERT, UPDATE, DELETE
-        ON system.replication_peer_reads, system.replication_event_versions
+        ON system.replication_peer_reads, system.replication_pruned,
+           system.replication_event_versions
         TO wslvault_app;
 END $$;

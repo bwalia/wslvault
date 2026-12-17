@@ -250,6 +250,12 @@ the data stays on the old node. Dump and restore before switching: replaying
 region A's outbox does not rebuild region B. It holds only A's own writes, and
 only those of the last 14 days (056).
 
+After restoring a dump, run `SELECT system.rebaseline_outbox();` on the
+restored database before its replication-agent serves peers. **Never** use the
+older `UPDATE system.replication_events SET txid = '1'`: it leaves the position
+the outbox was pruned up to (`system.replication_pruned`) behind, and every
+peer is refused.
+
 ### 5.1 DNS
 
 Point the per-region hostnames at each region's node, and keep the shared alias

@@ -91,9 +91,8 @@ pub async fn get_events_handler(
         .map_err(|e| internal("check the outbox's transaction ids", e))?;
     if foreign {
         let msg = "this outbox holds transaction ids from another cluster (a logical \
-                   restore?): run UPDATE system.replication_events SET txid = '1', seq = \
-                   CASE WHEN payload ? 'pruned' THEN 0 ELSE seq END; and DELETE FROM \
-                   system.replication_peer_reads; on it"
+                   restore?): run SELECT system.rebaseline_outbox(); on it, never the older \
+                   UPDATE system.replication_events SET txid = '1'"
             .to_string();
         error!(peer = region, "{msg}");
         return Err((StatusCode::SERVICE_UNAVAILABLE, msg));
@@ -176,7 +175,9 @@ pub async fn get_events_handler(
         error!(peer = region, "{msg}");
         return Err((StatusCode::CONFLICT, msg));
     }
-    if let Some(after) = after {
+    // Only a position verified above: that of an event this outbox holds, or
+    // of the stub.
+    if let (Some(after), Some(_)) = (after, q.after_event_id) {
         record_read(&mut conn, region, after)
             .await
             .map_err(|e| internal("record the peer's position", e))?;
@@ -244,11 +245,13 @@ pub async fn get_events_handler(
 
 /// Events carrying transaction ids this cluster has not reached came from
 /// another one: a logical restore (pg_dump) that was not rebaselined. They
-/// would be held back, and newer events served ahead of them.
+/// would be held back, and newer events served ahead of them. So would the
+/// position the outbox was pruned up to, after a rebaseline that missed it.
 async fn foreign_txids<'e>(db: impl sqlx::PgExecutor<'e>) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT COALESCE(max(txid) >= pg_snapshot_xmax(pg_current_snapshot()), false)
-         FROM system.replication_events",
+         FROM (SELECT max(txid) AS txid FROM system.replication_events
+               UNION ALL SELECT txid FROM system.replication_pruned) t",
     )
     .fetch_one(db)
     .await
@@ -262,14 +265,15 @@ async fn refusal(
     id: Option<uuid::Uuid>,
 ) -> Result<Option<String>, sqlx::Error> {
     // The events before the stub were pruned. A peer that had not read up to
-    // it would be served past them.
+    // it would be served past them. One at the stub is checked below: the
+    // stub stays in the outbox.
     if let Some((txid, seq, stub)) = pruned_to(&mut *conn).await? {
         if after.is_none_or(|at| at < (txid, seq)) {
             return Ok(Some(format!(
                 "this outbox no longer holds the events after this peer's position: it keeps \
                  {RETENTION_DAYS} days of the events every peer has read, and has pruned up to \
                  ({txid}, {seq}). To resume from there, losing what was pruned, set cursor_txid \
-                 = {txid}, cursor_seq = {seq}, cursor_event_id = '{stub}' and halted_reason = \
+                 = '{txid}', cursor_seq = {seq}, cursor_event_id = '{stub}' and halted_reason = \
                  NULL in the peer's row of system.region_sequences; or rebuild the peer region \
                  from a copy of this database"
             )));
@@ -300,17 +304,13 @@ async fn refusal(
     Ok(None)
 }
 
-/// The position and id of the stub pruning leaves at the head of the outbox,
-/// if it has pruned.
+/// The position and id of the newest event pruned, if the outbox has been
+/// pruned. Kept in a row of its own, not read off the head of the outbox: a
+/// rebaseline can reorder what is left (system.rebaseline_outbox()).
 async fn pruned_to(conn: &mut PgConnection) -> Result<Option<(i64, i64, uuid::Uuid)>, sqlx::Error> {
-    sqlx::query_as(
-        "SELECT txid::text::bigint, seq, id
-         FROM (SELECT txid, seq, id, payload FROM system.replication_events
-               ORDER BY txid, seq LIMIT 1) head
-         WHERE payload ? 'pruned'",
-    )
-    .fetch_optional(conn)
-    .await
+    sqlx::query_as("SELECT txid::text::bigint, seq, event_id FROM system.replication_pruned")
+        .fetch_optional(conn)
+        .await
 }
 
 /// Record that `peer` has read up to `at`. When it last moved is kept while
@@ -348,15 +348,16 @@ const PRUNE_BUDGET: Duration = Duration::from_secs(180);
 
 /// Prune the outbox every 10 minutes, on the leader, and report each peer's
 /// state, on every replica. The first run waits one interval, so peers have
-/// recorded their positions with this agent.
-pub async fn run_pruner(pool: DbPool, elector: Arc<LeaderElector>) {
+/// recorded their positions with this agent. `peers`: the configured peers'
+/// region ids, which they send as `source_region`.
+pub async fn run_pruner(pool: DbPool, elector: Arc<LeaderElector>, peers: Vec<String>) {
     let mut every =
         tokio::time::interval_at(tokio::time::Instant::now() + PRUNE_EVERY, PRUNE_EVERY);
     every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         every.tick().await;
         if elector.is_leader() {
-            if let Err(e) = prune(&pool, &elector).await {
+            if let Err(e) = prune(&pool, &elector, &peers).await {
                 error!(error = %e, "could not prune the replication outbox; trying again next run");
             }
         }
@@ -368,7 +369,12 @@ pub async fn run_pruner(pool: DbPool, elector: Arc<LeaderElector>) {
 
 /// One run: batches until nothing more is due, the budget is spent or
 /// leadership is lost.
-async fn prune(pool: &DbPool, elector: &LeaderElector) -> Result<(), sqlx::Error> {
+async fn prune(
+    pool: &DbPool,
+    elector: &LeaderElector,
+    peers: &[String],
+) -> Result<(), sqlx::Error> {
+    seed_peers(&mut *pool.inner().acquire().await?, peers).await?;
     let started = std::time::Instant::now();
     let cutoff = chrono::Utc::now() - chrono::Duration::days(RETENTION_DAYS.into());
     let (mut deleted, mut batches, mut done) = (0, 0, false);
@@ -398,6 +404,34 @@ async fn prune(pool: &DbPool, elector: &LeaderElector) -> Result<(), sqlx::Error
     Ok(())
 }
 
+/// A configured peer that has not asked from a position here holds the
+/// outbox back as having read nothing, until it does, or for 14 days. Peers
+/// upgrading from an agent before 044 ask by offset, which records nothing:
+/// without this the first runs would prune what they have not read.
+async fn seed_peers(conn: &mut PgConnection, peers: &[String]) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO system.replication_peer_reads (peer_region, txid, seq)
+         SELECT unnest($1::text[]), '0', 0
+         ON CONFLICT (peer_region) DO NOTHING",
+    )
+    .bind(peers)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// The head of the outbox, up to a batch: what [`prune_batch`] may delete.
+/// ORDER BY names the table's columns: the bare names would be the bigint
+/// outputs, and the sort would not use idx_replication_events_cursor but read
+/// the whole outbox. No event can join this prefix later: those of
+/// transactions older than every one still running are all there.
+const PRUNE_HEAD: &str = "SELECT txid::text::bigint, seq, id, created_at < $3
+     FROM system.replication_events
+     WHERE txid < pg_snapshot_xmin(pg_current_snapshot())
+       AND ($1::bigint IS NULL OR (txid, seq) <= ($1::bigint::text::xid8, $2))
+     ORDER BY replication_events.txid, replication_events.seq
+     LIMIT $4";
+
 /// Delete up to a batch of the oldest events that are older than `cutoff`
 /// and that every peer whose position moved in the last RETENTION_DAYS has
 /// read, in the caller's transaction. The newest of them stays as a stub:
@@ -420,31 +454,22 @@ async fn prune_batch(
     sqlx::query("SET LOCAL lock_timeout = '5s'")
         .execute(&mut *conn)
         .await?;
+    // The least advanced peer that is still moving.
     let horizon: Option<(i64, i64)> = sqlx::query_as(
         "SELECT txid::text::bigint, seq FROM system.replication_peer_reads
          WHERE moved_at > now() - make_interval(days => $1)
-         ORDER BY txid, seq LIMIT 1",
+         ORDER BY replication_peer_reads.txid, replication_peer_reads.seq LIMIT 1",
     )
     .bind(RETENTION_DAYS)
     .fetch_optional(&mut *conn)
     .await?;
-    // The head of the outbox, along idx_replication_events_cursor. No event
-    // can join it later: those of transactions older than every one still
-    // running are all there.
-    let head: Vec<(i64, i64, uuid::Uuid, bool)> = sqlx::query_as(
-        "SELECT txid::text::bigint, seq, id, created_at < $3
-         FROM system.replication_events
-         WHERE txid < pg_snapshot_xmin(pg_current_snapshot())
-           AND ($1::bigint IS NULL OR (txid, seq) <= ($1::bigint::text::xid8, $2))
-         ORDER BY txid, seq
-         LIMIT $4",
-    )
-    .bind(horizon.map(|h| h.0))
-    .bind(horizon.map(|h| h.1))
-    .bind(cutoff)
-    .bind(PRUNE_BATCH)
-    .fetch_all(&mut *conn)
-    .await?;
+    let head: Vec<(i64, i64, uuid::Uuid, bool)> = sqlx::query_as(PRUNE_HEAD)
+        .bind(horizon.map(|h| h.0))
+        .bind(horizon.map(|h| h.1))
+        .bind(cutoff)
+        .bind(PRUNE_BATCH)
+        .fetch_all(&mut *conn)
+        .await?;
     let Some(&(txid, seq, stub, _)) = head.iter().take_while(|e| e.3).last() else {
         return Ok(0);
     };
@@ -470,6 +495,18 @@ async fn prune_batch(
         .bind(stub)
         .execute(&mut *conn)
         .await?;
+    sqlx::query(
+        "INSERT INTO system.replication_pruned (txid, seq, event_id)
+         VALUES ($1::bigint::text::xid8, $2, $3)
+         ON CONFLICT (id) DO UPDATE
+         SET txid = EXCLUDED.txid, seq = EXCLUDED.seq, event_id = EXCLUDED.event_id,
+             pruned_at = now()",
+    )
+    .bind(txid)
+    .bind(seq)
+    .bind(stub)
+    .execute(&mut *conn)
+    .await?;
     Ok(deleted)
 }
 
@@ -487,15 +524,15 @@ struct PeerState {
 
 async fn peer_states(conn: &mut PgConnection) -> Result<Vec<PeerState>, sqlx::Error> {
     let rows: Vec<(String, bool, f64, chrono::DateTime<chrono::Utc>)> = sqlx::query_as(
+        // Every event here is this region's own (the applier's writes are not
+        // announced), so the next one after a peer's position is the next it
+        // has to read.
         "SELECT r.peer_region,
-                COALESCE((SELECT (h.txid, h.seq) > (r.txid, r.seq)
-                          FROM (SELECT txid, seq, payload FROM system.replication_events
-                                ORDER BY txid, seq LIMIT 1) h
-                          WHERE h.payload ? 'pruned'), false),
+                COALESCE((SELECT (p.txid, p.seq) > (r.txid, r.seq)
+                          FROM system.replication_pruned p), false),
                 COALESCE((SELECT EXTRACT(EPOCH FROM now() - e.created_at)::float8
                           FROM system.replication_events e
                           WHERE (e.txid, e.seq) > (r.txid, r.seq)
-                            AND e.source_region <> r.peer_region
                             AND e.txid < pg_snapshot_xmin(pg_current_snapshot())
                           ORDER BY e.txid, e.seq LIMIT 1), 0),
                 r.moved_at
@@ -893,10 +930,12 @@ mod tests {
             .bind(at.1)
             .bind(days_still)
         };
-        sqlx::query("DELETE FROM system.replication_peer_reads")
-            .execute(&mut *tx)
-            .await
-            .unwrap();
+        for table in ["replication_peer_reads", "replication_pruned"] {
+            sqlx::query(&format!("DELETE FROM system.{table}"))
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+        }
         // Clear what is ahead of these events: 044's, and earlier runs'.
         sqlx::query(
             "DELETE FROM system.replication_events WHERE (txid, seq) < ($1::bigint::text::xid8, $2)",
@@ -906,9 +945,11 @@ mod tests {
         .execute(&mut *tx)
         .await
         .unwrap();
-        // A peer that has not moved for 15 days holds nothing back.
+        // A peer that has not moved for 15 days holds nothing back; of those
+        // that have, the least advanced does.
         peer("gone", pos(0), 15).execute(&mut *tx).await.unwrap();
         peer("live", pos(1), 0).execute(&mut *tx).await.unwrap();
+        peer("ahead", pos(4), 0).execute(&mut *tx).await.unwrap();
         async fn drain(tx: &mut PgConnection, cutoff: chrono::DateTime<chrono::Utc>) -> u64 {
             let mut total = 0;
             loop {
@@ -986,7 +1027,9 @@ mod tests {
                 .expect("served past a gap");
             assert!(
                 refused.contains(&format!("pruned up to ({txid}, {seq})"))
-                    && refused.contains(&stub.to_string()),
+                    && refused.contains(&format!(
+                        "cursor_txid = '{txid}', cursor_seq = {seq}, cursor_event_id = '{stub}'"
+                    )),
                 "{refused}"
             );
         }
@@ -1011,6 +1054,196 @@ mod tests {
         assert!(!state("live").pruned_past);
         assert!(!state("caught-up").pruned_past);
         assert_eq!(state("caught-up").unread_seconds, 0.0);
+
+        // An event after the stub whose transaction began later but took its
+        // seq earlier. The older rebaseline (txid only) puts it ahead of the
+        // stub: what is left is refused, not served past the gap.
+        let x: uuid::Uuid = sqlx::query_scalar(
+            "INSERT INTO system.replication_events (event_type, source_region, payload, seq)
+             VALUES ('region_failover', 'here', jsonb_build_object('marker', $1::text), $2)
+             RETURNING id",
+        )
+        .bind(&marker)
+        .bind(e[3].1)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+        sqlx::query("UPDATE system.replication_events SET txid = '1'")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        assert!(refusal(&mut tx, None, None).await.unwrap().is_some());
+        let states = peer_states(&mut tx).await.unwrap();
+        assert!(states.iter().any(|s| s.peer == "gone" && s.pruned_past));
+
+        // The rebaseline after a logical restore keeps the stub, and the
+        // position pruned up to, below every event left, whatever their
+        // order was.
+        sqlx::query("SELECT system.rebaseline_outbox()")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        assert_eq!(pruned_to(&mut tx).await.unwrap(), Some((1, 0, stub)));
+        let head: (i64, i64, uuid::Uuid) = sqlx::query_as(
+            "SELECT txid::text::bigint, seq, id FROM system.replication_events
+             ORDER BY replication_events.txid, replication_events.seq LIMIT 1",
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+        assert_eq!(head, (1, 0, stub));
+        assert_eq!(
+            refusal(&mut tx, Some((1, 0)), Some(stub)).await.unwrap(),
+            None
+        );
+        assert_eq!(
+            refusal(&mut tx, Some((1, e[3].1)), Some(x)).await.unwrap(),
+            None
+        );
+        assert!(refusal(&mut tx, None, None).await.unwrap().is_some());
+        // Restored, the position pruned up to keeps the old cluster's
+        // transaction id until the rebaseline: this outbox is not served.
+        assert!(!foreign_txids(&mut *tx).await.unwrap());
+        sqlx::query("UPDATE system.replication_pruned SET txid = '999999999999'")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        assert!(foreign_txids(&mut *tx).await.unwrap());
+        tx.rollback().await.unwrap();
+    }
+
+    /// The prune never passes an event of a transaction still running: one
+    /// that took its id before events that committed would land below the
+    /// stub, behind a peer that read up to it. A configured peer that has not
+    /// asked from a position holds everything back; once no peer is moving,
+    /// nothing is held back.
+    #[tokio::test]
+    async fn the_prune_waits_for_running_transactions_and_new_peers() {
+        let Some(pool) = pool().await else {
+            return;
+        };
+        let _one = PRUNING.lock().await;
+        let db = pool.inner();
+        let insert = "INSERT INTO system.replication_events
+                          (event_type, source_region, payload, created_at)
+                      VALUES ('region_failover', 'here', '{}', '2000-01-01')
+                      RETURNING txid::text::bigint, seq, id";
+        let mut slow = db.begin().await.unwrap();
+        sqlx::query("SELECT pg_current_xact_id()")
+            .execute(&mut *slow)
+            .await
+            .unwrap();
+        let mut done = db.begin().await.unwrap();
+        let mut e = Vec::new();
+        for _ in 0..3 {
+            e.push(
+                sqlx::query_as::<_, (i64, i64, uuid::Uuid)>(insert)
+                    .fetch_one(&mut *done)
+                    .await
+                    .unwrap(),
+            );
+        }
+        done.commit().await.unwrap();
+        sqlx::query(insert).execute(&mut *slow).await.unwrap();
+        let cutoff = chrono::DateTime::parse_from_rfc3339("2001-01-01T00:00:00Z")
+            .unwrap()
+            .to_utc();
+
+        let mut tx = db.begin().await.unwrap();
+        for table in ["replication_peer_reads", "replication_pruned"] {
+            sqlx::query(&format!("DELETE FROM system.{table}"))
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+        }
+        // Clear what is ahead of these events: earlier runs', and other
+        // tests' (young: they would stop the prune).
+        let ahead = "DELETE FROM system.replication_events
+                     WHERE (txid, seq) < ($1::bigint::text::xid8, $2)";
+        sqlx::query(ahead)
+            .bind(e[0].0)
+            .bind(e[0].1)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        assert_eq!(prune_batch(&mut tx, cutoff).await.unwrap(), 0);
+        assert_eq!(pruned_to(&mut tx).await.unwrap(), None);
+        slow.rollback().await.unwrap();
+        // Other tests' transactions run in this cluster too: wait for those
+        // older than the events to end.
+        let settled = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !sqlx::query_scalar::<_, bool>(
+            "SELECT $1::bigint::text::xid8 < pg_snapshot_xmin(pg_current_snapshot())",
+        )
+        .bind(e[2].0)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap()
+        {
+            assert!(
+                std::time::Instant::now() < settled,
+                "a transaction never ended"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        // Their events, committed since, are ahead of these too.
+        sqlx::query(ahead)
+            .bind(e[0].0)
+            .bind(e[0].1)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+
+        seed_peers(&mut tx, &["new".to_string()]).await.unwrap();
+        assert_eq!(
+            prune_batch(&mut tx, cutoff).await.unwrap(),
+            0,
+            "pruned what a new peer has not read"
+        );
+        sqlx::query(
+            "UPDATE system.replication_peer_reads SET moved_at = now() - interval '15 days'",
+        )
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        seed_peers(&mut tx, &["new".to_string()]).await.unwrap();
+        assert_eq!(prune_batch(&mut tx, cutoff).await.unwrap(), 2);
+        assert_eq!(pruned_to(&mut tx).await.unwrap(), Some(e[2]));
+        tx.rollback().await.unwrap();
+    }
+
+    /// The prune reads the head of the outbox along its index, never the
+    /// whole outbox and a sort.
+    #[tokio::test]
+    async fn the_prune_reads_the_head_of_the_outbox_by_its_index() {
+        let Some(pool) = pool().await else {
+            return;
+        };
+        let mut tx = pool.inner().begin().await.unwrap();
+        // The plan, not the outbox's size, is under test: on a near-empty
+        // outbox a scan and a sort cost little. Without either, only an
+        // ordered index scan needs no sort.
+        for off in ["enable_seqscan", "enable_bitmapscan"] {
+            sqlx::query(&format!("SET LOCAL {off} = off"))
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+        }
+        for horizon in [None, Some((1_i64, 1_i64))] {
+            let plan: Vec<String> = sqlx::query_scalar(&format!("EXPLAIN {PRUNE_HEAD}"))
+                .bind(horizon.map(|h| h.0))
+                .bind(horizon.map(|h| h.1))
+                .bind(chrono::Utc::now())
+                .bind(PRUNE_BATCH)
+                .fetch_all(&mut *tx)
+                .await
+                .unwrap();
+            let plan = plan.join("\n");
+            assert!(
+                plan.contains("idx_replication_events_cursor") && !plan.contains("Sort"),
+                "{plan}"
+            );
+        }
         tx.rollback().await.unwrap();
     }
 
@@ -1036,14 +1269,14 @@ mod tests {
                 .unwrap(),
             );
         }
-        let ask = |(txid, seq, id): (i64, i64, uuid::Uuid)| {
+        let ask = |(txid, seq, id): (i64, i64, Option<uuid::Uuid>)| {
             get_events_handler(
                 State(pool.clone()),
                 Query(EventsQuery {
                     source_region: Some(peer.clone()),
                     after_txid: Some(txid),
                     after_event_seq: Some(seq),
-                    after_event_id: Some(id),
+                    after_event_id: id,
                     applier: Some(51),
                     ..Default::default()
                 }),
@@ -1055,10 +1288,18 @@ mod tests {
                  FROM system.replication_peer_reads WHERE peer_region = $1",
             )
             .bind(&peer)
-            .fetch_one(pool.inner())
+            .fetch_optional(pool.inner())
         };
-        let _ = ask(at[0]).await.unwrap();
-        assert_eq!(recorded().await.unwrap(), (at[0].0, at[0].1, false));
+        let with_id = |(txid, seq, id): (i64, i64, uuid::Uuid)| (txid, seq, Some(id));
+        // A position that names no event, or an event this outbox does not
+        // hold, is not recorded: it was not verified.
+        let _ = ask((at[1].0, at[1].1, None)).await.unwrap();
+        assert!(ask((at[1].0, at[1].1, Some(uuid::Uuid::now_v7())))
+            .await
+            .is_err());
+        assert_eq!(recorded().await.unwrap(), None);
+        let _ = ask(with_id(at[0])).await.unwrap();
+        assert_eq!(recorded().await.unwrap(), Some((at[0].0, at[0].1, false)));
         sqlx::query(
             "UPDATE system.replication_peer_reads SET moved_at = now() - interval '15 days'
              WHERE peer_region = $1",
@@ -1067,14 +1308,14 @@ mod tests {
         .execute(pool.inner())
         .await
         .unwrap();
-        let _ = ask(at[0]).await.unwrap();
+        let _ = ask(with_id(at[0])).await.unwrap();
         assert_eq!(
             recorded().await.unwrap(),
-            (at[0].0, at[0].1, true),
+            Some((at[0].0, at[0].1, true)),
             "asking from the same position counted as moving"
         );
-        let _ = ask(at[1]).await.unwrap();
-        assert_eq!(recorded().await.unwrap(), (at[1].0, at[1].1, false));
+        let _ = ask(with_id(at[1])).await.unwrap();
+        assert_eq!(recorded().await.unwrap(), Some((at[1].0, at[1].1, false)));
         sqlx::query("DELETE FROM system.replication_peer_reads WHERE peer_region = $1")
             .bind(&peer)
             .execute(pool.inner())
