@@ -65,13 +65,12 @@ const TOTP_SKEW: u8 = 1;
 const TOTP_DIGITS: usize = 6;
 const TOTP_STEP_SECONDS: u64 = 30;
 
-/// A login that has passed the key check and is waiting on a code.
+/// A login that has passed the key check and is waiting on a code. It names
+/// the key, not what the key grants: the verify reads that afresh.
 #[derive(Debug, Clone)]
 pub struct PendingChallenge {
     pub api_key_id: Uuid,
     pub tenant_id: String,
-    pub policies: Vec<String>,
-    pub superuser: bool,
     pub expires_at: i64,
 }
 
@@ -624,8 +623,6 @@ mod tests {
         PendingChallenge {
             api_key_id: Uuid::now_v7(),
             tenant_id: "t".into(),
-            policies: vec![],
-            superuser: false,
             expires_at: challenge_expiry(),
         }
     }

@@ -118,8 +118,9 @@ pub async fn revoke_by_hash(
     Ok(())
 }
 
-/// Whether this token must be refused: it has been revoked, or `tenant_id`
-/// (the token's own verified claim) names no live tenant.
+/// Whether this token must be refused: it has been revoked, `tenant_id` (the
+/// token's own verified claim) names no live tenant, or `principal_id` (its
+/// verified `sub`) names a revoked API key.
 ///
 /// Deleting a tenant only stamps `deleted_at`, and its tokens stayed valid
 /// until `exp` (an hour for a login, longer for a service account). Asking
@@ -128,19 +129,39 @@ pub async fn revoke_by_hash(
 /// them. A missing tenant is refused as a deleted one is: no token can be
 /// issued for it either (`signing_keys::issue`).
 ///
+/// An API-key login's `sub` is the key's id. Revoking the key (or rotating it,
+/// which revokes it) only stamps `revoked_at`, so its tokens stayed valid for
+/// up to an hour; asking here cuts them off too. Only a key that exists and is
+/// revoked is refused: a service account's `sub` is a UUID that is no key's
+/// id, and the other login methods' are not UUIDs (`k8s:…`, `oidc:…`, a DN).
+/// A key row is deleted only by erasing its tenant, which must be deleted
+/// first, and the tenant check refuses that.
+///
 /// Propagates database errors rather than returning `false`. The caller must
 /// **fail closed** on the error: answering "not revoked" because the database
 /// was briefly unreachable is precisely the behaviour that made the old
 /// in-memory implementation unsafe (a poisoned lock was treated as
 /// "not revoked").
-pub async fn is_revoked(pool: &DbPool, token: &str, tenant_id: &str) -> Result<bool, VaultError> {
+pub async fn is_revoked(
+    pool: &DbPool,
+    token: &str,
+    tenant_id: &str,
+    principal_id: &str,
+) -> Result<bool, VaultError> {
     // No tenant has an id that is not a UUID.
     let Ok(tenant) = uuid::Uuid::parse_str(tenant_id) else {
         return Ok(true);
     };
+    // NULL for a principal that is not a UUID: it matches no key.
+    let api_key = uuid::Uuid::parse_str(principal_id).ok();
     // `token_hash` is `char(64)` and the hash is bound as `text`: without the
     // cast Postgres compares `token_hash::text` and scans the whole table on
     // every authenticated request (376 ms at 200k rows, 0.1 ms with it).
+    //
+    // The raw pool: under a role that RLS applies to (`wslvault_app`), the
+    // rows of `revoked_tokens` and `api_keys` are invisible here and those two
+    // checks fail open. Blocks the RLS switch; the planned fix is a SECURITY
+    // DEFINER `system.token_refused`.
     let row = sqlx::query(
         "SELECT EXISTS (
              SELECT 1 FROM system.revoked_tokens
@@ -148,10 +169,14 @@ pub async fn is_revoked(pool: &DbPool, token: &str, tenant_id: &str) -> Result<b
          ) OR NOT EXISTS (
              SELECT 1 FROM system.tenants
              WHERE id = $2 AND deleted_at IS NULL
+         ) OR EXISTS (
+             SELECT 1 FROM shared.api_keys
+             WHERE id = $3 AND revoked_at IS NOT NULL
          ) AS revoked",
     )
     .bind(token_hash(token))
     .bind(tenant)
+    .bind(api_key)
     .fetch_one(pool.inner())
     .await
     .map_err(|e| VaultError::Database {
@@ -177,8 +202,8 @@ pub async fn reap_expired(pool: &DbPool) -> Result<i64, VaultError> {
 }
 
 /// Wire this pool into `resolve_identity` so every HTTP handler that uses it
-/// rejects revoked JWTs and those of deleted tenants. Call once at service
-/// startup when DATABASE_URL is set.
+/// rejects revoked JWTs, those of revoked API keys and those of deleted
+/// tenants. Call once at service startup when DATABASE_URL is set.
 pub fn install_auth_revocation_checker(pool: DbPool) {
     wslvault_core::auth::set_token_revocation(std::sync::Arc::new(Checker(pool)));
 }
@@ -191,8 +216,9 @@ impl wslvault_core::auth::TokenRevocation for Checker {
         &self,
         token: &str,
         tenant_id: &str,
+        principal_id: &str,
     ) -> Result<bool, wslvault_core::auth::AuthFailure> {
-        match is_revoked(&self.0, token, tenant_id).await {
+        match is_revoked(&self.0, token, tenant_id, principal_id).await {
             Ok(v) => Ok(v),
             Err(e) => {
                 tracing::error!(
@@ -271,7 +297,7 @@ mod tests {
         let token = format!("token-{live}");
         let refused = |tenant: String| {
             let (pool, token) = (&pool, &token);
-            async move { is_revoked(pool, token, &tenant).await.unwrap() }
+            async move { is_revoked(pool, token, &tenant, "ci").await.unwrap() }
         };
         assert!(!refused(live.to_string()).await, "a live tenant's token");
         assert!(
@@ -288,12 +314,16 @@ mod tests {
         );
         assert!(refused("acme".into()).await, "not a tenant id");
 
-        // Through the checker every service installs.
-        install_auth_revocation_checker(pool.clone());
+        // Through the checker every service installs. Not installed: only one
+        // test may install it (`a_revoked_keys_tokens_are_refused`), since it
+        // keeps the pool of the test runtime that installed it.
+        let checker = Checker(pool.clone());
         let checked = |tenant: uuid::Uuid| {
-            let token = &token;
+            let (checker, token) = (&checker, &token);
             async move {
-                wslvault_core::auth::is_token_revoked(token, &tenant.to_string())
+                use wslvault_core::auth::TokenRevocation;
+                checker
+                    .is_revoked(token, &tenant.to_string(), "ci")
                     .await
                     .unwrap()
             }
@@ -309,7 +339,7 @@ mod tests {
         assert!(refused(live.to_string()).await, "a revoked token");
         assert!(checked(live).await);
         assert!(
-            !is_revoked(&pool, "another token", &live.to_string())
+            !is_revoked(&pool, "another token", &live.to_string(), "ci")
                 .await
                 .unwrap(),
             "only that token"
@@ -329,6 +359,144 @@ mod tests {
         scope.commit().await.unwrap();
     }
 
+    /// Revoking an API key cuts off the tokens it already issued, and only
+    /// those: a `sub` that is another key, no key, or not a UUID at all is
+    /// unaffected. Under a role RLS applies to, the check cannot see the key
+    /// and lets the token through (see `is_revoked`); this pins that too.
+    /// Skipped when DATABASE_URL is unset.
+    #[tokio::test]
+    async fn a_revoked_keys_tokens_are_refused() {
+        let Ok(url) = std::env::var("DATABASE_URL") else {
+            return;
+        };
+        let config = wslvault_core::config::DatabaseConfig {
+            url,
+            ..Default::default()
+        };
+        let pool = DbPool::connect(&config)
+            .await
+            .expect("connect DATABASE_URL");
+        let (tenant, key, other) = (
+            uuid::Uuid::now_v7(),
+            uuid::Uuid::now_v7(),
+            uuid::Uuid::now_v7(),
+        );
+        let mut scope = pool.begin_cross_tenant("test setup").await.unwrap();
+        sqlx::query(
+            "INSERT INTO system.tenants (id, slug, display_name, tier, root_key_id)
+             VALUES ($1, $2, 'revoked key test', 'shared', 'test')",
+        )
+        .bind(tenant)
+        .bind(format!("revoked-key-test-{tenant}"))
+        .execute(scope.conn())
+        .await
+        .expect("insert test tenant");
+        for id in [key, other] {
+            sqlx::query(
+                "INSERT INTO shared.api_keys (id, tenant_id, name, key_hash, key_prefix, created_by)
+                 VALUES ($1, $2, $3, $4, 'wslv_rev', 'test')",
+            )
+            .bind(id)
+            .bind(tenant)
+            .bind(id.to_string())
+            .bind(id.as_bytes().to_vec())
+            .execute(scope.conn())
+            .await
+            .expect("insert test key");
+        }
+        scope.commit().await.unwrap();
+
+        // A token as identity-service issues it for an API-key login.
+        std::env::set_var(
+            wslvault_core::auth::JWT_SECRET_ENV,
+            "revocation-test-secret-at-least-32-bytes",
+        );
+        let token = jsonwebtoken::encode(
+            &jsonwebtoken::Header::default(),
+            &serde_json::json!({
+                "sub": key.to_string(),
+                "tenant_id": tenant.to_string(),
+                "policies": [],
+                "exp": chrono::Utc::now().timestamp() + 3600,
+            }),
+            &jsonwebtoken::EncodingKey::from_secret(b"revocation-test-secret-at-least-32-bytes"),
+        )
+        .unwrap();
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(
+            axum::http::header::AUTHORIZATION,
+            format!("Bearer {token}").parse().unwrap(),
+        );
+        // The only test that installs it: the checker keeps this test
+        // runtime's pool, which no other test's runtime can use.
+        install_auth_revocation_checker(pool.clone());
+        let t = tenant.to_string();
+        let refused = |sub: String| {
+            let (pool, token, t) = (&pool, &token, &t);
+            async move { is_revoked(pool, token, t, &sub).await.unwrap() }
+        };
+
+        assert!(!refused(key.to_string()).await, "a live key's token");
+        wslvault_core::auth::resolve_identity(&headers)
+            .await
+            .expect("a live key's token is accepted");
+
+        let mut scope = pool.begin_cross_tenant("test revoke").await.unwrap();
+        sqlx::query("UPDATE shared.api_keys SET revoked_at = now() WHERE id = $1")
+            .bind(key)
+            .execute(scope.conn())
+            .await
+            .unwrap();
+        scope.commit().await.unwrap();
+
+        // Whether this role sees key rows through the raw pool: not when RLS
+        // applies to it, as it does to `wslvault_app`.
+        let visible: bool =
+            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM shared.api_keys WHERE id = $1)")
+                .bind(key)
+                .fetch_one(pool.inner())
+                .await
+                .unwrap();
+        assert_eq!(
+            refused(key.to_string()).await,
+            visible,
+            "a revoked key's token"
+        );
+        assert_eq!(
+            wslvault_core::auth::is_token_revoked(&token, &t, &key.to_string())
+                .await
+                .unwrap(),
+            visible,
+            "through the checker every service installs"
+        );
+        assert_eq!(
+            wslvault_core::auth::resolve_identity(&headers)
+                .await
+                .is_err(),
+            visible,
+            "through resolve_identity"
+        );
+        assert!(!refused(other.to_string()).await, "another key's token");
+        assert!(
+            !refused(uuid::Uuid::now_v7().to_string()).await,
+            "a UUID that is no key: a service account's"
+        );
+        assert!(!refused("oidc:x:y".into()).await, "not a UUID");
+
+        let mut scope = pool.begin_cross_tenant("test cleanup").await.unwrap();
+        for sql in [
+            "DELETE FROM shared.api_keys WHERE tenant_id = $1",
+            "DELETE FROM system.tenants WHERE id = $1",
+        ] {
+            sqlx::query(sql)
+                .bind(tenant)
+                .execute(scope.conn())
+                .await
+                .expect("clean up");
+        }
+        scope.commit().await.unwrap();
+    }
+
     /// A lookup that fails refuses the token. An unreachable database must not
     /// read as "not revoked". Needs no database: the pool points at a closed
     /// port.
@@ -341,6 +509,6 @@ mod tests {
             .unwrap();
         let checker = Checker(DbPool::from_pool(unreachable));
         let tenant = uuid::Uuid::now_v7().to_string();
-        assert!(checker.is_revoked("token", &tenant).await.is_err());
+        assert!(checker.is_revoked("token", &tenant, "ci").await.is_err());
     }
 }
