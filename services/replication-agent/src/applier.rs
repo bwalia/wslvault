@@ -562,8 +562,12 @@ async fn apply_policy_update(
     let remote_updated_at = written_at(event, "updated_at");
 
     // Check whether the local policy exists and when it was last updated.
+    // Locked, so a local delete in flight commits first: its tombstone (054)
+    // is then there for the insert trigger to weigh this write against.
     let local_updated_at: Option<(chrono::DateTime<chrono::Utc>,)> = sqlx::query_as(
-        "SELECT updated_at FROM shared.policies WHERE tenant_id = $1::uuid AND name = $2",
+        "SELECT updated_at FROM shared.policies
+         WHERE tenant_id = $1::uuid AND name = $2
+         FOR UPDATE",
     )
     .bind(tenant_id)
     .bind(name)
@@ -595,8 +599,9 @@ async fn apply_policy_update(
 
     // Upsert the policy.  We rely on the `(tenant_id, name)` unique constraint
     // and set `updated_at` to the remote event's timestamp so a future replay
-    // with the same timestamp is idempotent.
-    sqlx::query(
+    // with the same timestamp is idempotent. The insert trigger (054) drops
+    // the write if the policy was deleted here at or after it.
+    let written = sqlx::query(
         r#"
         INSERT INTO shared.policies (tenant_id, name, document, updated_at)
         VALUES ($1::uuid, $2, $3, $4)
@@ -611,7 +616,17 @@ async fn apply_policy_update(
     .bind(&document)
     .bind(remote_updated_at)
     .execute(&mut *pool)
-    .await?;
+    .await?
+    .rows_affected();
+    if written == 0 {
+        info!(
+            tenant_id,
+            policy = name,
+            source_region = %event.source_region,
+            "policy_update discarded: the policy was deleted here at or after it"
+        );
+        return Ok(());
+    }
 
     info!(
         tenant_id,
@@ -626,9 +641,9 @@ async fn apply_policy_update(
 /// Apply a `policy_delete` event from a peer region.
 ///
 /// Last-write-wins against the local copy, like `policy_update`: a policy
-/// updated here after the peer deleted it survives.
-// ponytail: no tombstones, so a stale policy_update that arrives after this
-// delete re-creates the policy. Add a tombstone table if regions reorder events.
+/// updated here after the peer deleted it survives. Otherwise the delete
+/// leaves a tombstone (054), even when the policy hasn't arrived here yet, so
+/// no write of it older than the delete lands later.
 async fn apply_policy_delete(
     pool: &mut PgConnection,
     event: &ReplicationEvent,
@@ -639,6 +654,20 @@ async fn apply_policy_delete(
     let name = event.payload["name"]
         .as_str()
         .ok_or_else(|| anyhow::anyhow!("missing name in policy_delete payload"))?;
+
+    let deleted_at = written_at(event, "deleted_at");
+
+    // A local create of this policy takes the same lock (054's insert
+    // trigger). One still in flight would be invisible to the delete below,
+    // and land beside the tombstone.
+    sqlx::query(
+        "SELECT pg_advisory_xact_lock(hashtext('wslvault:policy'),
+                                      hashtext($1::uuid::text || '/' || $2))",
+    )
+    .bind(tenant_id)
+    .bind(name)
+    .execute(&mut *pool)
+    .await?;
 
     // Keep the delete trigger from emitting this delete back to its source.
     sqlx::query("SET LOCAL app.replication_agent = 'true'")
@@ -651,10 +680,26 @@ async fn apply_policy_delete(
     )
     .bind(tenant_id)
     .bind(name)
-    .bind(written_at(event, "deleted_at"))
+    .bind(deleted_at)
     .execute(&mut *pool)
     .await?
     .rows_affected();
+
+    // The tombstone, unless a newer write survived the delete. Of two
+    // deletes, the later time stands.
+    sqlx::query(
+        "INSERT INTO system.policy_tombstones AS t (tenant_id, name, deleted_at)
+         SELECT $1::uuid, $2, $3
+         WHERE NOT EXISTS (SELECT 1 FROM shared.policies
+                           WHERE tenant_id = $1::uuid AND name = $2)
+         ON CONFLICT (tenant_id, name) DO UPDATE
+             SET deleted_at = GREATEST(t.deleted_at, EXCLUDED.deleted_at)",
+    )
+    .bind(tenant_id)
+    .bind(name)
+    .bind(deleted_at)
+    .execute(&mut *pool)
+    .await?;
 
     info!(
         tenant_id,
@@ -1712,6 +1757,356 @@ mod tests {
         .unwrap();
         assert_eq!(left, 0, "the peer's delete must apply");
         assert_eq!(emitted("peer").await.unwrap(), 0, "and must not echo");
+    }
+
+    /// policy-engine's and identity's write (`policy_store::put_policy`).
+    const PUT_POLICY: &str = "INSERT INTO shared.policies (tenant_id, name, document)
+         VALUES ($1, $2, '{}')
+         ON CONFLICT (tenant_id, name)
+         DO UPDATE SET document = EXCLUDED.document, updated_at = now()";
+
+    /// A tenant for the policy tests, inserted as the app role may.
+    async fn policy_tenant(pool: &DbPool) -> uuid::Uuid {
+        let t = uuid::Uuid::now_v7();
+        let mut scope = pool.begin_cross_tenant("test: seed").await.unwrap();
+        sqlx::query(
+            "INSERT INTO system.tenants (id, slug, display_name, tier, root_key_id)
+             VALUES ($1, $2, 'policy tombstones', 'shared', 'test')",
+        )
+        .bind(t)
+        .bind(format!("repl-tomb-{t}"))
+        .execute(scope.conn())
+        .await
+        .unwrap();
+        scope.commit().await.unwrap();
+        t
+    }
+
+    /// Run `sql` (tenant, name bound) as a local write of the tenant.
+    async fn local_policy_write(pool: &DbPool, t: uuid::Uuid, sql: &str, name: &str) {
+        let mut scope = pool.begin_tenant(&TenantId(t)).await.unwrap();
+        sqlx::query(sql)
+            .bind(t)
+            .bind(name)
+            .execute(scope.conn())
+            .await
+            .unwrap();
+        scope.commit().await.unwrap();
+    }
+
+    /// The policy's updated_at, its tombstone's deleted_at, and how many
+    /// events this region announced for the tenant.
+    async fn policy_state(
+        pool: &DbPool,
+        t: uuid::Uuid,
+        name: &str,
+    ) -> (
+        Option<chrono::DateTime<chrono::Utc>>,
+        Option<chrono::DateTime<chrono::Utc>>,
+        i64,
+    ) {
+        let mut scope = pool.begin_cross_tenant("test: read").await.unwrap();
+        sqlx::query_as(
+            "SELECT (SELECT updated_at FROM shared.policies WHERE tenant_id = $1 AND name = $2),
+                    (SELECT deleted_at FROM system.policy_tombstones
+                     WHERE tenant_id = $1 AND name = $2),
+                    (SELECT count(*) FROM system.replication_events
+                     WHERE payload->>'tenant_id' = $1::text)",
+        )
+        .bind(t)
+        .bind(name)
+        .fetch_one(scope.conn())
+        .await
+        .unwrap()
+    }
+
+    fn policy_update(
+        t: uuid::Uuid,
+        name: &str,
+        at: chrono::DateTime<chrono::Utc>,
+    ) -> ReplicationEvent {
+        peer_event(
+            "policy_update",
+            serde_json::json!({
+                "tenant_id": t, "name": name, "document": {"from": "peer"}, "updated_at": at,
+            }),
+        )
+    }
+
+    fn policy_delete(
+        t: uuid::Uuid,
+        name: &str,
+        at: chrono::DateTime<chrono::Utc>,
+    ) -> ReplicationEvent {
+        peer_event(
+            "policy_delete",
+            serde_json::json!({ "tenant_id": t, "name": name, "deleted_at": at }),
+        )
+    }
+
+    /// Run `work` while `holder` keeps its transaction open. Once `work` is
+    /// blocked on it, commit `holder`, and return what `work` returned.
+    async fn behind<T: Send + 'static>(
+        pool: &DbPool,
+        mut holder: wslvault_storage::tenant_scope::ScopedTx<'_>,
+        work: impl std::future::Future<Output = T> + Send + 'static,
+    ) -> T {
+        let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(holder.conn())
+            .await
+            .unwrap();
+        let task = tokio::spawn(work);
+        let blocked = || {
+            sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+                                WHERE $1 = ANY(pg_blocking_pids(pid)))",
+            )
+            .bind(pid)
+            .fetch_one(pool.inner())
+        };
+        for _ in 0..200 {
+            if blocked().await.unwrap() {
+                break;
+            }
+            assert!(
+                !task.is_finished(),
+                "it did not wait for the open transaction"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert!(
+            blocked().await.unwrap(),
+            "it never blocked on the open transaction"
+        );
+        holder.commit().await.unwrap();
+        task.await.unwrap()
+    }
+
+    /// A local delete leaves a tombstone at exactly the time its event tells
+    /// the peer. A peer's write no newer than that is dropped, ties included,
+    /// and a newer one lands and clears the tombstone. Nothing is echoed.
+    #[tokio::test]
+    async fn a_local_delete_keeps_a_peers_older_write_out() {
+        let Some(pool) = db().await else { return };
+        let t = policy_tenant(&pool).await;
+        local_policy_write(&pool, t, PUT_POLICY, "p").await;
+        local_policy_write(
+            &pool,
+            t,
+            "DELETE FROM shared.policies WHERE tenant_id = $1 AND name = $2",
+            "p",
+        )
+        .await;
+
+        let mut scope = pool.begin_cross_tenant("test: read").await.unwrap();
+        let sent: chrono::DateTime<chrono::Utc> = sqlx::query_scalar(
+            "SELECT (payload->>'deleted_at')::timestamptz FROM system.replication_events
+             WHERE event_type = 'policy_delete' AND payload->>'tenant_id' = $1::text",
+        )
+        .bind(t)
+        .fetch_one(scope.conn())
+        .await
+        .unwrap();
+        scope.commit().await.unwrap();
+        let (row, tomb, events) = policy_state(&pool, t, "p").await;
+        assert_eq!(
+            (row, tomb),
+            (None, Some(sent)),
+            "the tombstone holds what the peer is sent"
+        );
+
+        for at in [sent - chrono::Duration::seconds(1), sent] {
+            apply_event(&pool, &policy_update(t, "p", at), "lww", "here")
+                .await
+                .unwrap();
+            assert_eq!(
+                policy_state(&pool, t, "p").await,
+                (None, Some(sent), events),
+                "a peer's write at {at} brought back a policy deleted at {sent}"
+            );
+        }
+
+        let after = sent + chrono::Duration::microseconds(1);
+        apply_event(&pool, &policy_update(t, "p", after), "lww", "here")
+            .await
+            .unwrap();
+        assert_eq!(
+            policy_state(&pool, t, "p").await,
+            (Some(after), None, events)
+        );
+    }
+
+    /// A peer's delete leaves a tombstone even before its policy arrives,
+    /// and keeps the later of two deletes. It loses to a newer local write,
+    /// and leaves no tombstone beside it; a tie goes to the delete.
+    #[tokio::test]
+    async fn a_peers_delete_leaves_a_tombstone_unless_a_newer_write_survives() {
+        use chrono::SubsecRound as _;
+        let Some(pool) = db().await else { return };
+        let t = policy_tenant(&pool).await;
+        let deleted = chrono::Utc::now().trunc_subsecs(6);
+
+        apply_event(&pool, &policy_delete(t, "early", deleted), "lww", "here")
+            .await
+            .unwrap();
+        let older = deleted - chrono::Duration::seconds(10);
+        apply_event(&pool, &policy_delete(t, "early", older), "lww", "here")
+            .await
+            .unwrap();
+        apply_event(&pool, &policy_update(t, "early", older), "lww", "here")
+            .await
+            .unwrap();
+        assert_eq!(
+            policy_state(&pool, t, "early").await,
+            (None, Some(deleted), 0),
+            "the late create landed, or the older delete moved the tombstone back"
+        );
+
+        local_policy_write(&pool, t, PUT_POLICY, "kept").await;
+        let (Some(written), None, _) = policy_state(&pool, t, "kept").await else {
+            panic!("no local policy");
+        };
+        let before = written - chrono::Duration::microseconds(1);
+        apply_event(&pool, &policy_delete(t, "kept", before), "lww", "here")
+            .await
+            .unwrap();
+        let (row, tomb, _) = policy_state(&pool, t, "kept").await;
+        assert_eq!((row, tomb), (Some(written), None));
+
+        apply_event(&pool, &policy_delete(t, "kept", written), "lww", "here")
+            .await
+            .unwrap();
+        let (row, tomb, _) = policy_state(&pool, t, "kept").await;
+        assert_eq!((row, tomb), (None, Some(written)));
+    }
+
+    /// A local re-create clears the tombstone and is stamped after it, even
+    /// when the peer's clock runs ahead, and tells the peer that time.
+    #[tokio::test]
+    async fn a_local_recreate_clears_the_tombstone_and_follows_it() {
+        use chrono::SubsecRound as _;
+        let Some(pool) = db().await else { return };
+        let t = policy_tenant(&pool).await;
+        let ahead = (chrono::Utc::now() + chrono::Duration::hours(1)).trunc_subsecs(6);
+        apply_event(&pool, &policy_delete(t, "p", ahead), "lww", "here")
+            .await
+            .unwrap();
+
+        local_policy_write(&pool, t, PUT_POLICY, "p").await;
+        let stamped = ahead + chrono::Duration::microseconds(1);
+        assert_eq!(policy_state(&pool, t, "p").await, (Some(stamped), None, 1));
+        let mut scope = pool.begin_cross_tenant("test: read").await.unwrap();
+        let sent: chrono::DateTime<chrono::Utc> = sqlx::query_scalar(
+            "SELECT (payload->>'updated_at')::timestamptz FROM system.replication_events
+             WHERE event_type = 'policy_update' AND payload->>'tenant_id' = $1::text",
+        )
+        .bind(t)
+        .fetch_one(scope.conn())
+        .await
+        .unwrap();
+        assert_eq!(sent, stamped);
+    }
+
+    /// A peer's write that meets a local delete in flight waits for it, and
+    /// then loses to its tombstone rather than recreate the policy.
+    #[tokio::test]
+    async fn a_peers_write_waits_for_a_local_delete_in_flight() {
+        let Some(pool) = db().await else { return };
+        let t = policy_tenant(&pool).await;
+        local_policy_write(&pool, t, PUT_POLICY, "p").await;
+
+        let mut deleting = pool.begin_tenant(&TenantId(t)).await.unwrap();
+        sqlx::query("DELETE FROM shared.policies WHERE tenant_id = $1 AND name = 'p'")
+            .bind(t)
+            .execute(deleting.conn())
+            .await
+            .unwrap();
+        let deleted: chrono::DateTime<chrono::Utc> = sqlx::query_scalar(
+            "SELECT deleted_at FROM system.policy_tombstones WHERE tenant_id = $1 AND name = 'p'",
+        )
+        .bind(t)
+        .fetch_one(deleting.conn())
+        .await
+        .unwrap();
+        // Newer than the row it deletes, older than the delete.
+        let write = policy_update(t, "p", deleted - chrono::Duration::microseconds(1));
+        let applier = pool.clone();
+        behind(&pool, deleting, async move {
+            apply_event(&applier, &write, "lww", "here").await
+        })
+        .await
+        .unwrap();
+        assert_eq!(policy_state(&pool, t, "p").await, (None, Some(deleted), 2));
+    }
+
+    /// A peer's delete that meets a local create in flight waits for it, and
+    /// then deletes it: the policy never survives beside its tombstone.
+    #[tokio::test]
+    async fn a_peers_delete_waits_for_a_local_create_in_flight() {
+        use chrono::SubsecRound as _;
+        let Some(pool) = db().await else { return };
+        let t = policy_tenant(&pool).await;
+        let ahead = (chrono::Utc::now() + chrono::Duration::hours(1)).trunc_subsecs(6);
+
+        let mut creating = pool.begin_tenant(&TenantId(t)).await.unwrap();
+        sqlx::query(PUT_POLICY)
+            .bind(t)
+            .bind("p")
+            .execute(creating.conn())
+            .await
+            .unwrap();
+        let delete = policy_delete(t, "p", ahead);
+        let applier = pool.clone();
+        behind(&pool, creating, async move {
+            apply_event(&applier, &delete, "lww", "here").await
+        })
+        .await
+        .unwrap();
+        let (row, tomb, _) = policy_state(&pool, t, "p").await;
+        assert_eq!((row, tomb), (None, Some(ahead)));
+    }
+
+    /// A local create that meets a peer's delete in flight (here, a
+    /// transaction doing what the applier does) waits for it, and then
+    /// follows its tombstone rather than survive beside it.
+    #[tokio::test]
+    async fn a_local_create_waits_for_a_peers_delete_in_flight() {
+        use chrono::SubsecRound as _;
+        let Some(pool) = db().await else { return };
+        let t = policy_tenant(&pool).await;
+        let ahead = (chrono::Utc::now() + chrono::Duration::hours(1)).trunc_subsecs(6);
+
+        let mut applying = pool
+            .begin_cross_tenant("test: a peer's delete")
+            .await
+            .unwrap();
+        sqlx::query(
+            "SELECT pg_advisory_xact_lock(hashtext('wslvault:policy'),
+                                          hashtext($1::uuid::text || '/' || 'p'))",
+        )
+        .bind(t)
+        .execute(applying.conn())
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO system.policy_tombstones (tenant_id, name, deleted_at)
+             VALUES ($1, 'p', $2)",
+        )
+        .bind(t)
+        .bind(ahead)
+        .execute(applying.conn())
+        .await
+        .unwrap();
+        let local = pool.clone();
+        behind(&pool, applying, async move {
+            local_policy_write(&local, t, PUT_POLICY, "p").await
+        })
+        .await;
+        let (row, tomb, _) = policy_state(&pool, t, "p").await;
+        assert_eq!(
+            (row, tomb),
+            (Some(ahead + chrono::Duration::microseconds(1)), None)
+        );
     }
 
     type HeldLabels = (String, Vec<String>, String, Vec<String>);
