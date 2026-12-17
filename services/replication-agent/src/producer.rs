@@ -357,7 +357,7 @@ pub async fn run_pruner(pool: DbPool, elector: Arc<LeaderElector>, peers: Vec<St
     loop {
         every.tick().await;
         if elector.is_leader() {
-            if let Err(e) = prune(&pool, &elector, &peers).await {
+            if let Err(e) = prune(&pool, || elector.is_leader(), &peers).await {
                 error!(error = %e, "could not prune the replication outbox; trying again next run");
             }
         }
@@ -368,17 +368,17 @@ pub async fn run_pruner(pool: DbPool, elector: Arc<LeaderElector>, peers: Vec<St
 }
 
 /// One run: batches until nothing more is due, the budget is spent or
-/// leadership is lost.
+/// leadership is lost (`leading`).
 async fn prune(
     pool: &DbPool,
-    elector: &LeaderElector,
+    leading: impl Fn() -> bool,
     peers: &[String],
 ) -> Result<(), sqlx::Error> {
     seed_peers(&mut *pool.inner().acquire().await?, peers).await?;
     let started = std::time::Instant::now();
     let cutoff = chrono::Utc::now() - chrono::Duration::days(RETENTION_DAYS.into());
     let (mut deleted, mut batches, mut done) = (0, 0, false);
-    while started.elapsed() < PRUNE_BUDGET && elector.is_leader() {
+    while started.elapsed() < PRUNE_BUDGET && leading() {
         let mut tx = pool.inner().begin().await?;
         let n = prune_batch(&mut tx, cutoff).await?;
         tx.commit().await?;
@@ -983,12 +983,33 @@ mod tests {
             out
         }
 
+        // Each event carries a version's value, as far as the scrub knows.
+        for (_, _, id) in &e {
+            sqlx::query(
+                "INSERT INTO system.replication_event_versions (version_id, event_id)
+                 VALUES (gen_random_uuid(), $1)",
+            )
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        }
+        let mapped = |id: uuid::Uuid| {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM system.replication_event_versions WHERE event_id = $1",
+            )
+            .bind(id)
+        };
+
         assert!(drain(&mut tx, cutoff).await > 0);
         assert_eq!(
             left(&mut tx, &marker, &e).await,
             [(2, true), (3, false), (4, false), (5, false)],
             "pruned past what the live peer has read, or held back by the gone one"
         );
+        // The stub carries no value: no destroy is to scrub it.
+        assert_eq!(mapped(e[1].2).fetch_one(&mut *tx).await.unwrap(), 0);
+        assert_eq!(mapped(e[2].2).fetch_one(&mut *tx).await.unwrap(), 1);
 
         // The live peer reads on; event 4 is younger than the cutoff.
         peer("live", pos(4), 0).execute(&mut *tx).await.unwrap();
@@ -1084,6 +1105,14 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(pruned_to(&mut tx).await.unwrap(), Some((1, 0, stub)));
+        // The old cluster's positions would let the prune pass what no peer
+        // here has read, and keep configured peers from being seeded.
+        let positions: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM system.replication_peer_reads")
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap();
+        assert_eq!(positions, 0);
         let head: (i64, i64, uuid::Uuid) = sqlx::query_as(
             "SELECT txid::text::bigint, seq, id FROM system.replication_events
              ORDER BY replication_events.txid, replication_events.seq LIMIT 1",
@@ -1210,6 +1239,45 @@ mod tests {
         assert_eq!(prune_batch(&mut tx, cutoff).await.unwrap(), 2);
         assert_eq!(pruned_to(&mut tx).await.unwrap(), Some(e[2]));
         tx.rollback().await.unwrap();
+    }
+
+    /// A run gives each configured peer that has not asked from a position
+    /// yet a position before every event, which holds the outbox for it
+    /// (the_prune_waits_for_running_transactions_and_new_peers): an agent
+    /// upgraded from before 044 asks by offset at first, which records
+    /// nothing. One already recorded keeps its position.
+    #[tokio::test]
+    async fn a_run_holds_the_outbox_for_peers_not_yet_seen() {
+        let Some(pool) = pool().await else {
+            return;
+        };
+        let _one = PRUNING.lock().await;
+        let marker = uuid::Uuid::now_v7();
+        let (unseen, seen) = (format!("unseen-{marker}"), format!("seen-{marker}"));
+        sqlx::query(
+            "INSERT INTO system.replication_peer_reads (peer_region, txid, seq)
+             VALUES ($1, '5', 5)",
+        )
+        .bind(&seen)
+        .execute(pool.inner())
+        .await
+        .unwrap();
+        let ran = prune(&pool, || true, &[unseen.clone(), seen.clone()]).await;
+        let positions: Vec<(String, i64, i64)> = sqlx::query_as(
+            "SELECT peer_region, txid::text::bigint, seq FROM system.replication_peer_reads
+             WHERE peer_region = ANY($1) ORDER BY peer_region DESC",
+        )
+        .bind(vec![unseen.clone(), seen.clone()])
+        .fetch_all(pool.inner())
+        .await
+        .unwrap();
+        sqlx::query("DELETE FROM system.replication_peer_reads WHERE peer_region = ANY($1)")
+            .bind(vec![unseen.clone(), seen.clone()])
+            .execute(pool.inner())
+            .await
+            .unwrap();
+        ran.unwrap();
+        assert_eq!(positions, [(unseen, 0, 0), (seen, 5, 5)]);
     }
 
     /// The prune reads the head of the outbox along its index, never the

@@ -89,7 +89,9 @@ AS $$
 $$;
 
 -- Rewrite the outbox events that carry a version's value once that value is
--- destroyed.
+-- destroyed. Never the stub: a prune that turns the event into it while
+-- this waits on its lock leaves the map row in this snapshot, and the
+-- condition is checked again against the row the prune wrote.
 CREATE OR REPLACE FUNCTION system.scrub_destroyed_version()
 RETURNS trigger
 LANGUAGE plpgsql
@@ -99,7 +101,8 @@ BEGIN
     SET payload = (e.payload - 'ciphertext' - 'dek_id') || '{"destroyed": true}'::jsonb
     FROM system.replication_event_versions m
     WHERE m.version_id = OLD.id
-      AND e.id = m.event_id;
+      AND e.id = m.event_id
+      AND NOT e.payload ? 'pruned';
     RETURN NULL;
 END;
 $$;

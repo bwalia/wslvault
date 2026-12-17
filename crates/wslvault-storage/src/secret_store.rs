@@ -1406,6 +1406,24 @@ mod tests {
             .unwrap();
         assert_eq!(count(events[0]).await.unwrap(), 0);
 
+        // A destroy never scrubs the stub a prune left, though it raced the
+        // prune and holds a map row to it.
+        sqlx::query(
+            "UPDATE system.replication_events SET payload = '{\"pruned\": true}' WHERE id = $1",
+        )
+        .bind(events[4])
+        .execute(pool.inner())
+        .await
+        .unwrap();
+        destroy(&[4]).await;
+        let stub: serde_json::Value =
+            sqlx::query_scalar("SELECT payload FROM system.replication_events WHERE id = $1")
+                .bind(events[4])
+                .fetch_one(pool.inner())
+                .await
+                .unwrap();
+        assert_eq!(stub, serde_json::json!({"pruned": true}));
+
         // A version_id that is not a UUID maps nothing, and never fails the
         // write that emits it.
         for bad in [

@@ -236,7 +236,7 @@ async fn poll_peer(
     // and halt, rather than carry on past the gap.
     if let Some(stub) = events
         .iter()
-        .find(|e| e.payload == serde_json::json!({"pruned": true}))
+        .find(|e| e.payload.get("pruned") == Some(&serde_json::json!(true)))
     {
         let position = match (stub.txid, stub.seq) {
             (Some(txid), Some(seq)) => format!(
@@ -868,10 +868,11 @@ mod tests {
         .await
         .expect("DATABASE_URL is set but unreachable");
 
-        // The stub, then an event that would fail and park if applied.
+        // The stub, then an event that would fail and park if applied. The
+        // stub may carry more: a destroy that raced the prune marks it.
         let stub = ReplicationEvent {
             event_type: "policy_update".into(),
-            payload: serde_json::json!({"pruned": true}),
+            payload: serde_json::json!({"pruned": true, "destroyed": true}),
             ..event(Some((100, 7)))
         };
         let next = ReplicationEvent {
