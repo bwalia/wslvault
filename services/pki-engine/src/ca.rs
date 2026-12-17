@@ -247,19 +247,7 @@ pub fn issue_leaf(
 
     params.subject_alt_names = subject_alt_names;
 
-    // Map role key usages to rcgen extended key usage purposes.
-    params.extended_key_usages = role
-        .key_usages
-        .iter()
-        .map(|ku| match ku {
-            KeyUsage::ServerAuth => ExtendedKeyUsagePurpose::ServerAuth,
-            KeyUsage::ClientAuth => ExtendedKeyUsagePurpose::ClientAuth,
-            KeyUsage::CodeSigning => ExtendedKeyUsagePurpose::CodeSigning,
-            KeyUsage::EmailProtection => ExtendedKeyUsagePurpose::EmailProtection,
-            KeyUsage::TimeStamping => ExtendedKeyUsagePurpose::TimeStamping,
-            KeyUsage::OcspSigning => ExtendedKeyUsagePurpose::OcspSigning,
-        })
-        .collect();
+    params.extended_key_usages = role_extended_key_usages(role);
 
     // ---- Sign with CA key ---------------------------------------------------
 
@@ -301,6 +289,21 @@ pub fn issue_leaf(
     })
 }
 
+/// The extended key usages a role gives every certificate it issues or signs.
+fn role_extended_key_usages(role: &PkiRole) -> Vec<ExtendedKeyUsagePurpose> {
+    role.key_usages
+        .iter()
+        .map(|ku| match ku {
+            KeyUsage::ServerAuth => ExtendedKeyUsagePurpose::ServerAuth,
+            KeyUsage::ClientAuth => ExtendedKeyUsagePurpose::ClientAuth,
+            KeyUsage::CodeSigning => ExtendedKeyUsagePurpose::CodeSigning,
+            KeyUsage::EmailProtection => ExtendedKeyUsagePurpose::EmailProtection,
+            KeyUsage::TimeStamping => ExtendedKeyUsagePurpose::TimeStamping,
+            KeyUsage::OcspSigning => ExtendedKeyUsagePurpose::OcspSigning,
+        })
+        .collect()
+}
+
 // ---------------------------------------------------------------------------
 // CSR signing
 // ---------------------------------------------------------------------------
@@ -318,7 +321,9 @@ pub struct SignCsrOutput {
 }
 
 /// Sign a PEM-encoded CSR with the tenant CA, enforcing role constraints on
-/// the CSR's Subject CN and any SANs carried in the CSR extensions.
+/// the CSR's Subject CN, its SANs and its key type. The certificate's usages
+/// come from the role, as for `issue_leaf`: the CSR's own key usage and
+/// extended key usage requests are discarded.
 ///
 /// # Security note
 ///
@@ -360,6 +365,10 @@ pub fn sign_csr(
     csr.params.not_before = rcgen_time(not_before);
     csr.params.not_after = rcgen_time(not_after);
     csr.params.serial_number = Some(rcgen::SerialNumber::from_slice(&serial_bytes));
+    // rcgen copies the CSR's requested usages, anyExtendedKeyUsage included;
+    // the role decides them instead.
+    csr.params.key_usages = Vec::new();
+    csr.params.extended_key_usages = role_extended_key_usages(role);
 
     // Enforce IP SAN policy on the SANs already parsed from the CSR.
     let has_ip_san = csr
@@ -412,6 +421,45 @@ pub fn sign_csr(
         serial,
         not_after,
     })
+}
+
+// ---------------------------------------------------------------------------
+// CA import
+// ---------------------------------------------------------------------------
+
+/// Check a CA before it is imported: `cert_pem` must be an X.509 CA
+/// certificate (basicConstraints CA:TRUE) the engine can issue from, and
+/// `key_pem` its private key.
+pub fn check_ca_import(cert_pem: &str, key_pem: &str) -> Result<(), PkiError> {
+    use x509_parser::prelude::*;
+
+    let der = ::pem::parse(cert_pem)
+        .map_err(|e| PkiError::invalid("cert_pem", format!("not PEM: {e}")))?;
+    let (_, cert) = X509Certificate::from_der(der.contents())
+        .map_err(|e| PkiError::invalid("cert_pem", format!("not an X.509 certificate: {e}")))?;
+    if !cert.is_ca() {
+        return Err(PkiError::invalid(
+            "cert_pem",
+            "not a CA certificate (basicConstraints CA:TRUE is required)",
+        ));
+    }
+    // The same parse issuance does, so a CA it would choke on is refused now.
+    CertificateParams::from_ca_cert_pem(cert_pem)
+        .map_err(|e| PkiError::invalid("cert_pem", format!("cannot issue from it: {e}")))?;
+
+    let key = KeyPair::from_pem(key_pem).map_err(|e| {
+        PkiError::invalid(
+            "key_pem",
+            format!("not a PKCS#8 private key the engine can use: {e}"),
+        )
+    })?;
+    if key.public_key_raw() != cert.public_key().subject_public_key.data.as_ref() {
+        return Err(PkiError::invalid(
+            "key_pem",
+            "does not match the public key of cert_pem",
+        ));
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -468,7 +516,13 @@ pub fn build_crl_pem(
     let crl_params = CertificateRevocationListParams {
         this_update: rcgen_time(now),
         next_update: rcgen_time(next_update),
-        crl_number: rcgen::SerialNumber::from_slice(&[0x01]),
+        // RFC 5280 5.2.3: the number must increase with each CRL of a CA.
+        // CRLs are built on demand by any replica, with no shared counter,
+        // so the number is thisUpdate in unix seconds. It only grows across
+        // restarts and replicas, as far as their clocks agree; CRLs built in
+        // the same second share a number and thisUpdate. Any number is above
+        // the constant 1 that earlier versions used.
+        crl_number: rcgen::SerialNumber::from(now.timestamp() as u64),
         issuing_distribution_point: None,
         revoked_certs,
         key_identifier_method: rcgen::KeyIdMethod::Sha256,
@@ -519,6 +573,8 @@ fn parse_and_validate_csr(role: &PkiRole, csr_pem: &str) -> Result<CsrInfo, PkiE
         reason: format!("CSR signature verification failed: {e}"),
     })?;
 
+    check_csr_key_type(role, &csr.certification_request_info.subject_pki)?;
+
     // Extract CN.
     let common_name = csr
         .certification_request_info
@@ -552,7 +608,17 @@ fn parse_and_validate_csr(role: &PkiRole, csr_pem: &str) -> Result<CsrInfo, PkiE
                                     reason: "role does not allow IP SANs".into(),
                                 });
                             }
-                            _ => {}
+                            GeneralName::IPAddress(_) => {}
+                            // A role constrains DNS names and IP addresses
+                            // only; anything else (URI, email, …) would pass
+                            // into the certificate unchecked.
+                            other => {
+                                return Err(PkiError::RoleConstraintViolated {
+                                    reason: format!(
+                                        "role allows only DNS and IP SANs, not {other}"
+                                    ),
+                                });
+                            }
                         }
                     }
                 }
@@ -564,6 +630,33 @@ fn parse_and_validate_csr(role: &PkiRole, csr_pem: &str) -> Result<CsrInfo, PkiE
         common_name,
         dns_sans,
     })
+}
+
+/// Refuse a CSR whose public key is not of the role's key type. An RSA role
+/// (only stored ones exist; see `KeyType`) takes RSA keys of at least its size.
+fn check_csr_key_type(
+    role: &PkiRole,
+    spki: &x509_parser::x509::SubjectPublicKeyInfo,
+) -> Result<(), PkiError> {
+    use x509_parser::oid_registry::OID_EC_P256;
+    use x509_parser::public_key::PublicKey;
+
+    let allowed = match (&role.key_type, spki.parsed()) {
+        (KeyType::EcdsaP256, Ok(PublicKey::EC(_))) => spki
+            .algorithm
+            .parameters
+            .as_ref()
+            .is_some_and(|p| p.as_oid().is_ok_and(|curve| curve == OID_EC_P256)),
+        (KeyType::Rsa2048, Ok(PublicKey::RSA(key))) => key.key_size() >= 2048,
+        (KeyType::Rsa4096, Ok(PublicKey::RSA(key))) => key.key_size() >= 4096,
+        _ => false,
+    };
+    if !allowed {
+        return Err(PkiError::RoleConstraintViolated {
+            reason: format!("role requires a {} key", role.key_type),
+        });
+    }
+    Ok(())
 }
 
 /// Check whether `name` satisfies the domain policy encoded in `role`.
@@ -811,6 +904,24 @@ mod tests {
         assert!(crl_pem.contains("BEGIN X509 CRL"));
     }
 
+    /// RFC 5280 5.2.3: the CRL number increases with each CRL. It is
+    /// thisUpdate in unix seconds, never the constant 1.
+    #[test]
+    fn crl_number_is_this_update_in_unix_seconds() {
+        let (ca_cert, ca_key) = setup_ca();
+        let before = Utc::now().timestamp();
+        let pem = build_crl_pem(&ca_cert, &ca_key, &[]).unwrap();
+        let der = ::pem::parse(&pem).unwrap();
+        let (_, crl) = x509_parser::parse_x509_crl(der.contents()).unwrap();
+
+        let this_update = crl.last_update().timestamp();
+        assert!(this_update >= before);
+        assert_eq!(
+            crl.crl_number(),
+            Some(&x509_parser::num_bigint::BigUint::from(this_update as u64))
+        );
+    }
+
     #[test]
     fn build_crl_with_revoked_cert() {
         let (ca_cert, ca_key) = setup_ca();
@@ -844,6 +955,116 @@ mod tests {
         let out = sign_csr(&ca_cert, &ca_key, &role, &csr_pem, 3600).unwrap();
         assert!(!out.cert_pem.is_empty());
         assert!(!out.serial.is_empty());
+    }
+
+    /// A CSR for CN=api.example.com with a 2048-bit RSA key (made with
+    /// openssl; the key was discarded). ring cannot generate RSA keys.
+    const RSA_2048_CSR: &str = "\
+-----BEGIN CERTIFICATE REQUEST-----\n\
+MIICjDCCAXQCAQAwGjEYMBYGA1UEAwwPYXBpLmV4YW1wbGUuY29tMIIBIjANBgkq\n\
+hkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAtynEGx6h6NniyvZYlRkKVMxVHU7+aGax\n\
+VquStMVtJC46TgTniYtjVaCxv5c3vXqZgxCnQ40IW8fz6ccUdipAxQyEsht/Rvjq\n\
+4TxdvFiBsAdZUzXHd59TO5iGBoTORuhzAll66SodmzMm37dm8BqaO8m5uvBA10Xs\n\
+jOZkpq3emsN3zIi0ubJoZy00wksQa52Zh8pwuueNzbo8WK102UH7zeNYpUvCQKYs\n\
+BoJf/x0e6nmDKzgtqkiGthMaAbqiVYBjuK3kBRpdMG/c6iGgSJZ4CX21sp/1d8D/\n\
+LDkHOw1XLjU4sNEGrYTuqjLlwgifwAAJF6AkgafIsb26DA/VI28kawIDAQABoC0w\n\
+KwYJKoZIhvcNAQkOMR4wHDAaBgNVHREEEzARgg9hcGkuZXhhbXBsZS5jb20wDQYJ\n\
+KoZIhvcNAQELBQADggEBABnUU96+arbs0XENQ+0xGLda5A8OXR3PgVAP2yQbt9pq\n\
+E4dTMhTTxXdQR/izCq3xD7l0J9OhiuE3mLHEqHguJWGvfq1o/QsrZcK4WTRNCaeU\n\
+1aSpgBjKUbnoK7k5KPh0sC+PgMxi1zXGhSlWBb8lVNHAfaZZpMfPZuoc5eUUOiRb\n\
+ow9z33IlVjJmlejzbi0jZddAPkBsv7g8VQbIcYzFFJq/+eRUSmq6JE0KJMbn/uNz\n\
+lEoQ3uYNUqBiuTPEn+q+Hvs5Gei057KG17RkANk6YVtfgcRUZ0BtbwA3uIkLMPVq\n\
+9JYxpq83smOCF/cFOpZzbF9hmHph/g0hjeFaPH8SO3c=\n\
+-----END CERTIFICATE REQUEST-----\n";
+
+    /// A CSR for CN=api.example.com and the same DNS SAN, adjusted by `edit`.
+    fn csr_with(
+        alg: &'static rcgen::SignatureAlgorithm,
+        edit: impl FnOnce(&mut CertificateParams),
+    ) -> String {
+        let mut params = CertificateParams::default();
+        let mut dn = DistinguishedName::new();
+        dn.push(DnType::CommonName, "api.example.com");
+        params.distinguished_name = dn;
+        params.subject_alt_names = vec![SanType::DnsName("api.example.com".try_into().unwrap())];
+        edit(&mut params);
+        let key = KeyPair::generate_for(alg).unwrap();
+        params.serialize_request(&key).unwrap().pem().unwrap()
+    }
+
+    /// The role, not the CSR, decides what the certificate may be used for: a
+    /// CSR asking for keyCertSign and anyExtendedKeyUsage gets neither.
+    #[test]
+    fn sign_csr_gives_the_role_usages_not_the_csr_ones() {
+        let (ca_cert, ca_key) = setup_ca();
+        let role = test_role(vec!["example.com"], true, true); // server_auth
+        let csr = csr_with(&rcgen::PKCS_ECDSA_P256_SHA256, |p| {
+            p.key_usages = vec![
+                rcgen::KeyUsagePurpose::KeyCertSign,
+                rcgen::KeyUsagePurpose::DigitalSignature,
+            ];
+            p.extended_key_usages = vec![
+                ExtendedKeyUsagePurpose::Any,
+                ExtendedKeyUsagePurpose::CodeSigning,
+            ];
+        });
+
+        let out = sign_csr(&ca_cert, &ca_key, &role, &csr, 3600).unwrap();
+        let der = ::pem::parse(&out.cert_pem).unwrap();
+        let (_, cert) = x509_parser::parse_x509_certificate(der.contents()).unwrap();
+        assert!(
+            cert.key_usage().unwrap().is_none(),
+            "the CSR's key usages must not be copied"
+        );
+        let eku = cert.extended_key_usage().unwrap().unwrap().value;
+        assert!(eku.server_auth, "{eku:?}");
+        assert!(!eku.any && !eku.code_signing, "{eku:?}");
+    }
+
+    /// A CSR must carry a key of the role's type. Stored RSA roles take RSA
+    /// keys of at least their size.
+    #[test]
+    fn sign_csr_refuses_a_key_type_the_role_does_not_allow() {
+        let (ca_cert, ca_key) = setup_ca();
+        let sign = |role: &PkiRole, csr: &str| sign_csr(&ca_cert, &ca_key, role, csr, 3600);
+        let refused = |r: Result<SignCsrOutput, PkiError>| {
+            matches!(r, Err(PkiError::RoleConstraintViolated { .. }))
+        };
+        let p256 = csr_with(&rcgen::PKCS_ECDSA_P256_SHA256, |_| {});
+        let mut role = test_role(vec!["example.com"], true, true);
+
+        assert!(sign(&role, &p256).is_ok());
+        for alg in [&rcgen::PKCS_ECDSA_P384_SHA384, &rcgen::PKCS_ED25519] {
+            assert!(refused(sign(&role, &csr_with(alg, |_| {}))), "{alg:?}");
+        }
+        assert!(refused(sign(&role, RSA_2048_CSR)));
+
+        role.key_type = KeyType::Rsa2048;
+        assert!(sign(&role, RSA_2048_CSR).is_ok());
+        assert!(refused(sign(&role, &p256)));
+
+        role.key_type = KeyType::Rsa4096;
+        assert!(refused(sign(&role, RSA_2048_CSR)));
+    }
+
+    /// A role constrains DNS names and IP addresses; other SANs it cannot
+    /// check are refused rather than copied into the certificate.
+    #[test]
+    fn sign_csr_refuses_sans_the_role_cannot_check() {
+        let (ca_cert, ca_key) = setup_ca();
+        let role = test_role(vec!["example.com"], true, true);
+        for san in [
+            SanType::URI("spiffe://example.com/admin".try_into().unwrap()),
+            SanType::Rfc822Name("root@example.com".try_into().unwrap()),
+        ] {
+            let csr = csr_with(&rcgen::PKCS_ECDSA_P256_SHA256, |p| {
+                p.subject_alt_names.push(san)
+            });
+            assert!(matches!(
+                sign_csr(&ca_cert, &ca_key, &role, &csr, 3600),
+                Err(PkiError::RoleConstraintViolated { .. })
+            ));
+        }
     }
 
     // ---- Domain constraint helpers ------------------------------------------

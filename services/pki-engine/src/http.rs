@@ -127,6 +127,23 @@ fn check_role_name(name: &str) -> Result<(), (StatusCode, Json<ErrorBody>)> {
     Ok(())
 }
 
+/// The key type to generate for a CA or role: `requested`, or ECDSA P-256
+/// when absent. An unknown type, or one the engine cannot generate (RSA), is
+/// refused rather than replaced.
+fn key_type_to_generate(requested: Option<&str>) -> Result<KeyType, PkiError> {
+    let key_type: KeyType = requested
+        .unwrap_or("ecdsa-p256")
+        .parse()
+        .map_err(|reason: String| PkiError::invalid("key_type", reason))?;
+    if key_type != KeyType::EcdsaP256 {
+        return Err(PkiError::invalid(
+            "key_type",
+            format!("{key_type} is not supported: this engine can only generate ecdsa-p256 keys"),
+        ));
+    }
+    Ok(key_type)
+}
+
 // ---------------------------------------------------------------------------
 // Request / Response types
 // ---------------------------------------------------------------------------
@@ -138,7 +155,7 @@ pub struct GenerateCaRequest {
     pub common_name: String,
     /// Validity period in seconds (default: 3 years = 94_608_000).
     pub ttl_seconds: Option<i64>,
-    /// Key type: `"ecdsa-p256"` (default), `"rsa-2048"`, or `"rsa-4096"`.
+    /// Key type: only `"ecdsa-p256"` (the default); anything else is refused.
     pub key_type: Option<String>,
 }
 
@@ -173,9 +190,12 @@ pub struct UpsertRoleRequest {
     pub allow_bare_domains: bool,
     /// Maximum TTL in seconds (default: 86_400 = 1 day).
     pub max_ttl_seconds: Option<i64>,
-    /// Key type for issued leaf certs (default: `"ecdsa-p256"`).
+    /// Key type for issued leaf certs, and the key type a signed CSR must
+    /// have: only `"ecdsa-p256"` (the default); anything else is refused.
     pub key_type: Option<String>,
-    /// Extended key usage strings: `"server_auth"`, `"client_auth"`, `"code_signing"`, etc.
+    /// Extended key usages of every certificate the role issues or signs:
+    /// `"server_auth"`, `"client_auth"`, `"code_signing"`, `"email_protection"`,
+    /// `"time_stamping"`, `"ocsp_signing"`. Any other value is refused.
     #[serde(default)]
     pub key_usages: Vec<String>,
     #[serde(default)]
@@ -313,7 +333,7 @@ pub struct ApiDoc;
     request_body = GenerateCaRequest,
     responses(
         (status = 201, body = GenerateCaResponse),
-        (status = 400, description = "Missing header or invalid key type"),
+        (status = 400, description = "Unknown or unsupported key type"),
         (status = 409, description = "CA already exists for this tenant"),
     ),
     tag = "pki-ca"
@@ -328,12 +348,10 @@ pub async fn generate_ca_handler(
         Err(e) => return e.into_response(),
     };
 
-    let key_type: KeyType = body
-        .key_type
-        .as_deref()
-        .unwrap_or("ecdsa-p256")
-        .parse()
-        .unwrap_or_default();
+    let key_type = match key_type_to_generate(body.key_type.as_deref()) {
+        Ok(k) => k,
+        Err(e) => return pki_error_response(e).into_response(),
+    };
 
     let ttl = body.ttl_seconds.unwrap_or(94_608_000); // 3 years
     let common_name = body.common_name.clone();
@@ -418,7 +436,7 @@ pub async fn get_ca_handler(
     request_body = ImportCaRequest,
     responses(
         (status = 200, body = GetCaResponse),
-        (status = 400, description = "Invalid PEM or key type"),
+        (status = 400, description = "Not a CA certificate, or a key that is not its own"),
     ),
     tag = "pki-ca"
 )]
@@ -432,12 +450,8 @@ pub async fn import_ca_handler(
         Err(e) => return e.into_response(),
     };
 
-    // Validate that the PEM parses — reject obviously wrong input early.
-    if ::pem::parse(&body.cert_pem).is_err() {
-        return pki_error_response(PkiError::InvalidCsr {
-            reason: "cert_pem is not valid PEM".into(),
-        })
-        .into_response();
+    if let Err(e) = ca::check_ca_import(&body.cert_pem, &body.key_pem) {
+        return pki_error_response(e).into_response();
     }
 
     let encrypted_key = {
@@ -500,19 +514,23 @@ pub async fn upsert_role_handler(
         Err(e) => return e.into_response(),
     };
 
-    let key_type: KeyType = body
-        .key_type
-        .as_deref()
-        .unwrap_or("ecdsa-p256")
-        .parse()
-        .unwrap_or_default();
+    let key_type = match key_type_to_generate(body.key_type.as_deref()) {
+        Ok(k) => k,
+        Err(e) => return pki_error_response(e).into_response(),
+    };
 
-    // Parse key_usages from strings — unrecognised strings are silently dropped.
-    let key_usages: Vec<KeyUsage> = body
+    let key_usages: Vec<KeyUsage> = match body
         .key_usages
         .iter()
-        .filter_map(|s| serde_json::from_value(serde_json::Value::String(s.clone())).ok())
-        .collect();
+        .map(|s| {
+            serde_json::from_value(serde_json::Value::String(s.clone()))
+                .map_err(|_| PkiError::invalid("key_usages", format!("unknown key usage {s:?}")))
+        })
+        .collect()
+    {
+        Ok(u) => u,
+        Err(e) => return pki_error_response(e).into_response(),
+    };
 
     let now = Utc::now();
     let role = PkiRole {
@@ -616,6 +634,7 @@ pub async fn delete_role_handler(
         (status = 200, body = IssueResponse),
         (status = 400, description = "Role constraint violated or invalid params"),
         (status = 404, description = "Role or CA not found"),
+        (status = 500, description = "The certificate could not be recorded, so it is not returned"),
     ),
     tag = "pki-issue"
 )]
@@ -715,8 +734,10 @@ pub async fn issue_handler(
         created_at: Utc::now(),
     };
 
+    // A certificate the store has no record of could never be revoked.
     if let Err(e) = state.store.record_cert(cert_record).await {
-        tracing::error!(error = %e, "failed to record issued certificate");
+        tracing::error!(error = %e, "failed to record issued certificate; not returning it");
+        return pki_error_response(e).into_response();
     }
 
     (
@@ -744,6 +765,7 @@ pub async fn issue_handler(
         (status = 200, body = SignCsrResponse),
         (status = 400, description = "Invalid CSR or role constraint violated"),
         (status = 404, description = "Role or CA not found"),
+        (status = 500, description = "The certificate could not be recorded, so it is not returned"),
     ),
     tag = "pki-issue"
 )]
@@ -828,7 +850,8 @@ pub async fn sign_csr_handler(
     };
 
     if let Err(e) = state.store.record_cert(cert_record).await {
-        tracing::error!(error = %e, "failed to record CSR-signed certificate");
+        tracing::error!(error = %e, "failed to record CSR-signed certificate; not returning it");
+        return pki_error_response(e).into_response();
     }
 
     (
@@ -1050,5 +1073,353 @@ mod tests {
         let refused = generate(headers).await.into_response();
         assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert!(store.get_ca("acme").await.is_err(), "no CA may be created");
+    }
+
+    // ---- Handlers past a policy-engine that allows everything ---------------
+
+    use crate::policy_client::policy_proto::policy_service_server::{
+        PolicyService, PolicyServiceServer,
+    };
+    use crate::policy_client::policy_proto::*;
+    use crate::types::IssuedCert;
+    use tonic::{Request, Response, Status};
+
+    struct AllowAll;
+
+    #[tonic::async_trait]
+    impl PolicyService for AllowAll {
+        async fn authorize(
+            &self,
+            _: Request<AuthorizeRequest>,
+        ) -> Result<Response<AuthorizeResponse>, Status> {
+            Ok(Response::new(AuthorizeResponse {
+                allowed: true,
+                ..Default::default()
+            }))
+        }
+        async fn put_policy(
+            &self,
+            _: Request<PutPolicyRequest>,
+        ) -> Result<Response<PutPolicyResponse>, Status> {
+            Err(Status::unimplemented("test"))
+        }
+        async fn delete_policy(
+            &self,
+            _: Request<DeletePolicyRequest>,
+        ) -> Result<Response<DeletePolicyResponse>, Status> {
+            Err(Status::unimplemented("test"))
+        }
+        async fn list_policies(
+            &self,
+            _: Request<ListPoliciesRequest>,
+        ) -> Result<Response<ListPoliciesResponse>, Status> {
+            Err(Status::unimplemented("test"))
+        }
+        async fn get_policy(
+            &self,
+            _: Request<GetPolicyRequest>,
+        ) -> Result<Response<GetPolicyResponse>, Status> {
+            Err(Status::unimplemented("test"))
+        }
+    }
+
+    /// State over `store`, with a policy-engine that allows every request.
+    async fn allowed(store: Arc<dyn PkiStore>) -> AppState {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let incoming =
+            tonic::transport::server::TcpIncoming::from_listener(listener, true, None).unwrap();
+        tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_service(PolicyServiceServer::new(AllowAll))
+                .serve_with_incoming(incoming),
+        );
+        AppState {
+            store,
+            kek: Arc::new(RootKek::new_for_test([7; 32])),
+            policy: PolicyClient::new(format!("http://{addr}")),
+        }
+    }
+
+    /// Headers with a token for tenant `acme`.
+    fn acme() -> HeaderMap {
+        const SECRET: &str = "test-secret-at-least-32-bytes-long!!";
+        std::env::set_var("VAULT_JWT_SECRET", SECRET);
+        let token = jsonwebtoken::encode(
+            &jsonwebtoken::Header::default(),
+            &serde_json::json!({
+                "sub": "key-1",
+                "tenant_id": "acme",
+                "policies": ["default"],
+                "exp": Utc::now().timestamp() + 3600,
+            }),
+            &jsonwebtoken::EncodingKey::from_secret(SECRET.as_bytes()),
+        )
+        .unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert("authorization", format!("Bearer {token}").parse().unwrap());
+        headers
+    }
+
+    async fn body(response: axum::response::Response) -> String {
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        String::from_utf8(bytes.to_vec()).unwrap()
+    }
+
+    async fn generate_ca(state: &AppState, key_type: Option<&str>) -> axum::response::Response {
+        generate_ca_handler(
+            State(state.clone()),
+            acme(),
+            Json(GenerateCaRequest {
+                common_name: "Acme Root".into(),
+                ttl_seconds: None,
+                key_type: key_type.map(String::from),
+            }),
+        )
+        .await
+        .into_response()
+    }
+
+    async fn upsert_role(
+        state: &AppState,
+        key_type: Option<&str>,
+        key_usages: &[&str],
+    ) -> axum::response::Response {
+        upsert_role_handler(
+            State(state.clone()),
+            Path("web".into()),
+            acme(),
+            Json(UpsertRoleRequest {
+                allowed_domains: vec!["example.com".into()],
+                allow_subdomains: true,
+                allow_bare_domains: false,
+                max_ttl_seconds: None,
+                key_type: key_type.map(String::from),
+                key_usages: key_usages.iter().map(|u| u.to_string()).collect(),
+                allow_ip_sans: false,
+            }),
+        )
+        .await
+        .into_response()
+    }
+
+    /// A key type the engine does not know, or cannot generate, is refused
+    /// with 400 on a CA and on a role, never replaced by ECDSA.
+    #[tokio::test]
+    async fn unknown_and_unsupported_key_types_are_refused() {
+        let store = Arc::new(InMemoryPkiStore::new());
+        let state = allowed(store.clone()).await;
+
+        for key_type in ["rsa-2048", "rsa-4096", "ed25519", "bogus"] {
+            let ca = generate_ca(&state, Some(key_type)).await;
+            assert_eq!(ca.status(), StatusCode::BAD_REQUEST, "{key_type}");
+            assert!(
+                body(ca).await.contains("validation error: key_type"),
+                "{key_type} must be refused as a request error"
+            );
+            let role = upsert_role(&state, Some(key_type), &["server_auth"]).await;
+            assert_eq!(role.status(), StatusCode::BAD_REQUEST, "{key_type}");
+        }
+        assert!(store.get_ca("acme").await.is_err());
+        assert!(store.get_role("acme", "web").await.is_err());
+
+        let ca = generate_ca(&state, None).await;
+        assert_eq!(ca.status(), StatusCode::CREATED);
+        let role = upsert_role(&state, Some("ecdsa-p256"), &["server_auth"]).await;
+        assert_eq!(role.status(), StatusCode::OK);
+    }
+
+    /// An unknown key usage is refused, not dropped.
+    #[tokio::test]
+    async fn unknown_key_usages_are_refused() {
+        let store = Arc::new(InMemoryPkiStore::new());
+        let state = allowed(store.clone()).await;
+
+        let role = upsert_role(&state, None, &["server_auth", "server-auth"]).await;
+        assert_eq!(role.status(), StatusCode::BAD_REQUEST);
+        assert!(body(role).await.contains("server-auth"));
+        assert!(store.get_role("acme", "web").await.is_err());
+
+        let role = upsert_role(&state, None, &["server_auth", "client_auth"]).await;
+        assert_eq!(role.status(), StatusCode::OK);
+        let stored = store.get_role("acme", "web").await.unwrap();
+        assert_eq!(
+            stored.key_usages,
+            vec![KeyUsage::ServerAuth, KeyUsage::ClientAuth]
+        );
+    }
+
+    /// An in-memory store whose record_cert always fails.
+    struct NoRecord(InMemoryPkiStore);
+
+    #[async_trait::async_trait]
+    impl PkiStore for NoRecord {
+        async fn create_ca(&self, ca: TenantCa) -> Result<(), PkiError> {
+            self.0.create_ca(ca).await
+        }
+        async fn get_ca(&self, tenant_id: &str) -> Result<TenantCa, PkiError> {
+            self.0.get_ca(tenant_id).await
+        }
+        async fn upsert_ca(&self, ca: TenantCa) -> Result<(), PkiError> {
+            self.0.upsert_ca(ca).await
+        }
+        async fn upsert_role(&self, role: PkiRole) -> Result<(), PkiError> {
+            self.0.upsert_role(role).await
+        }
+        async fn get_role(&self, tenant_id: &str, name: &str) -> Result<PkiRole, PkiError> {
+            self.0.get_role(tenant_id, name).await
+        }
+        async fn delete_role(&self, tenant_id: &str, name: &str) -> Result<(), PkiError> {
+            self.0.delete_role(tenant_id, name).await
+        }
+        async fn record_cert(&self, _: IssuedCert) -> Result<(), PkiError> {
+            Err(PkiError::Vault(wslvault_core::VaultError::Database {
+                reason: "connection reset".into(),
+            }))
+        }
+        async fn revoke_cert(&self, tenant_id: &str, serial: &str) -> Result<(), PkiError> {
+            self.0.revoke_cert(tenant_id, serial).await
+        }
+        async fn list_active_certs(&self, tenant_id: &str) -> Result<Vec<IssuedCert>, PkiError> {
+            self.0.list_active_certs(tenant_id).await
+        }
+        async fn list_revoked_certs(&self, tenant_id: &str) -> Result<Vec<IssuedCert>, PkiError> {
+            self.0.list_revoked_certs(tenant_id).await
+        }
+    }
+
+    /// A certificate that could not be recorded could never be revoked, so
+    /// it is not returned: issue and sign answer 500 without it.
+    #[tokio::test]
+    async fn an_unrecorded_certificate_is_not_returned() {
+        let state = allowed(Arc::new(NoRecord(InMemoryPkiStore::new()))).await;
+        assert_eq!(
+            generate_ca(&state, None).await.status(),
+            StatusCode::CREATED
+        );
+        assert_eq!(
+            upsert_role(&state, None, &["server_auth"]).await.status(),
+            StatusCode::OK
+        );
+
+        let issued = issue_handler(
+            State(state.clone()),
+            Path("web".into()),
+            acme(),
+            Json(IssueRequest {
+                common_name: "api.example.com".into(),
+                alt_names: vec![],
+                ip_sans: vec![],
+                ttl_seconds: None,
+            }),
+        )
+        .await
+        .into_response();
+        assert_eq!(issued.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(!body(issued).await.contains("BEGIN"));
+
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let mut params = rcgen::CertificateParams::new(vec!["api.example.com".into()]).unwrap();
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, "api.example.com");
+        let csr = params.serialize_request(&key).unwrap().pem().unwrap();
+        let signed = sign_csr_handler(
+            State(state.clone()),
+            Path("web".into()),
+            acme(),
+            Json(SignCsrRequest {
+                csr,
+                ttl_seconds: None,
+            }),
+        )
+        .await
+        .into_response();
+        assert_eq!(signed.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(!body(signed).await.contains("BEGIN"));
+    }
+
+    /// Import takes only a CA certificate together with its own private key,
+    /// in a form the engine can issue from; anything else is 400 and leaves
+    /// the tenant's CA as it was.
+    #[tokio::test]
+    async fn import_takes_only_a_ca_with_its_own_key() {
+        let store = Arc::new(InMemoryPkiStore::new());
+        let state = allowed(store.clone()).await;
+        let import = |cert_pem: &str, key_pem: &str| {
+            import_ca_handler(
+                State(state.clone()),
+                acme(),
+                Json(ImportCaRequest {
+                    cert_pem: cert_pem.into(),
+                    key_pem: key_pem.into(),
+                }),
+            )
+        };
+
+        let ca = ca::generate_ca("Acme Root", 3600, &KeyType::EcdsaP256).unwrap();
+        let other = ca::generate_ca("Other Root", 3600, &KeyType::EcdsaP256).unwrap();
+        let role = PkiRole {
+            tenant_id: "acme".into(),
+            name: "web".into(),
+            allowed_domains: vec!["example.com".into()],
+            allow_subdomains: true,
+            allow_bare_domains: false,
+            max_ttl_seconds: 3600,
+            key_type: KeyType::EcdsaP256,
+            key_usages: vec![KeyUsage::ServerAuth],
+            allow_ip_sans: false,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        let leaf = ca::issue_leaf(
+            &ca.cert_pem,
+            &ca.key_pem,
+            &role,
+            "api.example.com",
+            &[],
+            &[],
+            3600,
+        )
+        .unwrap();
+        // A CA certificate rcgen cannot rebuild as an issuer: a SAN with a
+        // registeredID name (1.2.3.4).
+        let unusable = {
+            let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+            let mut params = rcgen::CertificateParams::default();
+            params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+            params.custom_extensions = vec![rcgen::CustomExtension::from_oid_content(
+                &[2, 5, 29, 17],
+                vec![0x30, 0x05, 0x88, 0x03, 0x2a, 0x03, 0x04],
+            )];
+            let cert = params.self_signed(&key).unwrap();
+            (cert.pem(), key.serialize_pem())
+        };
+
+        for (what, cert_pem, key_pem) in [
+            ("not PEM", "not a certificate", ca.key_pem.as_str()),
+            (
+                "a leaf",
+                leaf.cert_pem.as_str(),
+                leaf.private_key_pem.as_str(),
+            ),
+            (
+                "another CA's key",
+                ca.cert_pem.as_str(),
+                other.key_pem.as_str(),
+            ),
+            ("not a key", ca.cert_pem.as_str(), "not a key"),
+            ("unusable", unusable.0.as_str(), unusable.1.as_str()),
+        ] {
+            let r = import(cert_pem, key_pem).await.into_response();
+            assert_eq!(r.status(), StatusCode::BAD_REQUEST, "{what}");
+            assert!(store.get_ca("acme").await.is_err(), "{what} was stored");
+        }
+
+        let r = import(&ca.cert_pem, &ca.key_pem).await.into_response();
+        assert_eq!(r.status(), StatusCode::OK);
+        assert_eq!(store.get_ca("acme").await.unwrap().cert_pem, ca.cert_pem);
     }
 }

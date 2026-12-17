@@ -7,16 +7,21 @@ use serde::{Deserialize, Serialize};
 // Key type
 // ---------------------------------------------------------------------------
 
-/// Supported asymmetric key types for CA and leaf certificate generation.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// Asymmetric key types a role or CA may name.
+///
+/// Only `EcdsaP256` can be generated: rcgen is built with ring, which signs
+/// with RSA keys but cannot generate them. The RSA variants are refused when
+/// a CA or role is created, and exist so that roles stored before that rule
+/// still load (`pki.pki_roles.key_type` allows them). Such a role cannot
+/// issue, and signs only RSA CSRs of at least its size.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum KeyType {
-    /// ECDSA with NIST P-256 curve (default; compact and fast).
-    #[default]
+    /// ECDSA with NIST P-256 curve.
     EcdsaP256,
     /// RSA with 2048-bit modulus.
     Rsa2048,
-    /// RSA with 4096-bit modulus (stronger but slower signing/verification).
+    /// RSA with 4096-bit modulus.
     Rsa4096,
 }
 
