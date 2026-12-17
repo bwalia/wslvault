@@ -197,8 +197,11 @@ pub struct UpsertRoleRequest {
     /// usages: `"server_auth"`, `"client_auth"`, `"code_signing"`,
     /// `"email_protection"`, `"time_stamping"`, `"ocsp_signing"`; key usages:
     /// `"digital_signature"`, `"key_encipherment"`. Any other value is
-    /// refused. Absent: `server_auth`, `client_auth`, `digital_signature` and
-    /// `key_encipherment`. An empty list gives certificates no usage limit.
+    /// refused. Absent: `server_auth` and `client_auth`. A list without an
+    /// extended key usage (empty, or key usages only) gives certificates no
+    /// usage limit. `key_encipherment` does not belong on an ECDSA key.
+    /// Versions before this one read a role holding either key usage as one
+    /// with no usages at all.
     #[serde(default)]
     pub key_usages: Option<Vec<String>>,
     #[serde(default)]
@@ -1245,12 +1248,7 @@ mod tests {
 
         let created = upsert_role(&state, None, None).await;
         assert_eq!(created.status(), StatusCode::OK);
-        let defaults = serde_json::json!([
-            "server_auth",
-            "client_auth",
-            "digital_signature",
-            "key_encipherment"
-        ]);
+        let defaults = serde_json::json!(["server_auth", "client_auth"]);
         let created: serde_json::Value = serde_json::from_str(&body(created).await).unwrap();
         assert_eq!(created["key_usages"], defaults);
 
@@ -1506,9 +1504,19 @@ mod tests {
                 rcgen::KeyUsagePurpose::CrlSign,
             ]
         });
+        let no_crl_sign = ca_with(|p| {
+            p.key_usages = vec![
+                rcgen::KeyUsagePurpose::KeyCertSign,
+                rcgen::KeyUsagePurpose::DigitalSignature,
+            ]
+        });
         let expired = ca_with(|p| {
             p.not_before = rcgen::date_time_ymd(2020, 1, 1);
             p.not_after = rcgen::date_time_ymd(2021, 1, 1);
+        });
+        let not_yet_valid = ca_with(|p| {
+            p.not_before = rcgen::date_time_ymd(2099, 1, 1);
+            p.not_after = rcgen::date_time_ymd(2100, 1, 1);
         });
         // Two OUs (a custom type with the OU OID adds the second); rcgen keeps
         // one when it rebuilds the subject, so a leaf's issuer would differ.
@@ -1545,7 +1553,19 @@ mod tests {
                 no_cert_sign.1.as_str(),
                 cert,
             ),
+            (
+                "no cRLSign",
+                no_crl_sign.0.as_str(),
+                no_crl_sign.1.as_str(),
+                cert,
+            ),
             ("expired", expired.0.as_str(), expired.1.as_str(), cert),
+            (
+                "not yet valid",
+                not_yet_valid.0.as_str(),
+                not_yet_valid.1.as_str(),
+                cert,
+            ),
             ("two OUs", two_ous.0.as_str(), two_ous.1.as_str(), cert),
             (
                 "two certificates",
@@ -1571,5 +1591,67 @@ mod tests {
         let r = import(&ca.cert_pem, &ca.key_pem).await.into_response();
         assert_eq!(r.status(), StatusCode::OK);
         assert_eq!(store.get_ca("acme").await.unwrap().cert_pem, ca.cert_pem);
+
+        // An intermediate CA, whose issuer is not its subject, imports too.
+        let root_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let mut root = rcgen::CertificateParams::default();
+        root.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let root = root.self_signed(&root_key).unwrap();
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let mut params = rcgen::CertificateParams::default();
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        params.distinguished_name = rcgen::DistinguishedName::new();
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, "Acme Intermediate");
+        let intermediate = params.signed_by(&key, &root, &root_key).unwrap().pem();
+        let r = import(&intermediate, &key.serialize_pem())
+            .await
+            .into_response();
+        assert_eq!(r.status(), StatusCode::OK);
+        assert_eq!(store.get_ca("acme").await.unwrap().cert_pem, intermediate);
+    }
+
+    /// The CRL names its CA by the CA's own subjectKeyIdentifier, so that
+    /// verifiers find it: an imported (openssl) CA's is a 20-byte SHA-1,
+    /// not the SHA-256 rcgen would derive.
+    #[tokio::test]
+    async fn the_crl_of_an_imported_ca_carries_its_key_identifier() {
+        let state = allowed(Arc::new(InMemoryPkiStore::new())).await;
+        let ski = vec![0x5a; 20];
+        let (cert_pem, key_pem) =
+            ca_with(|p| p.key_identifier_method = rcgen::KeyIdMethod::PreSpecified(ski.clone()));
+        let r = import_ca_handler(
+            State(state.clone()),
+            acme(),
+            Json(ImportCaRequest { cert_pem, key_pem }),
+        )
+        .await
+        .into_response();
+        assert_eq!(r.status(), StatusCode::OK);
+        upsert_role(&state, None, None).await;
+        let issued: serde_json::Value =
+            serde_json::from_str(&body(issue(&state, &[]).await).await).unwrap();
+        let serial = issued["serial"].as_str().unwrap().to_string();
+        let r = revoke_handler(State(state.clone()), acme(), Json(RevokeRequest { serial }))
+            .await
+            .into_response();
+        assert_eq!(r.status(), StatusCode::OK);
+
+        let r = crl_handler(State(state), acme()).await.into_response();
+        assert_eq!(r.status(), StatusCode::OK);
+        let der = ::pem::parse(body(r).await).unwrap().into_contents();
+        let (_, crl) = x509_parser::parse_x509_crl(&der).unwrap();
+        assert_eq!(crl.iter_revoked_certificates().count(), 1);
+        let aki = crl
+            .extensions()
+            .iter()
+            .find_map(|e| match e.parsed_extension() {
+                x509_parser::extensions::ParsedExtension::AuthorityKeyIdentifier(aki) => {
+                    aki.key_identifier.as_ref().map(|k| k.0)
+                }
+                _ => None,
+            });
+        assert_eq!(aki, Some(ski.as_slice()));
     }
 }

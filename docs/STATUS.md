@@ -361,7 +361,7 @@ dirs in the repo. Nothing exercises a real database, a real gRPC call, or a real
 | crypto-service | 21 | Good. KMS test `#[ignore]`d |
 | policy-engine | 19 | **0 in `http.rs`** — which is why P0-3 survives |
 | mcp-server | 18 | All in `jsonrpc.rs`; `tools.rs` untested |
-| pki-engine | 34 | `ca.rs`, the handlers in `http.rs` (behind a test policy-engine) and the stores (2 against Postgres). RSA test ignored |
+| pki-engine | 38 | `ca.rs`, the handlers in `http.rs` (behind a test policy-engine) and the stores (2 against Postgres). RSA test ignored |
 | replication-agent | 14 | All in `conflict.rs`; applier/consumer/producer untested |
 | k8s-operator | 13 | All in `policy_controller.rs` |
 | secret-engine | 10 | Store only; **no rotation, HTTP, or gRPC tests** |

@@ -54,7 +54,13 @@ impl std::str::FromStr for KeyType {
 // ---------------------------------------------------------------------------
 
 /// The usages a role gives its certificates: extended key usages (the
-/// first six) and key usages (the last two), in one list.
+/// first six) and key usages (the last two), in one list. A role that holds
+/// only key usages gives its certificates no extendedKeyUsage, which leaves
+/// them good for any purpose.
+///
+/// Versions before `DigitalSignature` and `KeyEncipherment` existed read a
+/// stored list holding either as empty: unrestricted. So the defaults hold
+/// extended key usages only.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum KeyUsage {
@@ -69,14 +75,10 @@ pub enum KeyUsage {
 }
 
 impl KeyUsage {
-    /// What a role created without `key_usages` gets: Vault's defaults.
-    /// Without any, a certificate would be good for every usage.
-    pub const DEFAULTS: [KeyUsage; 4] = [
-        KeyUsage::ServerAuth,
-        KeyUsage::ClientAuth,
-        KeyUsage::DigitalSignature,
-        KeyUsage::KeyEncipherment,
-    ];
+    /// What a role created without `key_usages` gets: the extended key
+    /// usages of Vault's defaults. Without any, a certificate would be good
+    /// for every usage.
+    pub const DEFAULTS: [KeyUsage; 2] = [KeyUsage::ServerAuth, KeyUsage::ClientAuth];
 }
 
 // ---------------------------------------------------------------------------
