@@ -1176,9 +1176,9 @@ mod tests {
         )
         .await
         .unwrap_err();
-        // Roll back before the next write: a dropped transaction rolls back
-        // only once its connection returns to the pool, so its locks could
-        // still be held, and the write would see the rotation pending.
+        // Roll back before the next write: a dropped transaction's ROLLBACK is
+        // sent later, by the task returning its connection to the pool, so its
+        // locks could still be held and the write would see the rotation pending.
         writing.rollback().await.unwrap();
         holding.rollback().await.unwrap();
         assert!(matches!(err, VaultError::RotationPending { .. }), "{err:?}");
