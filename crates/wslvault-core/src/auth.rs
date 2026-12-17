@@ -164,11 +164,24 @@ type PublishedKey = (Vec<u8>, Option<String>);
 /// Every fetch, for a stale set or an unknown `kid`, is at most once every
 /// [`JWKS_MIN_REFETCH`], so an unrecognised `kid` — which is what a forged
 /// token looks like — cannot be used to hammer the identity-service.
+///
+/// An unknown `kid` is also what a key minted a moment ago looks like: the
+/// identity-service creates a tenant's key at its first token. So an unknown
+/// `kid` is refused only once a fetch that started after its request arrived
+/// lacks it, waiting out the floor if need be. Refusing it inside the floor
+/// turned away a new tenant's first token for up to 10 s. Fetches never
+/// overlap, and one serves every request queued behind it. At most
+/// [`JWKS_MAX_WAITING`] requests wait; past that an unknown `kid` is refused
+/// at once, so forged ones cannot pile up held connections. A known key never
+/// waits for a fetch.
 struct JwksCache {
     /// `None` reads [`JWKS_URL_ENV`] at each fetch.
     url: Option<String>,
     published: tokio::sync::RwLock<Published>,
-    last_fetch: tokio::sync::Mutex<Option<std::time::Instant>>,
+    /// Held across a fetch, so that requests queued on it share the result.
+    fetches: tokio::sync::Mutex<Fetches>,
+    /// Requests with an unknown `kid` waiting for a fetch.
+    waiting: tokio::sync::Semaphore,
 }
 
 #[derive(Default)]
@@ -177,8 +190,22 @@ struct Published {
     fetched_at: Option<std::time::Instant>,
 }
 
+#[derive(Default)]
+struct Fetches {
+    /// When the last fetch started, finished or not: the floor runs from here.
+    started: Option<std::time::Instant>,
+    /// When the last fetch that finished, succeeded or failed, started. A
+    /// request that arrived before then has its answer. A fetch abandoned
+    /// midway (its request was dropped) answers nobody.
+    finished: Option<std::time::Instant>,
+}
+
 /// Floor on how often the JWKS is fetched, whatever triggers the fetch.
 const JWKS_MIN_REFETCH: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Most requests held waiting for a fetch to find their `kid`. Each is held at
+/// most [`JWKS_MIN_REFETCH`] plus the fetch.
+const JWKS_MAX_WAITING: usize = 1024;
 
 /// How long a fetched key set is trusted before it is fetched again.
 pub const JWKS_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(300);
@@ -242,23 +269,49 @@ impl JwksCache {
         Self {
             url,
             published: tokio::sync::RwLock::new(Published::default()),
-            last_fetch: tokio::sync::Mutex::new(None),
+            fetches: tokio::sync::Mutex::new(Fetches::default()),
+            waiting: tokio::sync::Semaphore::new(JWKS_MAX_WAITING),
         }
     }
 
     async fn public_key_for(&self, kid: &str) -> Result<PublishedKey, AuthFailure> {
-        {
+        let arrived = std::time::Instant::now();
+        let known = {
             let published = self.published.read().await;
             let fresh = published
                 .fetched_at
                 .is_some_and(|t| t.elapsed() < JWKS_CACHE_TTL);
-            if let (true, Some(k)) = (fresh, published.keys.get(kid)) {
-                return Ok(k.clone());
+            match published.keys.get(kid) {
+                Some(k) if fresh => return Ok(k.clone()),
+                k => k.is_some(),
             }
-        }
+        };
 
         // A failed or rate-limited re-fetch leaves the old set in place.
-        let refreshed = self.refresh().await;
+        let refreshed = if known {
+            // An expired set. If another request is fetching, the key already
+            // known verifies meanwhile: a slow identity-service holds up nobody.
+            match self.fetches.try_lock() {
+                Ok(mut fetches) => self.refresh(&mut fetches, false).await,
+                Err(_) => Ok(()),
+            }
+        } else {
+            let Ok(_waiting) = self.waiting.try_acquire() else {
+                return Err(AuthFailure(format!(
+                    "token signed by an unknown key {kid:?}; too many requests are already \
+                     waiting for the key set"
+                )));
+            };
+            // Queues behind a fetch in flight, which may bring the key.
+            let mut fetches = self.fetches.lock().await;
+            if fetches.finished.is_some_and(|t| t >= arrived)
+                || self.published.read().await.keys.contains_key(kid)
+            {
+                Ok(())
+            } else {
+                self.refresh(&mut fetches, true).await
+            }
+        };
         let published = self.published.read().await;
         let Some(k) = published.keys.get(kid) else {
             refreshed?;
@@ -281,7 +334,10 @@ impl JwksCache {
         Ok(k.clone())
     }
 
-    async fn refresh(&self) -> Result<(), AuthFailure> {
+    /// Fetch the key set, at most once every [`JWKS_MIN_REFETCH`]. Inside the
+    /// floor this sleeps until it ends if `wait`, and otherwise fetches
+    /// nothing. `fetches` is the caller's guard, held across the fetch.
+    async fn refresh(&self, fetches: &mut Fetches, wait: bool) -> Result<(), AuthFailure> {
         let url = match &self.url {
             Some(u) => u.clone(),
             None => std::env::var(JWKS_URL_ENV).map_err(|_| {
@@ -293,21 +349,27 @@ impl JwksCache {
 
         // Rate-limit: an unknown kid is what a forged token looks like, and it
         // must not become a way to generate load on the identity-service.
-        {
-            let mut last = self.last_fetch.lock().await;
-            if let Some(t) = *last {
-                if t.elapsed() < JWKS_MIN_REFETCH {
+        if let Some(next) = fetches.started.map(|t| t + JWKS_MIN_REFETCH) {
+            if std::time::Instant::now() < next {
+                if !wait {
                     return Ok(());
                 }
+                tokio::time::sleep_until(next.into()).await;
             }
-            *last = Some(std::time::Instant::now());
         }
+        let started = std::time::Instant::now();
+        fetches.started = Some(started);
+        let fetched = self.fetch(&url).await;
+        fetches.finished = Some(started);
+        fetched
+    }
 
+    async fn fetch(&self, url: &str) -> Result<(), AuthFailure> {
         let doc: JwksDoc = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(5))
             .build()
             .map_err(|e| AuthFailure(format!("could not build the JWKS client: {e}")))?
-            .get(&url)
+            .get(url)
             .send()
             .await
             .and_then(|r| r.error_for_status())
@@ -1183,8 +1245,12 @@ mod tests {
         );
     }
 
-    /// Serve `doc` at `/jwks`, and at `/gone` with a 404 status, for the life
-    /// of the test. The sender changes the document; the counter counts hits.
+    /// How long `/slow` takes to answer.
+    const SLOW: std::time::Duration = std::time::Duration::from_secs(1);
+
+    /// Serve `doc` at `/jwks`, at `/slow` after [`SLOW`], and at `/gone` with
+    /// a 404 status, for the life of the test. The sender changes the
+    /// document; the counter counts hits on `/jwks` and `/slow`.
     async fn jwks_server(
         doc: serde_json::Value,
     ) -> (
@@ -1195,6 +1261,7 @@ mod tests {
         let (tx, rx) = tokio::sync::watch::channel(doc);
         let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let (rx404, counter) = (rx.clone(), hits.clone());
+        let (rx_slow, slow_counter) = (rx.clone(), hits.clone());
         let app = axum::Router::new()
             .route(
                 "/jwks",
@@ -1202,6 +1269,17 @@ mod tests {
                     counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     let doc = rx.borrow().clone();
                     async move { axum::Json(doc) }
+                }),
+            )
+            .route(
+                "/slow",
+                axum::routing::get(move || {
+                    slow_counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let doc = rx_slow.borrow().clone();
+                    async move {
+                        tokio::time::sleep(SLOW).await;
+                        axum::Json(doc)
+                    }
                 }),
             )
             .route(
@@ -1234,7 +1312,102 @@ mod tests {
             .checked_sub(JWKS_CACHE_TTL + std::time::Duration::from_secs(1))
             .unwrap();
         cache.published.write().await.fetched_at = Some(long_ago);
-        *cache.last_fetch.lock().await = None;
+        cache.fetches.lock().await.started = None;
+    }
+
+    /// Age the cache past its TTL, with `left` of the refetch floor to run.
+    async fn expire_inside_floor(cache: &JwksCache, left: std::time::Duration) {
+        expire(cache).await;
+        cache.fetches.lock().await.started =
+            std::time::Instant::now().checked_sub(JWKS_MIN_REFETCH - left);
+    }
+
+    /// A tenant's first token is signed by a key minted moments before, and
+    /// often moments after this verifier last fetched the set. It used to be
+    /// refused ("token signed by an unknown key") until the refetch floor
+    /// passed. Now it waits for the floor's end, and every request for the new
+    /// key shares one fetch. Meanwhile a known key keeps verifying from the
+    /// expired set, without waiting.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_key_minted_just_after_a_fetch_is_accepted() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let t = "0190c0de-0000-7000-8000-000000000001";
+        let (url, server, hits) =
+            jwks_server(serde_json::json!({ "keys": [jwk("old", Some(t))] })).await;
+        let cache = std::sync::Arc::new(JwksCache::new(Some(url)));
+        assert!(cache.public_key_for("old").await.is_ok());
+        server.send_replace(serde_json::json!({
+            "keys": [jwk("old", Some(t)), jwk("new", Some(t))]
+        }));
+        let started = std::time::Instant::now();
+        let left = std::time::Duration::from_millis(500);
+        expire_inside_floor(&cache, left).await;
+        let known_is_served_at_once = || async {
+            let known = std::time::Instant::now();
+            assert!(cache.public_key_for("old").await.is_ok());
+            assert!(
+                known.elapsed() < std::time::Duration::from_millis(250),
+                "a known key must not wait for the floor"
+            );
+        };
+        known_is_served_at_once().await;
+
+        let calls: Vec<_> = (0..20)
+            .map(|_| {
+                let cache = cache.clone();
+                tokio::spawn(async move { cache.public_key_for("new").await })
+            })
+            .collect();
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        known_is_served_at_once().await;
+        for call in calls {
+            let got = tokio::time::timeout(std::time::Duration::from_secs(5), call)
+                .await
+                .expect("one fetch at the floor's end serves every request")
+                .unwrap();
+            assert_eq!(got.unwrap().1.as_deref(), Some(t));
+        }
+        assert!(started.elapsed() >= left, "the floor still holds");
+        assert_eq!(hits.load(SeqCst), 2, "one fetch for the new key");
+    }
+
+    /// A fetch in flight serves the requests that arrive during it, and holds
+    /// up no request for a key already known, even on an expired set. A
+    /// request for a new key that arrived during a fetch used to be refused at
+    /// once; at a cold start that was every request but the first.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_fetch_in_flight_holds_up_no_known_key() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let (url, server, hits) =
+            jwks_server(serde_json::json!({ "keys": [jwk("old", None)] })).await;
+        let cache = std::sync::Arc::new(JwksCache::new(Some(url.replace("/jwks", "/slow"))));
+        assert!(cache.public_key_for("old").await.is_ok());
+        server.send_replace(serde_json::json!({
+            "keys": [jwk("old", None), jwk("new", None)]
+        }));
+        expire(&cache).await;
+
+        let spawn = |kid: &'static str| {
+            let cache = cache.clone();
+            tokio::spawn(async move { cache.public_key_for(kid).await })
+        };
+        let first = spawn("new");
+        tokio::time::sleep(SLOW / 4).await;
+        let during = spawn("new");
+        let known = std::time::Instant::now();
+        assert!(cache.public_key_for("old").await.is_ok());
+        assert!(
+            known.elapsed() < SLOW / 4,
+            "a known key must not wait for a fetch in flight"
+        );
+        for call in [first, during] {
+            tokio::time::timeout(SLOW * 3, call)
+                .await
+                .expect("the fetch in flight serves a request that arrived during it")
+                .unwrap()
+                .unwrap();
+        }
+        assert_eq!(hits.load(SeqCst), 2, "one fetch between them");
     }
 
     /// A key the identity-service stops publishing must stop verifying once
@@ -1288,13 +1461,15 @@ mod tests {
         };
         expire(&cache).await;
         assert!(cache.public_key_for("k").await.is_ok());
+        // An unknown kid waits out the floor that failed fetch started.
+        cache.fetches.lock().await.started = None;
         assert!(cache.public_key_for("other").await.is_err());
 
         let too_old = std::time::Instant::now()
             .checked_sub(JWKS_MAX_STALE + std::time::Duration::from_secs(1))
             .unwrap();
         cache.published.write().await.fetched_at = Some(too_old);
-        *cache.last_fetch.lock().await = None;
+        cache.fetches.lock().await.started = None;
         assert!(
             cache.public_key_for("k").await.is_err(),
             "past the stale limit a known key must stop verifying"
@@ -1305,9 +1480,10 @@ mod tests {
         );
     }
 
-    /// Requests on an expired set make one fetch between them, and forged kids
-    /// inside the refetch floor make none: neither can hammer the
-    /// identity-service.
+    /// Forged kids cannot hammer the identity-service. A flood of them inside
+    /// the refetch floor waits for its end and makes one fetch between them,
+    /// and every one is refused; a kid arriving after that fetch waits for the
+    /// next floor's end. Known keys in the flood verify from the expired set.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn fetches_are_rate_limited() {
         use std::sync::atomic::Ordering::SeqCst;
@@ -1317,35 +1493,94 @@ mod tests {
         assert!(cache.public_key_for("k").await.is_ok());
         assert_eq!(hits.load(SeqCst), 1);
 
-        expire(&cache).await;
-        let calls: Vec<_> = (0..20)
-            .map(|i| {
-                let cache = cache.clone();
-                tokio::spawn(async move {
-                    let kid = if i % 2 == 0 {
-                        "k".to_string()
-                    } else {
-                        format!("forged-{i}")
-                    };
-                    cache.public_key_for(&kid).await
-                })
+        expire_inside_floor(&cache, std::time::Duration::from_millis(300)).await;
+        let spawn = |kid: String| {
+            let cache = cache.clone();
+            tokio::spawn(async move { cache.public_key_for(&kid).await })
+        };
+        let calls: Vec<_> = (0..200)
+            .map(|i| match i % 2 {
+                0 => spawn("k".into()),
+                _ => spawn(format!("forged-{i}")),
             })
             .collect();
-        for call in calls {
-            call.await.unwrap().ok();
-        }
-        assert_eq!(hits.load(SeqCst), 2, "an expired set is fetched once");
-
-        for i in 0..20 {
-            assert!(cache
-                .public_key_for(&format!("forged-again-{i}"))
+        for (i, call) in calls.into_iter().enumerate() {
+            let got = tokio::time::timeout(std::time::Duration::from_secs(5), call)
                 .await
-                .is_err());
+                .expect("a flood is held only until the floor ends")
+                .unwrap();
+            assert_eq!(got.is_ok(), i % 2 == 0);
         }
-        assert_eq!(
-            hits.load(SeqCst),
-            2,
-            "forged kids inside the floor fetch nothing"
+        assert_eq!(hits.load(SeqCst), 2, "the flood fetches once");
+
+        let late = spawn("forged-late".into());
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(
+            !late.is_finished(),
+            "a kid after the fetch waits for the floor"
         );
+        assert_eq!(hits.load(SeqCst), 2, "and fetches nothing inside it");
+        late.abort();
+    }
+
+    /// The requests held waiting for a fetch are capped, so forged kids cannot
+    /// pile up held connections: past the cap an unknown kid is refused at
+    /// once, as every one inside the floor used to be.
+    #[tokio::test]
+    async fn the_requests_waiting_for_a_fetch_are_capped() {
+        let (url, _server, _) = jwks_server(serde_json::json!({ "keys": [jwk("k", None)] })).await;
+        let cache = std::sync::Arc::new(JwksCache {
+            waiting: tokio::sync::Semaphore::new(2),
+            ..JwksCache::new(Some(url))
+        });
+        assert!(cache.public_key_for("k").await.is_ok());
+        expire_inside_floor(&cache, std::time::Duration::from_secs(1)).await;
+
+        let held: Vec<_> = (0..2)
+            .map(|i| {
+                let cache = cache.clone();
+                tokio::spawn(async move { cache.public_key_for(&format!("forged-{i}")).await })
+            })
+            .collect();
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let refused = std::time::Instant::now();
+        assert!(cache.public_key_for("one-too-many").await.is_err());
+        assert!(
+            refused.elapsed() < std::time::Duration::from_millis(500),
+            "past the cap an unknown kid is refused at once"
+        );
+        assert!(
+            cache.public_key_for("k").await.is_ok(),
+            "a known key is not capped"
+        );
+        for h in held {
+            assert!(!h.is_finished(), "the two under the cap wait for the floor");
+            h.abort();
+        }
+    }
+
+    /// A fetch abandoned midway, because the request that started it went
+    /// away, answers none of the requests queued behind it: they would be
+    /// refused a key it never got to read. They wait for a fetch of their own.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_abandoned_fetch_refuses_nobody() {
+        let (url, _server, _) = jwks_server(serde_json::json!({ "keys": [jwk("k", None)] })).await;
+        let cache = std::sync::Arc::new(JwksCache::new(Some(url.replace("/jwks", "/slow"))));
+        expire_inside_floor(&cache, std::time::Duration::from_millis(200)).await;
+        let spawn = || {
+            let cache = cache.clone();
+            tokio::spawn(async move { cache.public_key_for("k").await })
+        };
+        let abandoned = spawn();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let queued = spawn();
+        tokio::time::sleep(std::time::Duration::from_millis(150) + SLOW / 2).await;
+        abandoned.abort();
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(
+            !queued.is_finished(),
+            "a request queued behind an abandoned fetch must not be answered by it"
+        );
+        queued.abort();
     }
 }
