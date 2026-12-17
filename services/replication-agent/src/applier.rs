@@ -416,26 +416,29 @@ async fn apply_secret_upsert(
     )
     .await?;
 
-    // The version takes its origin's id. Nothing refers to a version's id
-    // (no foreign key, trigger or encryption context), so changing it is
-    // safe. An id another secret holds would be a peer's bug: the version
-    // keeps its own, and the write still applies.
-    if let Some(id) = version_id {
-        let taken = sqlx::query(
-            "UPDATE shared.secret_versions SET id = $1
-             WHERE secret_id = $2 AND version = $3
-               AND NOT EXISTS (SELECT 1 FROM shared.secret_versions WHERE id = $1)",
-        )
-        .bind(id)
-        .bind(secret_id.0)
-        .bind(version as i32)
-        .execute(&mut *pool)
-        .await?
-        .rows_affected();
-        if taken == 0 {
-            error!(event_id = %event.id, path, %id,
-                "secret_upsert names a version id another secret holds; the version keeps an id of its own here");
-        }
+    // The version takes its origin's id, and says so (057 id_shared): peers'
+    // deletes name it by that id alone. Nothing refers to a version's id (no
+    // foreign key, trigger or encryption context), so changing it is safe.
+    // Without it (a peer that predates it, or one that cannot be read) or
+    // where another secret holds it (a peer's bug), the version keeps an id
+    // of its own and is marked legacy; the write still applies.
+    let shared: bool = sqlx::query_scalar(
+        "UPDATE shared.secret_versions v
+         SET id = CASE WHEN t.take THEN $1 ELSE v.id END, id_shared = t.take
+         FROM (SELECT $1::uuid IS NOT NULL
+                      AND NOT EXISTS (SELECT 1 FROM shared.secret_versions
+                                      WHERE id = $1) AS take) t
+         WHERE v.secret_id = $2 AND v.version = $3
+         RETURNING t.take",
+    )
+    .bind(version_id)
+    .bind(secret_id.0)
+    .bind(version as i32)
+    .fetch_one(&mut *pool)
+    .await?;
+    if let (Some(id), false) = (version_id, shared) {
+        error!(event_id = %event.id, path, %id,
+            "secret_upsert names a version id another secret holds; the version keeps an id of its own here");
     }
 
     // Stamp the row with the origin's write time, which vault_upsert_secret
@@ -551,18 +554,19 @@ async fn apply_secret_destroy(
 ///
 /// By `version_refs` (see `secret_store::resolve_version_refs`), never by
 /// this region's numbers, which name other versions once the regions'
-/// histories differ. A ref that matches nothing is
-/// skipped, logged and counted; it does not fail the event, which would park
-/// it, and every later event for the secret, for good. Where the version is
-/// here under another number with no shared id, it stays readable: see
-/// CLAUDE.md. A peer that predates refs names only its own numbers, which
-/// are used as before.
+/// histories differ. A ref that matches nothing is skipped, logged and
+/// counted; it does not fail the event, which would park it, and every later
+/// event for the secret, for good. Where this region holds the version
+/// without a shared id and the fallback cannot match it, it stays readable
+/// here: see CLAUDE.md. A peer that predates refs (no `version_refs`, or
+/// null) names only its own numbers, which are used as before. Refs that
+/// cannot be read fail the event: a destroy is not dropped silently.
 async fn local_versions(
     pool: &mut PgConnection,
     secret_id: uuid::Uuid,
     event: &ReplicationEvent,
 ) -> anyhow::Result<Vec<i32>> {
-    let Some(refs) = event.payload.get("version_refs") else {
+    let Some(refs) = event.payload.get("version_refs").filter(|r| !r.is_null()) else {
         return Ok(serde_json::from_value(event.payload["versions"].clone()).unwrap_or_default());
     };
     let refs: Vec<secret_store::VersionRef> = serde_json::from_value(refs.clone())
@@ -2214,15 +2218,22 @@ mod tests {
         tenant
     }
 
-    /// A secret's versions here: (number, id, ciphertext, deleted, destroyed).
-    async fn versions_held(
-        pool: &DbPool,
-        tenant: uuid::Uuid,
-        path: &str,
-    ) -> Vec<(i32, uuid::Uuid, String, bool, bool)> {
+    /// A secret's versions here.
+    #[derive(Debug, Clone, sqlx::FromRow)]
+    struct Held {
+        version: i32,
+        id: uuid::Uuid,
+        ciphertext: String,
+        deleted: bool,
+        destroyed: bool,
+        id_shared: Option<bool>,
+    }
+
+    async fn versions_held(pool: &DbPool, tenant: uuid::Uuid, path: &str) -> Vec<Held> {
         let mut scope = pool.begin_cross_tenant("test: read").await.unwrap();
         let held = sqlx::query_as(
-            "SELECT v.version, v.id, v.ciphertext, v.deleted_at IS NOT NULL, v.destroyed
+            "SELECT v.version, v.id, v.ciphertext, v.deleted_at IS NOT NULL AS deleted,
+                    v.destroyed, v.id_shared
              FROM shared.secret_versions v JOIN shared.secrets s ON s.id = v.secret_id
              WHERE s.tenant_id = $1 AND s.path = $2 ORDER BY v.version",
         )
@@ -2235,6 +2246,27 @@ mod tests {
         held
     }
 
+    /// (number, deleted, destroyed) of each version held.
+    async fn removed(pool: &DbPool, tenant: uuid::Uuid, path: &str) -> Vec<(i32, bool, bool)> {
+        versions_held(pool, tenant, path)
+            .await
+            .into_iter()
+            .map(|v| (v.version, v.deleted, v.destroyed))
+            .collect()
+    }
+
+    /// Run `sql` with the tenant and path bound, cross-tenant.
+    async fn on_secret(pool: &DbPool, tenant: uuid::Uuid, path: &str, sql: &str) {
+        let mut scope = pool.begin_cross_tenant("test: write").await.unwrap();
+        sqlx::query(sql)
+            .bind(tenant)
+            .bind(path)
+            .execute(scope.conn())
+            .await
+            .unwrap();
+        scope.commit().await.unwrap();
+    }
+
     /// A write made here, not replicated.
     async fn local_write(pool: &DbPool, tenant: uuid::Uuid, path: &str, ciphertext: &str) {
         let mut scope = pool.begin_cross_tenant("test: write").await.unwrap();
@@ -2245,6 +2277,23 @@ mod tests {
             .execute(scope.conn())
             .await
             .unwrap();
+        scope.commit().await.unwrap();
+    }
+
+    /// Mark versions as rows from before 057, whose ids are this region's own.
+    async fn as_legacy(pool: &DbPool, tenant: uuid::Uuid, path: &str, versions: &[i32]) {
+        let mut scope = pool.begin_cross_tenant("test: legacy").await.unwrap();
+        sqlx::query(
+            "UPDATE shared.secret_versions v SET id_shared = NULL FROM shared.secrets s
+             WHERE s.id = v.secret_id AND s.tenant_id = $1 AND s.path = $2
+               AND v.version = ANY($3)",
+        )
+        .bind(tenant)
+        .bind(path)
+        .bind(versions)
+        .execute(scope.conn())
+        .await
+        .unwrap();
         scope.commit().await.unwrap();
     }
 
@@ -2267,14 +2316,16 @@ mod tests {
         peer_event("secret_upsert", payload)
     }
 
-    /// The refs a peer would name the version held here at `number` by,
-    /// computed as the producer computes them.
-    async fn refs_of(
+    /// The ref the version held here at `number` is named by, computed as the
+    /// producer computes it, with the peer's own id and number for it.
+    async fn ref_as(
         pool: &DbPool,
         tenant: uuid::Uuid,
         path: &str,
         number: u32,
-    ) -> Vec<secret_store::VersionRef> {
+        id: uuid::Uuid,
+        version: i32,
+    ) -> secret_store::VersionRef {
         let mut scope = pool.begin_cross_tenant("test: refs").await.unwrap();
         let sid: uuid::Uuid =
             sqlx::query_scalar("SELECT id FROM shared.secrets WHERE tenant_id = $1 AND path = $2")
@@ -2283,35 +2334,54 @@ mod tests {
                 .fetch_one(scope.conn())
                 .await
                 .unwrap();
-        let refs =
+        let mut refs =
             secret_store::version_refs(scope.conn(), &wslvault_core::SecretId(sid), &[number])
                 .await
                 .unwrap();
         scope.commit().await.unwrap();
-        refs
+        let mut named = refs.remove(0);
+        (named.id, named.version) = (id, version);
+        named
     }
 
-    /// A peer's delete or destroy of one secret.
+    /// A legacy ref as a peer sends it for a version whose ciphertext is
+    /// `ciphertext`, one of the few these tests use.
+    fn legacy_ref(id: uuid::Uuid, version: i32, ciphertext: &str) -> serde_json::Value {
+        let sha256 = match ciphertext {
+            "lone" => "86c0173f4f9cb6988a9847caa91f75dfff44fcd58d259f7d7b5a73680787bcbd",
+            "mine" => "3fd30542fe3f61b14bd4a4b2dc0b6fb30fa6f63ebce52dd1778aaa8c4dc02cff",
+            "dup" => "9eb6203435cb3e0033f544e3bf6f1b74b138c765fc489a38a092e8f7adbd9638",
+            "C" => "6b23c0d5f35d1b11f9b683f0b0a617355deb11277d91ae091d399c655b87940d",
+            "same" => "0967115f2813a3541eaef77de9d9d5773f1c0c04314b0bbfe4ff3b3b1c55b5d5",
+            other => panic!("no hash for {other}"),
+        };
+        serde_json::json!({"id": id, "version": version, "legacy": true, "sha256": sha256})
+    }
+
+    /// A peer's delete or destroy of one secret. `refs` None leaves
+    /// version_refs out, as a peer that predates them does.
     fn peer_removal(
         event_type: &str,
         tenant: uuid::Uuid,
         path: &str,
         versions: &[i32],
-        refs: Option<&[secret_store::VersionRef]>,
+        refs: Option<serde_json::Value>,
     ) -> ReplicationEvent {
         let mut payload = serde_json::json!({
             "tenant_id": tenant.to_string(), "path": path, "versions": versions,
         });
         if let Some(refs) = refs {
-            payload["version_refs"] = serde_json::json!(refs);
+            payload["version_refs"] = refs;
         }
         peer_event(event_type, payload)
     }
 
     /// Where the regions number a secret's versions differently, a peer's
     /// delete and destroy reach the versions it named, not the ones that have
-    /// its numbers here; and a peer's write delivered again adds nothing,
-    /// even after later writes and under a strategy that would accept it.
+    /// its numbers here, and a destroy of a version the peer had destroyed
+    /// already (the grace sweep) still reaches it here. A peer's write
+    /// delivered again adds nothing, even after later writes, under a strategy
+    /// that would accept it, and when its version was destroyed here.
     #[tokio::test]
     async fn a_peers_deletes_and_destroys_reach_the_versions_it_named() {
         let Some(pool) = db().await else {
@@ -2321,9 +2391,13 @@ mod tests {
         let path = "app/ids";
         let now = chrono::Utc::now();
         let secs = chrono::Duration::seconds;
-        let (x1, x2) = (uuid::Uuid::now_v7(), uuid::Uuid::now_v7());
+        let (x1, x2, x3) = (
+            uuid::Uuid::now_v7(),
+            uuid::Uuid::now_v7(),
+            uuid::Uuid::now_v7(),
+        );
 
-        // Here: our own v1, then the peer's two writes as v2 and v3. The peer
+        // Here: our own v1, then the peer's writes as v2 and v3. The peer
         // never took ours (it lost there), so it numbers its writes 1 and 2.
         local_write(&pool, tenant, path, "mine").await;
         let first = peer_write(
@@ -2333,55 +2407,73 @@ mod tests {
             Some(serde_json::json!(x1)),
             now + secs(1),
         );
-        for event in [
-            first.clone(),
-            peer_write(
-                tenant,
-                path,
-                "peer-2",
-                Some(serde_json::json!(x2)),
-                now + secs(2),
-            ),
-        ] {
-            apply_event(&pool, &event, "lww", "here").await.unwrap();
+        let second = peer_write(
+            tenant,
+            path,
+            "peer-2",
+            Some(serde_json::json!(x2)),
+            now + secs(2),
+        );
+        for event in [&first, &second] {
+            apply_event(&pool, event, "lww", "here").await.unwrap();
         }
         let held = versions_held(&pool, tenant, path).await;
-        assert_eq!((held[1].1, held[2].1), (x1, x2), "{held:?}");
+        let ids: Vec<_> = held.iter().map(|v| (v.id, v.id_shared)).collect();
+        assert_eq!(ids[1..], [(x1, Some(true)), (x2, Some(true))], "{held:?}");
+        assert_eq!(ids[0].1, Some(true), "a version written here shares its id");
 
-        // The peer's version 1 is our v2; its version 2 our v3.
-        let mut named = refs_of(&pool, tenant, path, 2).await;
-        named[0].version = 1;
-        let delete = peer_removal("secret_delete", tenant, path, &[1], Some(&named));
+        let delete = ref_as(&pool, tenant, path, 3, x2, 2).await;
+        let delete = peer_removal(
+            "secret_delete",
+            tenant,
+            path,
+            &[2],
+            Some(serde_json::json!([delete])),
+        );
         apply_event(&pool, &delete, "lww", "here").await.unwrap();
-        let mut named = refs_of(&pool, tenant, path, 3).await;
-        named[0].version = 2;
-        let destroy = peer_removal("secret_destroy", tenant, path, &[2], Some(&named));
+        let destroy = ref_as(&pool, tenant, path, 2, x1, 1).await;
+        let destroy = peer_removal(
+            "secret_destroy",
+            tenant,
+            path,
+            &[1],
+            Some(serde_json::json!([destroy])),
+        );
         apply_event(&pool, &destroy, "lww", "here").await.unwrap();
+        let expected = vec![(1, false, false), (2, true, true), (3, true, false)];
+        assert_eq!(removed(&pool, tenant, path).await, expected);
 
-        let state = |held: Vec<(i32, uuid::Uuid, String, bool, bool)>| {
-            held.into_iter()
-                .map(|(n, _, ct, deleted, destroyed)| (n, ct, deleted, destroyed))
-                .collect::<Vec<_>>()
-        };
-        let expected = vec![
-            (1, "mine".to_string(), false, false),
-            (2, "peer-1".to_string(), true, false),
-            (3, String::new(), true, true),
-        ];
-        assert_eq!(state(versions_held(&pool, tenant, path).await), expected);
+        // Both writes again, after both: "vector_clock" accepts them (secret
+        // events carry no clock), but their versions are here already. The
+        // first is older than the row, so only its id says it is applied,
+        // though it was destroyed here.
+        for event in [&first, &second] {
+            apply_event(&pool, event, "vector_clock", "here")
+                .await
+                .unwrap();
+        }
+        assert_eq!(removed(&pool, tenant, path).await, expected);
 
-        // The first write again, after the second: "vector_clock" accepts it
-        // (secret events carry no clock), but its version is here already.
-        apply_event(&pool, &first, "vector_clock", "here")
-            .await
-            .unwrap();
-        assert_eq!(state(versions_held(&pool, tenant, path).await), expected);
+        // A third write, which the grace sweep destroyed at the peer without
+        // a word; the user's destroy there names it by id, without a hash.
+        let third = peer_write(
+            tenant,
+            path,
+            "peer-3",
+            Some(serde_json::json!(x3)),
+            now + secs(3),
+        );
+        apply_event(&pool, &third, "lww", "here").await.unwrap();
+        let swept = serde_json::json!([{"id": x3, "version": 3, "legacy": false}]);
+        let destroy = peer_removal("secret_destroy", tenant, path, &[3], Some(swept));
+        apply_event(&pool, &destroy, "lww", "here").await.unwrap();
+        assert_eq!(removed(&pool, tenant, path).await[3], (4, true, true));
     }
 
     /// A ref reaches only the version it names, in its own secret: by id, or,
-    /// for a version that reached here without it, by number and ciphertext.
-    /// One that matches nothing is skipped and counted, and the event still
-    /// applies. A peer that predates refs is applied by number, as before.
+    /// for a legacy ref, the legacy version here at its number whose
+    /// ciphertext hashes the same and is its own. Anything else is skipped
+    /// and counted, and the event still applies.
     #[tokio::test]
     async fn a_version_ref_reaches_only_the_version_it_names() {
         let Some(pool) = db().await else {
@@ -2392,40 +2484,49 @@ mod tests {
         let now = chrono::Utc::now();
         let secs = chrono::Duration::seconds;
         let (same, theirs) = (uuid::Uuid::now_v7(), uuid::Uuid::now_v7());
-        // v1 ours; v2 a peer's from before ids travelled; v3 ours and v4 the
-        // peer's, holding the same ciphertext (a rollback copy, say).
+        let peer = |ct: &str, id: Option<uuid::Uuid>, at: i64| {
+            peer_write(
+                tenant,
+                path,
+                ct,
+                id.map(|id| serde_json::json!(id)),
+                now + secs(at),
+            )
+        };
+        // v1 ours. v2 a peer's that arrived without its id. v3 ours from
+        // before 057, and v4 the peer's with the same ciphertext (its
+        // rollback to it, say). v5 and v6 a peer's, without ids, holding one
+        // value twice. v7 a peer's without its id.
         local_write(&pool, tenant, path, "mine").await;
-        let legacy = peer_write(tenant, path, "legacy", None, now + secs(1));
-        apply_event(&pool, &legacy, "lww", "here").await.unwrap();
+        apply_event(&pool, &peer("legacy", None, 1), "lww", "here")
+            .await
+            .unwrap();
         local_write(&pool, tenant, path, "same").await;
-        let copy = peer_write(
-            tenant,
-            path,
-            "same",
-            Some(serde_json::json!(same)),
-            now + secs(60),
-        );
-        apply_event(&pool, &copy, "lww", "here").await.unwrap();
+        as_legacy(&pool, tenant, path, &[3]).await;
+        apply_event(&pool, &peer("same", Some(same), 60), "lww", "here")
+            .await
+            .unwrap();
+        for (ct, at) in [("dup", 61), ("dup", 62), ("lone", 63)] {
+            apply_event(&pool, &peer(ct, None, at), "lww", "here")
+                .await
+                .unwrap();
+        }
+        let shared: Vec<_> = versions_held(&pool, tenant, path)
+            .await
+            .iter()
+            .map(|v| v.id_shared)
+            .collect();
+        let (t, f) = (Some(true), Some(false));
+        assert_eq!(shared, [t, f, None, t, f, f, f]);
         // Another tenant holds a version by the id `theirs`, at number 1.
         let their_write = peer_write(other, path, "theirs", Some(serde_json::json!(theirs)), now);
         apply_event(&pool, &their_write, "lww", "here")
             .await
             .unwrap();
 
-        let untouched = vec![
-            (1, false, false),
-            (2, false, false),
-            (3, false, false),
-            (4, false, false),
-        ];
-        let state = |held: Vec<(i32, uuid::Uuid, String, bool, bool)>| {
-            held.into_iter()
-                .map(|(n, _, _, deleted, destroyed)| (n, deleted, destroyed))
-                .collect::<Vec<_>>()
-        };
         let source = format!("peer-{}", uuid::Uuid::now_v7());
-        let destroy = |refs: &[secret_store::VersionRef], versions: &[i32]| {
-            let mut event = peer_removal("secret_destroy", tenant, path, versions, Some(refs));
+        let destroy = |refs: serde_json::Value| {
+            let mut event = peer_removal("secret_destroy", tenant, path, &[1], Some(refs));
             event.source_region = source.clone();
             event
         };
@@ -2434,69 +2535,188 @@ mod tests {
                 .with_label_values(&[source.as_str(), "secret_destroy"])
                 .get()
         };
+        let stray = uuid::Uuid::now_v7;
+        let lone = legacy_ref(stray(), 7, "lone");
+        let mut lone_unmarked = lone.clone();
+        lone_unmarked.as_object_mut().unwrap().remove("legacy");
+        let mut lone_unhashed = lone.clone();
+        lone_unhashed["sha256"] = serde_json::Value::Null;
+        for (why, refs) in [
+            // v2 is legacy at that number, with another value.
+            (
+                "other value",
+                serde_json::json!([legacy_ref(stray(), 2, "lone")]),
+            ),
+            // Refs that name nothing are not read as "use the numbers".
+            ("no refs", serde_json::json!([])),
+            // Another tenant's version id.
+            ("foreign", serde_json::json!([{"id": theirs, "version": 9}])),
+            // v1 has that value, but shares its id: not a legacy version.
+            (
+                "not legacy here",
+                serde_json::json!([legacy_ref(stray(), 1, "mine")]),
+            ),
+            // Not a legacy ref, though it carries a hash: by id only.
+            ("not legacy there", serde_json::json!([lone_unmarked])),
+            ("no hash", serde_json::json!([lone_unhashed])),
+            // v5's value is v6's too: the hash names neither.
+            (
+                "value held twice",
+                serde_json::json!([legacy_ref(stray(), 5, "dup")]),
+            ),
+        ] {
+            apply_event(&pool, &destroy(refs), "lww", "here")
+                .await
+                .unwrap_or_else(|e| panic!("{why}: {e}"));
+            let live = removed(&pool, tenant, path).await;
+            assert!(live.iter().all(|v| !v.1 && !v.2), "{why}: {live:?}");
+        }
+        assert_eq!(unmatched(), 6);
+        assert_eq!(removed(&pool, other, path).await, [(1, false, false)]);
 
-        // Nothing here by its id, and our v1 at its number holds another
-        // value: never received here, or pruned. Skipped, and counted.
-        let mut stray = refs_of(&pool, tenant, path, 2).await;
-        stray[0].id = uuid::Uuid::now_v7();
-        stray[0].version = 1;
-        apply_event(&pool, &destroy(&stray, &[1]), "lww", "here")
+        // A legacy version: by number and hash, as the producer computes it.
+        let named = ref_as(&pool, tenant, path, 2, stray(), 2).await;
+        apply_event(
+            &pool,
+            &destroy(serde_json::json!([named, lone])),
+            "lww",
+            "here",
+        )
+        .await
+        .unwrap();
+        // By id, though v3 has the ref's number and, v4 destroyed, holds its
+        // value alone. (A rotation candidate made before 057 and confirmed
+        // after it is legacy at its origin and shared here.)
+        let by_id = serde_json::json!([{"id": same, "version": 4}]);
+        apply_event(&pool, &destroy(by_id), "lww", "here")
             .await
             .unwrap();
-        // Refs that name nothing are not read as "use the numbers".
-        apply_event(&pool, &destroy(&[], &[1]), "lww", "here")
-            .await
-            .unwrap();
-        // The id of a version of another tenant's secret, at a number this
-        // secret has: neither is touched.
-        let mut foreign = stray.clone();
-        foreign[0].id = theirs;
-        foreign[0].version = 9;
-        apply_event(&pool, &destroy(&foreign, &[1]), "lww", "here")
-            .await
-            .unwrap();
-        assert_eq!(state(versions_held(&pool, tenant, path).await), untouched);
-        assert_eq!(
-            state(versions_held(&pool, other, path).await),
-            vec![(1, false, false)]
-        );
-        assert_eq!(unmatched(), 2);
-
-        // A version that reached here without its id: by number and
-        // ciphertext. The peer's own id for it means nothing here.
-        let mut old = refs_of(&pool, tenant, path, 2).await;
-        old[0].id = uuid::Uuid::now_v7();
-        apply_event(&pool, &destroy(&old, &[2]), "lww", "here")
-            .await
-            .unwrap();
-        // By id, though our v3 has the ref's number and the same ciphertext.
-        let mut copied = refs_of(&pool, tenant, path, 4).await;
-        copied[0].version = 3;
-        apply_event(&pool, &destroy(&copied, &[3]), "lww", "here")
+        let copied = serde_json::json!([{"id": same, "version": 3, "legacy": true,
+            "sha256": legacy_ref(same, 3, "same")["sha256"]}]);
+        apply_event(&pool, &destroy(copied), "lww", "here")
             .await
             .unwrap();
         assert_eq!(
-            state(versions_held(&pool, tenant, path).await),
-            vec![
+            removed(&pool, tenant, path).await,
+            [
                 (1, false, false),
                 (2, true, true),
                 (3, false, false),
-                (4, true, true)
+                (4, true, true),
+                (5, false, false),
+                (6, false, false),
+                (7, true, true),
             ]
         );
-        assert_eq!(unmatched(), 2);
+        assert_eq!(unmatched(), 6);
+    }
 
-        // A peer that predates refs names its own numbers.
+    /// Both regions roll back to v1 at about the same time. Ours is newer,
+    /// so the peer's copy lost here, and the peer took ours. The peer's
+    /// destroy of its copy must not reach ours, which holds the same value
+    /// at the same number: not while v1 holds it too, nor once v1 is pruned.
+    #[tokio::test]
+    async fn a_rollback_copy_is_not_taken_for_another() {
+        let Some(pool) = db().await else {
+            return;
+        };
+        let tenant = versions_tenant(&pool).await;
+        let path = "app/rollbacks";
+        let now = chrono::Utc::now();
+        let secs = chrono::Duration::seconds;
+        let (a, b, x) = (
+            uuid::Uuid::now_v7(),
+            uuid::Uuid::now_v7(),
+            uuid::Uuid::now_v7(),
+        );
+        for (ct, id, at) in [("C", a, now - secs(60)), ("D", b, now - secs(59))] {
+            let w = peer_write(tenant, path, ct, Some(serde_json::json!(id)), at);
+            apply_event(&pool, &w, "lww", "here").await.unwrap();
+        }
+        on_secret(
+            &pool,
+            tenant,
+            path,
+            "SELECT shared.vault_rollback_secret($1, $2, 1, 'test')",
+        )
+        .await;
+        let theirs = peer_write(
+            tenant,
+            path,
+            "C",
+            Some(serde_json::json!(x)),
+            now - secs(30),
+        );
+        apply_event(&pool, &theirs, "lww", "here").await.unwrap();
+        assert_eq!(removed(&pool, tenant, path).await.len(), 3);
+
+        // As the peer names its copy (a new row there: by id), and as if it
+        // were a legacy version there whose value is its own.
+        let as_sent = serde_json::json!([{"id": x, "version": 3, "legacy": false}]);
+        let worst = serde_json::json!([legacy_ref(x, 3, "C")]);
+        let prune_v1 = "DELETE FROM shared.secret_versions v USING shared.secrets s
+                        WHERE s.id = v.secret_id AND s.tenant_id = $1 AND s.path = $2
+                          AND v.version = 1";
+        for pruned in [false, true] {
+            if pruned {
+                on_secret(&pool, tenant, path, prune_v1).await;
+            }
+            for refs in [&as_sent, &worst] {
+                let destroy =
+                    peer_removal("secret_destroy", tenant, path, &[3], Some(refs.clone()));
+                apply_event(&pool, &destroy, "lww", "here").await.unwrap();
+                let live = removed(&pool, tenant, path).await;
+                assert!(
+                    live.iter().all(|v| !v.2),
+                    "pruned={pruned} {refs}: our rollback was destroyed: {live:?}"
+                );
+            }
+        }
+    }
+
+    /// A peer that predates refs names its numbers, which apply as before,
+    /// and so does a null `version_refs`. Refs that cannot be read fail the
+    /// event, which parks, rather than drop a destroy.
+    #[tokio::test]
+    async fn refs_absent_null_or_unreadable() {
+        let Some(pool) = db().await else {
+            return;
+        };
+        let tenant = versions_tenant(&pool).await;
+        let path = "app/forms";
+        for ct in ["v1", "v2", "v3"] {
+            local_write(&pool, tenant, path, ct).await;
+        }
         let numbers_only = peer_removal("secret_delete", tenant, path, &[1], None);
         apply_event(&pool, &numbers_only, "lww", "here")
             .await
             .unwrap();
-        assert!(versions_held(&pool, tenant, path).await[0].3);
+        let null = peer_removal(
+            "secret_delete",
+            tenant,
+            path,
+            &[2],
+            Some(serde_json::Value::Null),
+        );
+        apply_event(&pool, &null, "lww", "here").await.unwrap();
+        let oops = peer_removal(
+            "secret_destroy",
+            tenant,
+            path,
+            &[3],
+            Some(serde_json::json!("oops")),
+        );
+        assert!(apply_event(&pool, &oops, "lww", "here").await.is_err());
+        assert_eq!(
+            removed(&pool, tenant, path).await,
+            [(1, true, false), (2, true, false), (3, false, false)]
+        );
     }
 
     /// A version id another secret holds, or one that is not a UUID, is a
     /// peer's bug: the write still applies, under an id of its own here,
-    /// rather than park every later event for the secret.
+    /// marked legacy, rather than park every later event for the secret. So
+    /// does a write from a peer that predates ids.
     #[tokio::test]
     async fn a_version_id_that_cannot_be_taken_still_applies_the_write() {
         let Some(pool) = db().await else {
@@ -2514,26 +2734,34 @@ mod tests {
 
         // The second write finds the secret here: the id is not taken for
         // this write delivered again either.
-        for (i, id) in [serde_json::json!("not-a-uuid"), serde_json::json!(theirs)]
-            .into_iter()
-            .enumerate()
+        for (i, id) in [
+            Some(serde_json::json!("not-a-uuid")),
+            Some(serde_json::json!(theirs)),
+            None,
+        ]
+        .into_iter()
+        .enumerate()
         {
-            let write = peer_write(
-                tenant,
-                path,
-                &format!("w{i}"),
-                Some(id),
-                now + secs(i as i64),
-            );
+            let write = peer_write(tenant, path, &format!("w{i}"), id, now + secs(i as i64));
             apply_event(&pool, &write, "lww", "here").await.unwrap();
         }
         let held = versions_held(&pool, tenant, path).await;
         assert_eq!(
-            held.iter().map(|v| (v.0, v.2.as_str())).collect::<Vec<_>>(),
-            vec![(1, "w0"), (2, "w1")]
+            held.iter()
+                .map(|v| (v.version, v.ciphertext.as_str(), v.id_shared))
+                .collect::<Vec<_>>(),
+            [
+                (1, "w0", Some(false)),
+                (2, "w1", Some(false)),
+                (3, "w2", Some(false))
+            ]
         );
-        assert_ne!(held[1].1, theirs);
-        assert_eq!(versions_held(&pool, other, path).await[0].1, theirs);
+        assert_ne!(held[1].id, theirs);
+        let theirs_held = &versions_held(&pool, other, path).await[0];
+        assert_eq!(
+            (theirs_held.id, theirs_held.id_shared),
+            (theirs, Some(true))
+        );
     }
 
     /// A peer's erasure erases the tenant here, without announcing it again,

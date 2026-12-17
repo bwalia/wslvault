@@ -468,32 +468,47 @@ pub async fn destroy_versions(
 ///
 /// Each region numbers a secret's versions on its own, so a number names a
 /// different version in each region once their histories differ. The id does
-/// not: a replicated version keeps its origin's id. A version that reached a
-/// peer without it (written before ids were carried, or through an older
-/// agent) is matched there by its number and the hash of its ciphertext,
-/// which replication copies verbatim. See [`resolve_version_refs`].
+/// not: a replicated version keeps its origin's id (057 `id_shared`). A
+/// legacy version, written before that or replicated without its id, has an
+/// id of its own in each region; see [`resolve_version_refs`] for when a peer
+/// matches it by number and hash instead.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct VersionRef {
     pub id: Uuid,
     pub version: i32,
-    /// Hex SHA-256 of the version's ciphertext.
-    pub sha256: String,
+    /// The id is this region's own. Absent means false: by id only.
+    #[serde(default)]
+    pub legacy: bool,
+    /// Hex SHA-256 of the ciphertext, for a legacy version that is not
+    /// destroyed and whose ciphertext no other live version of the secret
+    /// has here. A rollback copies its target's ciphertext, so a hash shared
+    /// by two versions names neither.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
 }
 
-/// The refs of the given versions that are not destroyed: what a delete or
-/// destroy of them names to peers. Call it before destroying, whose wiped
-/// ciphertext would hash to nothing.
+/// The refs of the given versions, destroyed ones included: what a delete or
+/// destroy of them names to peers. A version destroyed here, by an earlier
+/// destroy or the rotation grace sweep, which peers never hear of, may still
+/// be live there. Call it before destroying, whose wiped ciphertext would
+/// hash to nothing.
 pub async fn version_refs(
     conn: &mut PgConnection,
     secret_id: &wslvault_core::SecretId,
     versions: &[u32],
 ) -> Result<Vec<VersionRef>, VaultError> {
     let versions: Vec<i32> = versions.iter().map(|v| *v as i32).collect();
-    let rows: Vec<(Uuid, i32, String)> = sqlx::query_as(
-        "SELECT id, version, encode(sha256(convert_to(ciphertext, 'UTF8')), 'hex')
-         FROM shared.secret_versions
-         WHERE secret_id = $1 AND version = ANY($2) AND NOT destroyed
-         ORDER BY version",
+    let rows: Vec<(Uuid, i32, bool, Option<String>)> = sqlx::query_as(
+        "SELECT v.id, v.version, v.id_shared IS NOT TRUE,
+                CASE WHEN v.id_shared IS NOT TRUE AND NOT v.destroyed
+                      AND NOT EXISTS (SELECT 1 FROM shared.secret_versions o
+                                      WHERE o.secret_id = v.secret_id AND o.id <> v.id
+                                        AND NOT o.destroyed AND o.ciphertext = v.ciphertext)
+                     THEN encode(sha256(convert_to(v.ciphertext, 'UTF8')), 'hex')
+                END
+         FROM shared.secret_versions v
+         WHERE v.secret_id = $1 AND v.version = ANY($2)
+         ORDER BY v.version",
     )
     .bind(secret_id.0)
     .bind(&versions)
@@ -504,21 +519,26 @@ pub async fn version_refs(
     })?;
     Ok(rows
         .into_iter()
-        .map(|(id, version, sha256)| VersionRef {
+        .map(|(id, version, legacy, sha256)| VersionRef {
             id,
             version,
+            legacy,
             sha256,
         })
         .collect())
 }
 
 /// This region's numbers for the versions a peer's delete or destroy names,
-/// in the given secret only. A ref matches the version that has its id, or,
-/// when no version of the secret has it, the version at its number whose
-/// ciphertext hashes the same: the same encryption, so the same value, even
-/// where it did not arrive with the id. A ref that matches neither names a
-/// version this region never held (it lost here as the older write, or was
-/// never announced), pruned, or holds under another number; it is left out.
+/// in the given secret only.
+///
+/// A ref matches the version holding its id. Failing that, and only for a
+/// legacy ref with a hash, it matches a legacy version here at its number
+/// whose ciphertext hashes the same and is the only live version of the
+/// secret with that ciphertext: both regions then hold that value once, at
+/// that number, under ids of their own. Any other ref is left out: a version
+/// this region never held (the older write, or a rotation's candidate),
+/// pruned, or holds without a shared id under another number or beside a
+/// copy of its value.
 pub async fn resolve_version_refs(
     conn: &mut PgConnection,
     secret_id: &wslvault_core::SecretId,
@@ -526,21 +546,29 @@ pub async fn resolve_version_refs(
 ) -> Result<Vec<i32>, VaultError> {
     let ids: Vec<Uuid> = refs.iter().map(|r| r.id).collect();
     let numbers: Vec<i32> = refs.iter().map(|r| r.version).collect();
-    let hashes: Vec<&str> = refs.iter().map(|r| r.sha256.as_str()).collect();
+    let legacy: Vec<bool> = refs.iter().map(|r| r.legacy).collect();
+    let hashes: Vec<Option<&str>> = refs.iter().map(|r| r.sha256.as_deref()).collect();
     sqlx::query_scalar(
         "SELECT v.version
-         FROM unnest($2::uuid[], $3::int[], $4::text[]) AS r(id, version, sha256)
+         FROM unnest($2::uuid[], $3::int[], $4::bool[], $5::text[])
+              AS r(id, version, legacy, sha256)
          JOIN shared.secret_versions v
            ON v.secret_id = $1
           AND (v.id = r.id
-               OR (v.version = r.version
+               OR (r.legacy
+                   AND v.version = r.version
+                   AND v.id_shared IS NOT TRUE
                    AND encode(sha256(convert_to(v.ciphertext, 'UTF8')), 'hex') = r.sha256
                    AND NOT EXISTS (SELECT 1 FROM shared.secret_versions h
-                                   WHERE h.secret_id = $1 AND h.id = r.id)))",
+                                   WHERE h.secret_id = $1 AND h.id = r.id)
+                   AND NOT EXISTS (SELECT 1 FROM shared.secret_versions o
+                                   WHERE o.secret_id = $1 AND o.id <> v.id
+                                     AND NOT o.destroyed AND o.ciphertext = v.ciphertext)))",
     )
     .bind(secret_id.0)
     .bind(&ids)
     .bind(&numbers)
+    .bind(&legacy)
     .bind(&hashes)
     .fetch_all(&mut *conn)
     .await
