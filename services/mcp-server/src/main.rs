@@ -168,12 +168,13 @@ async fn bearer_auth_middleware(
     // yet known waits for the key set, and it must wait holding only its
     // headers: forwarded as it stood, the backend would hold it while this
     // service kept the body and its parsed copies (about 66 MiB for 2 MiB).
-    if let Err(e) = wslvault_core::auth::resolve_identity(request.headers()).await {
+    // From the token alone, never from the client's other headers.
+    if let Err(message) = audit::caller(Some(token)).await {
         return (
             StatusCode::UNAUTHORIZED,
             Json(AuthError {
                 error: "unauthenticated".into(),
-                message: e.0,
+                message,
             }),
         )
             .into_response();

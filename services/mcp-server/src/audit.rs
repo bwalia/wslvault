@@ -151,7 +151,7 @@ impl AuditClient {
 }
 
 /// The identity behind `token`, resolved from nothing but the token itself.
-async fn caller(token: Option<String>) -> Result<Identity, String> {
+pub(crate) async fn caller(token: Option<String>) -> Result<Identity, String> {
     let token = token.ok_or("the call carried no token")?;
     let mut headers = HeaderMap::new();
     let value = HeaderValue::from_str(&token).map_err(|_| "the token is not a header value")?;

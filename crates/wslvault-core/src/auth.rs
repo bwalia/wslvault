@@ -214,8 +214,9 @@ const JWKS_MIN_REFETCH: std::time::Duration = std::time::Duration::from_secs(10)
 /// A waiting request keeps its headers (hyper accepts about 400 KiB). 1024
 /// header-heavy forgeries measured 442 MiB, about 430 KiB each, so 64 hold
 /// about 28 MiB, well under the smallest pod limit (128 Mi). That holds only
-/// where the token is checked before the body is read ([`require_identity`],
-/// secret-engine's own layer, mcp-server's). A parsed 2 MiB body can take
+/// where the token is checked before the body is read: [`require_identity`],
+/// or a service's own layer (secret-engine, policy-engine, lease-manager,
+/// mcp-server). A new route that parses a body needs one. A parsed 2 MiB body can take
 /// 24 MiB (pki's lists of strings) to 66 MiB (mcp-server's JSON values), and
 /// this cap cannot bound that. Legitimate waits
 /// are rare: a new tenant's first tokens within 10 s of this process's last
