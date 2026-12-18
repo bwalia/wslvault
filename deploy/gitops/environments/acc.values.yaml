@@ -111,7 +111,12 @@ replicationAgent:
 secrets:
   existingSecret: wslvault-mesh-keys
 
-# Same as production while it rolls out the internal token. Switch to true once
-# wslvault_internal_calls_unverified_total stays flat.
+# Internal gRPC calls must carry the internal token (the internal-token key of
+# wslvault-mesh-keys). Switched on 2026-12-18, after
+# wslvault_internal_calls_unverified_total stayed flat on every gRPC server.
+# If calls are refused, run
+#   scripts/wslvault-mesh-keys.sh internal-token wslvault-acc stop-enforcing
+# then set this back to false. Rotating the token: deploy/gitops/README.md,
+# "Internal service token".
 internalAuth:
-  enforce: false
+  enforce: true
