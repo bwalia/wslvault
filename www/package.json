@@ -2,7 +2,7 @@
   "name": "wslvault-www",
   "version": "0.1.0",
   "private": true,
-  "description": "Marketing site for WSLVault, served on GitHub Pages at wslvault.org.",
+  "description": "Marketing site for WSLVault (www.wslvault.org), a Next.js server on k3s1.",
   "scripts": {
     "dev": "next dev",
     "prebuild": "npm test",
@@ -17,12 +17,15 @@
     "marked": "18.4.2",
     "next": "16.3.0",
     "react": "19.2.8",
-    "react-dom": "19.2.8"
+    "react-dom": "19.2.8",
+    "sanitize-html": "2.18.2",
+    "server-only": "0.0.1"
   },
   "devDependencies": {
     "@types/node": "24.10.1",
     "@types/react": "19.2.18",
     "@types/react-dom": "19.2.4",
+    "@types/sanitize-html": "2.16.2",
     "typescript": "6.0.3"
   },
   "engines": {

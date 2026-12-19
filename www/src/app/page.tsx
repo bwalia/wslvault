@@ -1,10 +1,6 @@
-const GITHUB = "https://github.com/bwalia/wslvault";
-/** Site paths; NEXT_PUBLIC_BASE_PATH is set when served from a GitHub project page. */
-const DOCS = `${process.env.NEXT_PUBLIC_BASE_PATH ?? ""}/docs/`;
-const RELEASES = `${process.env.NEXT_PUBLIC_BASE_PATH ?? ""}/releases/`;
-/** Baked at Pages build time (git tag / describe / short SHA). Local default: dev. */
-const SITE_VERSION = process.env.NEXT_PUBLIC_SITE_VERSION || "dev";
-const SITE_SHA = process.env.NEXT_PUBLIC_SITE_SHA || "";
+import { SiteFooter } from "@/components/site/SiteFooter";
+import { SiteHeader } from "@/components/site/SiteHeader";
+import { DOCS, GITHUB } from "@/lib/site";
 
 
 /* ── Inline icons (no icon library — keeps the static build dependency-free) ── */
@@ -32,7 +28,7 @@ const features = [
   { icon: ShuffleIcon, title: "Transit engine", body: "Encryption as a service: encrypt, decrypt, sign and verify without the plaintext key ever leaving the vault. Keys rotate while old ciphertext stays readable." },
   { icon: CertIcon, title: "PKI & certificates", body: "Issue and manage a private CA, roles and short-lived certificates. CA private keys are envelope-encrypted under their own root, never stored in the clear." },
   { icon: ClockIcon, title: "Dynamic leases", body: "Every credential is a lease: issued, listed, renewed and revoked for real. Revoking a token stops it working immediately, not just flips a row." },
-  { icon: ShieldIcon, title: "Two-factor auth & identity", body: "Self-service TOTP two-factor with recovery codes, over fine-grained policies on API keys and JWTs — plus LDAP, OIDC and cloud-workload auth. Identity comes from a signed, per-tenant token, never a header." },
+  { icon: ShieldIcon, title: "Two-factor auth & identity", body: "Self-service TOTP two-factor with recovery codes, over fine-grained policies on API keys and JWTs — plus SCIM, LDAP, OIDC, mTLS and cloud-workload auth. Identity comes from a signed, per-tenant token, never a header." },
 ];
 
 const securityPoints = [
@@ -48,26 +44,7 @@ const sdks = ["Go", "Python", "Rust", "TypeScript", "CLI"];
 export default function Page() {
   return (
     <>
-      {/* Nav */}
-      <header className="nav">
-        <div className="wrap nav-inner">
-          <a className="brand" href="#top">
-            <span className="brand-mark">
-              <LockIcon className="" />
-            </span>
-            <span>WSL<span className="brand-accent">Vault</span></span>
-          </a>
-          <nav className="nav-links">
-            <a className="hide-sm" href="#tour">Tour</a>
-            <a className="hide-sm" href="#features">Features</a>
-            <a className="hide-sm" href="#architecture">Architecture</a>
-            <a className="hide-sm" href="#security">Security</a>
-            <a className="hide-sm" href={DOCS}>Docs</a>
-            <a className="hide-sm" href={RELEASES}>Release notes</a>
-            <a className="nav-cta" href={GITHUB}>GitHub</a>
-          </nav>
-        </div>
-      </header>
+      <SiteHeader />
 
       {/* Hero */}
       <main id="top">
@@ -275,40 +252,7 @@ password = `}<span className="c-str">s3cr3t</span>{`   `}<span className="c-ok">
         </section>
       </main>
 
-      {/* Footer */}
-      <footer>
-        <div className="wrap foot-inner">
-          <div className="brand" style={{ fontSize: 15 }}>
-            <span className="brand-mark" style={{ width: 26, height: 26 }}><LockIcon className="" /></span>
-            <span>WSL<span className="brand-accent">Vault</span></span>
-          </div>
-          <nav className="foot-links">
-            <a href="#tour">Tour</a>
-            <a href="#features">Features</a>
-            <a href="#architecture">Architecture</a>
-            <a href="#security">Security</a>
-            <a href={DOCS}>Docs</a>
-            <a href={RELEASES}>Release notes</a>
-            <a href={GITHUB}>GitHub</a>
-          </nav>
-          <div className="foot-meta">
-            <div className="foot-note">© {new Date().getFullYear()} WSLVault · Open source</div>
-            <div className="foot-note">
-              Sponsored by{" "}
-              <a className="foot-sponsor" href="https://www.workstation.co.uk/en" rel="sponsored noopener">
-                workstation.co.uk
-              </a>
-            </div>
-            <a
-              className="foot-version"
-              href={SITE_SHA ? `${GITHUB}/commit/${SITE_SHA}` : `${GITHUB}/tree/main`}
-              title={SITE_SHA ? `Commit ${SITE_SHA}` : "Published site version"}
-            >
-              {SITE_VERSION}
-            </a>
-          </div>
-        </div>
-      </footer>
+      <SiteFooter />
     </>
   );
 }

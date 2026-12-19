@@ -33,6 +33,7 @@ export default function DocsLayout({ children }: { children: React.ReactNode }) 
           <nav className="nav-links" aria-label="Site">
             <Link href="/docs">Docs</Link>
             <Link href="/releases">Release notes</Link>
+            <Link href="/blogs">Blog</Link>
             <a className="nav-cta" href={GITHUB}>GitHub</a>
           </nav>
         </div>
@@ -47,6 +48,7 @@ export default function DocsLayout({ children }: { children: React.ReactNode }) 
             <Link href="/">Home</Link>
             <Link href="/docs">Docs</Link>
             <Link href="/releases">Release notes</Link>
+            <Link href="/blogs">Blog</Link>
             <a href={GITHUB}>GitHub</a>
           </nav>
           <div className="foot-meta">

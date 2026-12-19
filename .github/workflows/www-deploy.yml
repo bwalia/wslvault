@@ -1,0 +1,206 @@
+# Builds www/ (www.wslvault.org) into a Next.js server image and deploys it to k3s1 in
+# rings, the same way bwalia/daybook-website releases daybook.co.uk through Ring Promoter
+# (https://rp.workstation.co.uk/?app=wslvault-www):
+#
+#   push to main (www/ or the chart changed)
+#                   -> build bwalia/wslvault-www:<sha12> -> seed Ring Promoter's int ring.
+#                      Ring Promoter dispatches this workflow (TARGET_ENV=int, IMAGE_TAG=<sha12>),
+#                      waits for https://int-www.wslvault.org/api/health to report that tag.
+#                      A push deploys nothing by itself.
+#   promote         -> int -> test -> acc automatically when healthy; acc -> prod by hand in
+#                      the Ring Promoter UI. Each is a deploy-only dispatch of the same image.
+#   manual dispatch -> break-glass only: it bypasses Ring Promoter's record. Leave IMAGE_TAG
+#                      empty to build the selected commit first.
+#
+# | ring | host                  | namespace         | values           |
+# |------|-----------------------|-------------------|------------------|
+# | int  | int-www.wslvault.org  | wslvault-www-int  | values-int.yaml  |
+# | test | test-www.wslvault.org | wslvault-www-test | values-test.yaml |
+# | acc  | acc-www.wslvault.org  | wslvault-www-acc  | values-acc.yaml  |
+# | prod | www.wslvault.org      | wslvault-www      | values-prod.yaml |
+#
+# Build runs on GitHub's runners. Deploy runs on the in-cluster ARC runner set for this
+# repo (label k3s-linux, namespace arc-r-wslvault): k3s1's API isn't public.
+# KUBE_CONFIG_DATA_K3S is a kubeconfig for ServiceAccount wslvault-www/deployer, which
+# can manage only the four namespaces above (deploy/helm/wslvault-www/rings-rbac.yaml).
+name: Deploy www (k3s1)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "www/**"
+      - "deploy/helm/wslvault-www/**"
+      - ".github/workflows/www-deploy.yml"
+  workflow_dispatch:
+    inputs:
+      TARGET_ENV:
+        description: "Ring to deploy"
+        type: choice
+        required: true
+        default: int
+        options: [int, test, acc, prod]
+      IMAGE_TAG:
+        description: "Image tag to deploy (bwalia/wslvault-www:<tag>). Empty = build this commit first."
+        type: string
+        required: false
+
+concurrency:
+  group: ${{ github.event_name == 'workflow_dispatch' && format('www-deploy-{0}', inputs.TARGET_ENV) || 'www-build' }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  IMAGE: bwalia/wslvault-www
+  RELEASE: wslvault-www
+  CHART: deploy/helm/wslvault-www
+
+jobs:
+  build:
+    name: Build and push the image
+    if: github.event_name == 'push' || inputs.IMAGE_TAG == ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    outputs:
+      tag: ${{ steps.build.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0 # tags, for the footer version
+
+      - name: Build and push
+        id: build
+        env:
+          DOCKER_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKER_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          echo "$DOCKER_TOKEN" | docker login -u "$DOCKER_USERNAME" --password-stdin >/dev/null
+          TAG="${GITHUB_SHA::12}"
+          SITE_VERSION=$(git describe --tags --always 2>/dev/null || echo "$TAG")
+          docker build www \
+            --build-arg NEXT_PUBLIC_SITE_VERSION="$SITE_VERSION" \
+            --build-arg NEXT_PUBLIC_SITE_SHA="${GITHUB_SHA::7}" \
+            -t "$IMAGE:$TAG" -t "$IMAGE:latest"
+          docker push "$IMAGE:$TAG"
+          docker push "$IMAGE:latest"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+  # A merge to main hands the new image to Ring Promoter's int ring. RP validates the
+  # request and then dispatches the deploy job below.
+  seed-ring-promoter:
+    name: Seed Ring Promoter (int)
+    needs: [build]
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Seed int with this image
+        env:
+          RP: https://rp.workstation.co.uk
+          RP_TOKEN: ${{ secrets.RP_API_TOKEN }}
+          TAG: ${{ needs.build.outputs.tag }}
+        run: |
+          set -euo pipefail
+          [ -n "${RP_TOKEN:-}" ] || { echo "::error::Secret RP_API_TOKEN is missing: $TAG is built but NOT deploying. Seed it at $RP/?app=wslvault-www."; exit 1; }
+          BODY=$(mktemp)
+          CODE=$(curl -sS --max-time 30 -o "$BODY" -w '%{http_code}' \
+            -X POST "$RP/api/apps/wslvault-www/seed?async=true" \
+            -H "Authorization: Bearer $RP_TOKEN" -H 'Content-Type: application/json' \
+            -d "{\"ring\":\"int\",\"version\":\"$TAG\"}") || true
+          echo "HTTP ${CODE:-000}"; cat "$BODY"; echo
+          case "${CODE:-000}" in
+            200|202) echo "::notice::Ring Promoter accepted $TAG for int: $RP/?app=wslvault-www" ;;
+            *) echo "::error::Ring Promoter did not accept the seed (HTTP ${CODE:-000}). $TAG is pushed; seed it by hand."; exit 1 ;;
+          esac
+
+  deploy:
+    name: Deploy ${{ inputs.TARGET_ENV }}
+    needs: [build]
+    if: >-
+      !cancelled() && github.event_name == 'workflow_dispatch' &&
+      (needs.build.result == 'success' || needs.build.result == 'skipped')
+    runs-on: k3s-linux
+    timeout-minutes: 20
+    env:
+      RING: ${{ inputs.TARGET_ENV }}
+      TAG: ${{ inputs.IMAGE_TAG || needs.build.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Resolve the ring
+        run: |
+          set -euo pipefail
+          [ -n "$TAG" ] || { echo "::error::No image tag to deploy"; exit 1; }
+          case "$TAG" in *[!A-Za-z0-9._-]*) echo "::error::Bad image tag '$TAG'"; exit 1 ;; esac
+          if [ "$RING" = prod ]; then NS=wslvault-www; else NS="wslvault-www-$RING"; fi
+          echo "NS=$NS" >> "$GITHUB_ENV"
+          echo "Deploying $IMAGE:$TAG to $RING (namespace $NS)"
+
+      # Ask the registry itself, with retries: Docker Hub can lag a fresh push.
+      - name: Image exists
+        run: |
+          set -euo pipefail
+          code=000
+          for i in $(seq 1 12); do
+            tok=$(curl -s --max-time 10 "https://auth.docker.io/token?service=registry.docker.io&scope=repository:$IMAGE:pull" \
+              | python3 -c 'import json,sys; print(json.load(sys.stdin).get("token",""))' 2>/dev/null || true)
+            code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 -H "Authorization: Bearer $tok" \
+              -H 'Accept: application/vnd.oci.image.index.v1+json,application/vnd.docker.distribution.manifest.list.v2+json,application/vnd.docker.distribution.manifest.v2+json' \
+              "https://registry-1.docker.io/v2/$IMAGE/manifests/$TAG" || true)
+            [ "$code" = 200 ] && { echo "$IMAGE:$TAG found"; exit 0; }
+            echo "attempt $i: HTTP $code, retrying"; sleep 10
+          done
+          echo "::error::$IMAGE:$TAG is not on Docker Hub (HTTP $code after 2 minutes)"; exit 1
+
+      - name: Kubeconfig
+        env:
+          KUBECONFIG_BASE64: ${{ secrets.KUBE_CONFIG_DATA_K3S }}
+        run: |
+          set -euo pipefail
+          [ -n "$KUBECONFIG_BASE64" ] || { echo "::error::secret KUBE_CONFIG_DATA_K3S is empty"; exit 1; }
+          echo "$KUBECONFIG_BASE64" | base64 -d > "$RUNNER_TEMP/kubeconfig" && chmod 600 "$RUNNER_TEMP/kubeconfig"
+          echo "KUBECONFIG=$RUNNER_TEMP/kubeconfig" >> "$GITHUB_ENV"
+
+      - name: Ensure helm
+        run: command -v helm >/dev/null || curl -fsSL https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3 | bash
+
+      - name: Deploy
+        run: |
+          set -euo pipefail
+          helm upgrade --install "$RELEASE" "$CHART" -n "$NS" \
+            -f "$CHART/values-$RING.yaml" --set-string image.tag="$TAG" \
+            --wait --timeout 5m
+          kubectl -n "$NS" rollout status "deploy/$RELEASE" --timeout=3m
+
+      # int/test/acc: the runner is in the cluster, so it checks the Service directly.
+      # prod runs only on the edge nodes vps005 + cloud003, each serving its own pods, so
+      # it checks each node's copy through that node's traefik-edge.
+      - name: Smoke test
+        run: |
+          set -euo pipefail
+          if [ "$RING" = prod ]; then
+            TARGETS="http://77.68.21.34 http://77.68.126.63"; HOST=prod-edge.wslvault.org
+          else
+            TARGETS="http://$RELEASE.$NS.svc.cluster.local"; HOST="$RELEASE.$NS.svc.cluster.local"
+          fi
+          for B in $TARGETS; do
+          echo "== $B (Host: $HOST)"
+          get() { local c; c=$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 -H "Host: $HOST" "$B$1") || true; echo "${c:-000}"; }
+          want() { local p=$1 exp=$2 code; for _ in 1 2 3 4 5 6; do code=$(get "$p"); [ "$code" = "$exp" ] && break; sleep 5; done
+                   echo "$p -> $code"; [ "$code" = "$exp" ] || { echo "::error::$p returned $code, expected $exp"; exit 1; }; }
+          for _ in $(seq 1 12); do [ "$(get /healthz)" = 200 ] && break; sleep 5; done
+          for p in /healthz / /blogs /contact; do want "$p" 200; done
+          health_ok() { case "$1" in *'"status":"ok"'*) ;; *) return 1;; esac
+                        case "$1" in *"\"version\":\"$TAG\""*) ;; *) return 1;; esac
+                        case "$1" in *"\"environment\":\"$RING\""*) ;; *) return 1;; esac; }
+          for _ in $(seq 1 6); do
+            body=$(curl -s --max-time 10 -H "Host: $HOST" "$B/api/health") || body=""
+            health_ok "$body" && break; sleep 5
+          done
+          echo "/api/health -> $body"
+          health_ok "$body" || { echo "::error::/api/health didn't report version $TAG in $RING"; exit 1; }
+          want /no-such-page 404
+          done

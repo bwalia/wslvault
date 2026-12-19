@@ -1,4 +1,4 @@
-// Required for output: export — Next must render this at build, not on demand.
+// Rendered at build, not on demand.
 export const dynamic = "force-static";
 
 import type { MetadataRoute } from "next";

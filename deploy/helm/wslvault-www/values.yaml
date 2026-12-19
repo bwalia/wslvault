@@ -1,0 +1,40 @@
+# Defaults are the prod ring; values-<ring>.yaml overrides them. Same layout as
+# bwalia/daybook-website devops/helm/daybook-website.
+replicaCount: 2
+# Ring name, reported by /api/health next to the version.
+environment: prod
+image:
+  repository: bwalia/wslvault-www
+  tag: latest
+  pullPolicy: IfNotPresent
+service:
+  port: 80
+  targetPort: 3000
+  # Local + the Traefik nativelb annotation: each node's traefik only uses the pod on its own node.
+  internalTrafficPolicy: ""
+  annotations: {}
+ingress:
+  className: traefik-edge
+  hosts: [www.wslvault.org]
+resources:
+  requests: { cpu: 20m, memory: 128Mi }
+  limits: { memory: 512Mi }
+# The blog reads posts from OpsAPI's CMS and the contact form writes leads to its CRM,
+# both in one OpsAPI workspace (namespace).
+# secretName: a Secret in the ring's namespace with key REVALIDATE_SECRET (16+ chars),
+# created by hand (README "Blog and contact form"). Optional: without it
+# /api/revalidate answers 503 and posts still refresh every 5 minutes.
+opsapi:
+  url: https://opsapi.workstation.co.uk
+  namespace: wslvault
+  secretName: wslvault-www
+nodeSelector:
+  kubernetes.io/arch: amd64
+tolerations: []
+# Node names the pods may run on (empty = anywhere the nodeSelector allows).
+nodes: []
+# true = spread pods evenly over the allowed nodes (topology spread, maxSkew 1).
+spreadAcrossNodes: false
+# Set to allow at most this many pods down at once (PodDisruptionBudget); unset = keep at least 1 up.
+pdbMaxUnavailable: 0
+rollingUpdate: { maxUnavailable: 0, maxSurge: 1 }

@@ -1,0 +1,15 @@
+# int ring: https://int-www.wslvault.org, namespace wslvault-www-int. Promoted by Ring
+# Promoter (app wslvault-www). One pod outside prod, so /api/revalidate clears the
+# whole ISR cache (the cache is per pod).
+replicaCount: 1
+environment: int
+ingress:
+  hosts: [int-www.wslvault.org]
+opsapi:
+  url: https://int-opsapi.workstation.co.uk
+# On the edge node vps003, like WSLVault's own INT, TEST and ACC: the edge proxy sends this
+# ring's host to vps003's traefik-edge (${ORIGIN_VPS003} in .github/wslproxy/data/rules/prod/),
+# and the whole ring lives on that node.
+tolerations:
+  - { key: node-role.kubernetes.io/edge, operator: Exists, effect: NoSchedule }
+nodes: [vps003]

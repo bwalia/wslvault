@@ -1,13 +1,13 @@
 name: Deploy marketing site to GitHub Pages
 
-# Builds the Next.js static export in www/ and publishes it to GitHub Pages
-# (www.wslvault.org). Every push/merge to main redeploys the live site so the
-# landing page stays current. Ring Promoter can also workflow_dispatch this
-# workflow — see deploy/ring-promoter/wslvault-www.yaml.
-
+# Builds the Next.js static export in www/ and publishes it to GitHub Pages.
+#
+# Manual only, and it no longer builds: www.wslvault.org is served by a
+# Node server on k3s1 (.github/workflows/www-deploy.yml), because the blog and
+# contact form need server routes a static export can't hold. `npm run
+# build:static` fails while they exist. Kept, like daybook-website's pages.yml,
+# in case the site ever goes back to a static export.
 on:
-  push:
-    branches: [main]
   workflow_dispatch:
     inputs:
       ENV:
