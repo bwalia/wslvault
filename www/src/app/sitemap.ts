@@ -1,5 +1,6 @@
 import type { MetadataRoute } from "next";
 
+import { DOCS_PAGES, docPath } from "@/components/docs/nav";
 import { getAllArticles, pageCount, tagCounts } from "@/lib/articles";
 import { ARCHIVE_BASE, ARCHIVE_PAGE_SIZE, buildArchiveTree, recentWeeks } from "@/lib/blog-archive";
 import { SITE_URL } from "@/lib/site";
@@ -15,6 +16,12 @@ export default async function sitemap(): Promise<MetadataRoute.Sitemap> {
     { url: `${SITE_URL}/`, lastModified: new Date(), changeFrequency: "monthly", priority: 1 },
     { url: `${SITE_URL}/blogs`, ...(newest ? { lastModified: newest } : {}), changeFrequency: "daily", priority: 0.8 },
     { url: `${SITE_URL}/contact`, changeFrequency: "yearly", priority: 0.5 },
+    ...DOCS_PAGES.map((p) => ({
+      url: `${SITE_URL}${docPath(p.slug)}`,
+      changeFrequency: "monthly" as const,
+      priority: p.slug === "index" ? 0.9 : 0.7,
+    })),
+    { url: `${SITE_URL}/releases`, changeFrequency: "weekly", priority: 0.6 },
   ];
   for (let n = 2; n <= pageCount(articles.length); n++) {
     pages.push({ url: `${SITE_URL}/blogs/page/${n}`, changeFrequency: "daily", priority: 0.4 });

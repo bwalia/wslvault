@@ -1,11 +1,14 @@
 # WSLVault marketing site as a Node server (blog + contact form need one).
-# Build: docker build -t wslvault-www www/
+# Build from the repository root, so /releases can read the root CHANGELOG.md:
+#   docker build -f www/Dockerfile -t wslvault-www .
 # Run:   docker run -p 3000:3000 -e OPSAPI_NAMESPACE=wslvault -e REVALIDATE_SECRET=... wslvault-www
 FROM node:24-alpine AS build
 WORKDIR /app
-COPY package.json package-lock.json ./
+COPY www/package.json www/package-lock.json ./
 RUN npm ci
-COPY . .
+COPY www/ .
+# /releases and npm test read ../CHANGELOG.md, as they do from www/ in a checkout.
+COPY CHANGELOG.md ../CHANGELOG.md
 ARG NEXT_PUBLIC_SITE_VERSION=dev
 ARG NEXT_PUBLIC_SITE_SHA=
 ENV NEXT_TELEMETRY_DISABLED=1

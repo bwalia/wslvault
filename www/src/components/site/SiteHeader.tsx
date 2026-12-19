@@ -1,6 +1,6 @@
 import Link from "next/link";
 
-import { DOCS, GITHUB } from "@/lib/site";
+import { DOCS, GITHUB, RELEASES } from "@/lib/site";
 import { LockIcon } from "./LockIcon";
 
 /** The sticky top nav, shared by every page. Section links point at the landing page. */
@@ -19,7 +19,8 @@ export function SiteHeader() {
           <a className="hide-sm" href="/#features">Features</a>
           <a className="hide-sm" href="/#architecture">Architecture</a>
           <a className="hide-sm" href="/#security">Security</a>
-          <a className="hide-sm" href={DOCS}>Docs</a>
+          <Link className="hide-sm" href={DOCS}>Docs</Link>
+          <Link className="hide-sm" href={RELEASES}>Release notes</Link>
           <Link href="/blogs">Blog</Link>
           <Link className="hide-sm" href="/contact">Contact</Link>
           <a className="nav-cta" href={GITHUB}>GitHub</a>

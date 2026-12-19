@@ -13,9 +13,20 @@ workspace or `ui/apps/vault-ui`.
 cd www
 npm install
 npm run dev              # http://localhost:3000
-npm run build:static     # static export into www/out
-npm run preview:static   # serve the exported site
+npm run build && npm start   # production build, as the k3s image runs it
+npm test                     # docs Markdown checks and the blog unit tests
 ```
+
+## Docs and release notes
+
+- `/docs` and `/docs/<slug>` render `content/docs/<slug>.md` (`index.md` is `/docs`).
+  The sidebar order, groups and titles live in `src/components/docs/nav.ts`; a new
+  page needs both its file and an entry there, or the build fails.
+- `/releases` renders the repository's root `CHANGELOG.md`.
+- Markdown is GitHub-flavoured, with exactly one `# ` title; the first paragraph is
+  the page description. Raw HTML is shown as text, never rendered. Link to other
+  pages as `/docs/<slug>#<heading-id>`; a link to a missing docs page, or a
+  relative link, fails the build.
 
 The footer shows `NEXT_PUBLIC_SITE_VERSION` (defaults to `dev` locally). The
 deploy workflow bakes `git describe` into it at image build time.

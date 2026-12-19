@@ -1,0 +1,10 @@
+# The image builds from the repository root (docker build -f www/Dockerfile .)
+# and needs only www/ and the root CHANGELOG.md, which /releases renders.
+*
+!www/
+!CHANGELOG.md
+www/node_modules
+www/.next
+www/out
+www/.env*
+!www/.env.example

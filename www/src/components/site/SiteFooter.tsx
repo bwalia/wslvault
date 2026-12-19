@@ -1,6 +1,6 @@
 import Link from "next/link";
 
-import { DOCS, GITHUB, SITE_SHA, SITE_VERSION } from "@/lib/site";
+import { DOCS, GITHUB, RELEASES, SITE_SHA, SITE_VERSION } from "@/lib/site";
 import { LockIcon } from "./LockIcon";
 
 export function SiteFooter() {
@@ -18,7 +18,8 @@ export function SiteFooter() {
           <a href="/#security">Security</a>
           <Link href="/blogs">Blog</Link>
           <Link href="/contact">Contact</Link>
-          <a href={DOCS}>Docs</a>
+          <Link href={DOCS}>Docs</Link>
+          <Link href={RELEASES}>Release notes</Link>
           <a href={GITHUB}>GitHub</a>
         </nav>
         <div className="foot-meta">
