@@ -68,7 +68,7 @@ fn names_tenant(requested: &str, resolved: &str) -> bool {
 /// At most the first 256 characters of `s`, for a log line: enough to
 /// diagnose a refusal, too little for a caller's value to flood the log.
 /// Log it with `?`, which also escapes control characters.
-fn clip(s: &str) -> &str {
+pub(crate) fn clip(s: &str) -> &str {
     s.char_indices().nth(256).map_or(s, |(i, _)| &s[..i])
 }
 
