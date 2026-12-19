@@ -51,7 +51,7 @@ WSLVault is a next-generation secrets management platform designed for enterpris
 | Service | Port (HTTP) | Port (gRPC) | Responsibility |
 |---------|-------------|-------------|----------------|
 | crypto-service | 8080 | 50051 | Key management, envelope encryption, DEK generation |
-| secret-engine | 8081 | 50052 | KV secrets CRUD, versioning, CAS writes |
+| secret-engine | 8081 | – | KV secrets CRUD, versioning, CAS writes |
 | identity-service | 8082 | 50054 | Authentication, JWT tokens, SCIM, OIDC |
 | policy-engine | 8083 | 50053 | RBAC policy evaluation, path-based access control |
 | lease-manager | 8084 | 50055 | Token lease lifecycle, expiration, renewal, revoke |

@@ -52,7 +52,7 @@ use uuid::Uuid;
 use wslvault_core::types::tenant::TenantId;
 use wslvault_storage::{api_key_store, pool::DbPool};
 
-use crate::token::TokenManager;
+use crate::token::{TokenClaims, TokenManager};
 
 // ---------------------------------------------------------------------------
 // Key generation constants
@@ -109,9 +109,9 @@ pub enum ApiKeyError {
     #[allow(dead_code)]
     RateLimitExceeded,
 
-    /// Wraps internal JWT-issuance failures surfaced from [`TokenManager`].
-    #[error("token issuance failed: {0}")]
-    TokenIssuance(String),
+    /// Token issuance failed; the detail is in the log, not the response.
+    #[error("{0}")]
+    TokenIssuance(crate::signing_keys::IssueError),
 
     /// The `tenant_id` on the request does not name a live tenant. Only the
     /// database backend can tell — the in-memory one has no tenant registry.
@@ -121,6 +121,15 @@ pub enum ApiKeyError {
     /// The backing store failed. Distinct from a key simply not being there.
     #[error("api key store unavailable: {0}")]
     Storage(String),
+
+    /// The key's authenticator changed while a rotation re-wrapped it. A
+    /// race, not a failure: nothing was changed, and rotating again works.
+    #[error("the key's authenticator changed during the rotation; rotate it again")]
+    EnrolmentChanged,
+
+    /// The crypto-service is unconfigured or failed. Nothing was changed.
+    #[error("the crypto-service is unavailable: {0}")]
+    CryptoUnavailable(String),
 
     /// The bootstrap token is not tenant scoped, so a request authenticated
     /// with it has to name the tenant it acts on.
@@ -138,9 +147,11 @@ impl ApiKeyError {
             ApiKeyError::DuplicateName(_) => StatusCode::CONFLICT,
             ApiKeyError::InvalidKeyFormat => StatusCode::BAD_REQUEST,
             ApiKeyError::RateLimitExceeded => StatusCode::TOO_MANY_REQUESTS,
-            ApiKeyError::TokenIssuance(_) => StatusCode::INTERNAL_SERVER_ERROR,
+            ApiKeyError::TokenIssuance(e) => e.status(),
             ApiKeyError::TenantNotFound(_) => StatusCode::NOT_FOUND,
             ApiKeyError::Storage(_) => StatusCode::INTERNAL_SERVER_ERROR,
+            ApiKeyError::EnrolmentChanged => StatusCode::CONFLICT,
+            ApiKeyError::CryptoUnavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
             ApiKeyError::MissingTenantId(_) => StatusCode::BAD_REQUEST,
         }
     }
@@ -154,9 +165,11 @@ impl ApiKeyError {
             ApiKeyError::DuplicateName(_) => "duplicate_name",
             ApiKeyError::InvalidKeyFormat => "invalid_key_format",
             ApiKeyError::RateLimitExceeded => "rate_limit_exceeded",
-            ApiKeyError::TokenIssuance(_) => "token_issuance_failed",
+            ApiKeyError::TokenIssuance(e) => e.code(),
             ApiKeyError::TenantNotFound(_) => "tenant_not_found",
             ApiKeyError::Storage(_) => "storage_error",
+            ApiKeyError::EnrolmentChanged => "enrolment_changed",
+            ApiKeyError::CryptoUnavailable(_) => "crypto_unavailable",
             ApiKeyError::MissingTenantId(_) => "missing_tenant_id",
         }
     }
@@ -333,6 +346,17 @@ fn store_err(e: wslvault_core::VaultError) -> ApiKeyError {
     }
 }
 
+/// A crypto-service failure while a rotation moves an authenticator: 503 if
+/// it may succeed later (sealed, unreachable, slow), 500 if it refused the
+/// request itself, such as a secret that does not unwrap.
+fn rotation_crypto_error(e: crate::crypto_client::CryptoError) -> ApiKeyError {
+    if e.unavailable {
+        ApiKeyError::CryptoUnavailable(e.to_string())
+    } else {
+        ApiKeyError::Storage(e.to_string())
+    }
+}
+
 /// Manages API key lifecycle: generation, validation, revocation, and rotation.
 ///
 /// Against PostgreSQL every operation is a single indexed statement; the
@@ -439,6 +463,27 @@ impl ApiKeyManager {
         };
 
         (raw_key, record)
+    }
+
+    /// The storage row for a freshly minted `record` of tenant `tenant_uuid`.
+    fn record_row(record: &ApiKeyRecord, tenant_uuid: Uuid) -> api_key_store::ApiKeyRow {
+        api_key_store::ApiKeyRow {
+            id: record.id,
+            tenant_id: tenant_uuid,
+            name: record.name.clone(),
+            key_hash: record.key_hash.clone(),
+            key_prefix: record.key_prefix.clone(),
+            path_prefixes: record.path_prefixes.clone(),
+            policies: record.policies.clone(),
+            created_by: record.created_by.clone(),
+            created_at: record.created_at,
+            expires_at: record.expires_at,
+            last_used_at: None,
+            revoked_at: None,
+            rate_limit_per_minute: record.rate_limit_per_minute,
+            is_superuser: record.is_superuser,
+            mfa_required: record.mfa_required,
+        }
     }
 
     /// Mint a key as a storage row, without writing it.
@@ -553,23 +598,7 @@ impl ApiKeyManager {
                 };
                 let (raw_key, record) = Self::mint(&canonical, &name, created_by);
 
-                let row = api_key_store::ApiKeyRow {
-                    id: record.id,
-                    tenant_id: tenant_uuid,
-                    name: record.name.clone(),
-                    key_hash: record.key_hash.clone(),
-                    key_prefix: record.key_prefix.clone(),
-                    path_prefixes: record.path_prefixes.clone(),
-                    policies: record.policies.clone(),
-                    created_by: record.created_by.clone(),
-                    created_at: record.created_at,
-                    expires_at: record.expires_at,
-                    last_used_at: None,
-                    revoked_at: None,
-                    rate_limit_per_minute: record.rate_limit_per_minute,
-                    is_superuser: record.is_superuser,
-                    mfa_required: record.mfa_required,
-                };
+                let row = Self::record_row(&record, tenant_uuid);
 
                 api_key_store::insert(scope.conn(), &row)
                     .await
@@ -842,6 +871,45 @@ impl ApiKeyManager {
         }
     }
 
+    /// Whether `key_id`, revoked or not, is a superuser key of `tenant_id`.
+    /// `KeyNotFound` if the tenant has no such key.
+    pub async fn is_superuser_key(
+        &self,
+        key_id: Uuid,
+        tenant_id: &str,
+    ) -> Result<bool, ApiKeyError> {
+        match &self.backend {
+            Backend::Database(pool) => {
+                let tenant_uuid = api_key_store::resolve_tenant_id(pool, tenant_id)
+                    .await
+                    .map_err(store_err)?;
+                let mut scope = pool
+                    .begin_tenant(&TenantId(tenant_uuid))
+                    .await
+                    .map_err(store_err)?;
+                let found = api_key_store::find_by_id(scope.conn(), key_id, tenant_uuid)
+                    .await
+                    .map_err(store_err)?;
+                scope.commit().await.map_err(store_err)?;
+                found
+                    .map(|row| row.is_superuser)
+                    .ok_or(ApiKeyError::KeyNotFound)
+            }
+
+            Backend::Memory {
+                by_hash,
+                id_to_hash,
+            } => {
+                let hash = id_to_hash.read().await.get(&key_id).cloned();
+                let by_hash = by_hash.read().await;
+                hash.and_then(|hash| by_hash.get(&hash))
+                    .filter(|record| record.tenant_id == tenant_id)
+                    .map(|record| record.is_superuser)
+                    .ok_or(ApiKeyError::KeyNotFound)
+            }
+        }
+    }
+
     /// Lists all active (non-revoked, non-expired) API keys for a tenant.
     ///
     /// The returned records never carry the raw key or its hash; only metadata
@@ -898,8 +966,9 @@ impl ApiKeyManager {
         &self,
         key_id: Uuid,
         tenant_id: &str,
+        crypto: Option<&crate::crypto_client::CryptoClient>,
     ) -> Result<ApiKeyCreateResponse, ApiKeyError> {
-        // Capture the old record's configuration before revoking it.
+        // In memory: capture the old record's configuration before revoking it.
         let (
             old_name,
             old_policies,
@@ -910,31 +979,8 @@ impl ApiKeyManager {
             old_mfa_required,
         ) = match &self.backend {
             Backend::Database(pool) => {
-                let tenant_uuid = api_key_store::resolve_tenant_id(pool, tenant_id)
-                    .await
-                    .map_err(store_err)?;
-
-                let mut scope = pool
-                    .begin_tenant(&TenantId(tenant_uuid))
-                    .await
-                    .map_err(store_err)?;
-                let found = api_key_store::find_by_id(scope.conn(), key_id, tenant_uuid)
-                    .await
-                    .map_err(store_err)?;
-                scope.commit().await.map_err(store_err)?;
-                let row = found.ok_or(ApiKeyError::KeyNotFound)?;
-
-                (
-                    row.name,
-                    row.policies,
-                    row.path_prefixes,
-                    row.rate_limit_per_minute,
-                    row.created_by,
-                    row.is_superuser,
-                    row.mfa_required,
-                )
+                return Self::rotate_in_db(pool, key_id, tenant_id, crypto).await
             }
-
             Backend::Memory {
                 by_hash,
                 id_to_hash,
@@ -997,6 +1043,166 @@ impl ApiKeyManager {
         );
 
         Ok(response)
+    }
+
+    /// [`Self::rotate_key`] on the database backend.
+    ///
+    /// The old key is revoked and its replacement created in one transaction,
+    /// so a failure anywhere leaves the old key working and no new one. The two
+    /// used to be separate commits, revoke first: a failed create left the
+    /// caller's integration with no working key at all.
+    ///
+    /// The old key's confirmed authenticator, recovery codes and lockout move
+    /// to the new key in that transaction. The key used to arrive with
+    /// `mfa_required` and no authenticator, and the enrolment routes are
+    /// authorised by the API key alone, so whoever held the new key, a leaked
+    /// copy included, enrolled their own. A pending enrolment is not carried:
+    /// its holder enrols the new key, as they would have the old one.
+    async fn rotate_in_db(
+        pool: &DbPool,
+        key_id: Uuid,
+        tenant_id: &str,
+        crypto: Option<&crate::crypto_client::CryptoClient>,
+    ) -> Result<ApiKeyCreateResponse, ApiKeyError> {
+        use wslvault_storage::mfa_store;
+
+        let tenant_uuid = api_key_store::resolve_tenant_id(pool, tenant_id)
+            .await
+            .map_err(store_err)?;
+        let mut scope = pool
+            .begin_tenant(&TenantId(tenant_uuid))
+            .await
+            .map_err(store_err)?;
+        let old = api_key_store::find_by_id(scope.conn(), key_id, tenant_uuid)
+            .await
+            .map_err(store_err)?
+            .ok_or(ApiKeyError::KeyNotFound)?;
+        // Before any crypto call, so a revoked key is refused even with the
+        // crypto-service down. `replace_in_db` checks again, under the lock.
+        if old.revoked_at.is_some() {
+            return Err(ApiKeyError::KeyRevoked);
+        }
+        let enrolment = mfa_store::find(scope.conn(), key_id)
+            .await
+            .map_err(store_err)?
+            .filter(mfa_store::TotpEnrolment::is_active);
+        scope.commit().await.map_err(store_err)?;
+
+        // Rotation replaces a key, it does not re-grade it. Dropping these
+        // would silently demote a superuser key — or worse, quietly turn MFA
+        // off — on what an operator thinks is a routine rotation. The new key
+        // inherits no expiry; callers that want one set it on a create.
+        let req = ApiKeyCreateRequest {
+            name: old.name.clone(),
+            tenant_id: tenant_uuid.to_string(),
+            policies: Some(old.policies),
+            path_prefixes: Some(old.path_prefixes),
+            expires_in_seconds: None,
+            rate_limit_per_minute: Some(old.rate_limit_per_minute),
+            is_superuser: old.is_superuser,
+            mfa_required: old.mfa_required,
+        };
+        let (raw_key, record) = Self::mint(&req, &old.name, &old.created_by);
+        let row = Self::record_row(&record, tenant_uuid);
+
+        // The secret's wrap binds the key id (`totp_aad`), so it is re-wrapped
+        // for the new one. Outside the transaction: the crypto-service is a
+        // network call. The transaction checks the enrolment did not change.
+        let carried = match &enrolment {
+            None => None,
+            Some(e) => {
+                let crypto = crypto.ok_or_else(|| {
+                    ApiKeyError::CryptoUnavailable(
+                        "this key has an authenticator, and moving it to the new key needs \
+                         the crypto-service, which is not configured"
+                            .into(),
+                    )
+                })?;
+                let secret = zeroize::Zeroizing::new(
+                    crypto
+                        .unwrap(tenant_uuid.to_string(), &e.wrapped_secret, totp_aad(key_id))
+                        .await
+                        .map_err(rotation_crypto_error)?,
+                );
+                let rewrapped = crypto
+                    .wrap(tenant_uuid.to_string(), &secret, totp_aad(row.id))
+                    .await
+                    .map_err(rotation_crypto_error)?;
+                Some((e.wrapped_secret.clone(), rewrapped))
+            }
+        };
+
+        Self::replace_in_db(pool, key_id, &row, carried).await?;
+
+        info!(
+            old_key_id = %key_id,
+            new_key_id = %row.id,
+            tenant_id = %tenant_uuid,
+            mfa_carried = enrolment.is_some(),
+            "api key rotated"
+        );
+        Ok(Self::create_response(raw_key, &record))
+    }
+
+    /// Revoke `old_id` and insert `new` in one transaction, moving the old
+    /// key's confirmed enrolment to it when `carried` holds it: the wrapped
+    /// secret as read, and the same secret wrapped for `new`.
+    async fn replace_in_db(
+        pool: &DbPool,
+        old_id: Uuid,
+        new: &api_key_store::ApiKeyRow,
+        carried: Option<(String, String)>,
+    ) -> Result<(), ApiKeyError> {
+        use wslvault_storage::mfa_store;
+
+        let mut scope = pool
+            .begin_tenant(&TenantId(new.tenant_id))
+            .await
+            .map_err(store_err)?;
+        // The enrolment row first, as `relock` takes it before a confirm or a
+        // reissue writes: one of those in flight finishes before this reads
+        // the enrolment, and one that starts after finds the key revoked. In
+        // the other order the two deadlock.
+        sqlx::query("SELECT 1 FROM shared.mfa_totp WHERE api_key_id = $1 FOR UPDATE")
+            .bind(old_id)
+            .execute(scope.conn())
+            .await
+            .map_err(|e| ApiKeyError::Storage(e.to_string()))?;
+        // Revoked first: a name is unique among active keys (016). A key
+        // already revoked is not rotated: its enrolment may be stale.
+        if !api_key_store::revoke(scope.conn(), old_id, new.tenant_id)
+            .await
+            .map_err(store_err)?
+        {
+            return Err(ApiKeyError::KeyRevoked);
+        }
+        api_key_store::insert(scope.conn(), new)
+            .await
+            .map_err(|e| match e {
+                wslvault_core::VaultError::ValidationError { ref field, .. } if field == "name" => {
+                    ApiKeyError::DuplicateName(new.name.clone())
+                }
+                other => store_err(other),
+            })?;
+
+        // The confirmed enrolment now must be the one whose secret was
+        // re-wrapped: one confirmed since the read would otherwise be left on
+        // the revoked key, and the new key would have none.
+        let now = mfa_store::find(scope.conn(), old_id)
+            .await
+            .map_err(store_err)?
+            .filter(mfa_store::TotpEnrolment::is_active)
+            .map(|e| e.wrapped_secret);
+        if now.as_deref() != carried.as_ref().map(|(read, _)| read.as_str()) {
+            return Err(ApiKeyError::EnrolmentChanged);
+        }
+        if let Some((_, rewrapped)) = &carried {
+            mfa_store::carry_enrolment(scope.conn(), old_id, new.id, rewrapped)
+                .await
+                .map_err(store_err)?;
+        }
+
+        scope.commit().await.map_err(store_err)
     }
 }
 
@@ -1078,7 +1284,7 @@ pub struct AdminIdentity {
     /// its own claims; `None` for the bootstrap token, which is not tenant
     /// scoped and must therefore name its tenant explicitly on each request.
     pub tenant_id: Option<String>,
-    /// Whether this caller may mint *superuser* keys.
+    /// Whether this caller may mint, rotate or revoke *superuser* keys.
     ///
     /// True only for an existing superuser (from the signed claim) and for the
     /// bootstrap token, which is how the first superuser comes into existence.
@@ -1201,55 +1407,7 @@ impl AdminAuth {
         }
 
         // 2. Bearer JWT carrying the administrator policy.
-        let bearer = headers
-            .get(axum::http::header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.strip_prefix("Bearer "))
-            .map(str::trim)
-            .filter(|t| !t.is_empty())
-            .ok_or(AdminRejection::Unauthenticated)?;
-
-        // Revocation is checked before the signature is even considered, so a
-        // revoked token cannot mint keys. This gate verifies tokens itself
-        // rather than going through `resolve_identity`, so it does not inherit
-        // that function's revocation check and had none of its own: a revoked
-        // administrator token could call POST /v1/api-keys, receive a working
-        // key, and exchange it for clean tokens.
-        //
-        // Fails closed. An unreachable revocation list denies the request,
-        // because answering "not revoked" when the answer is unknown is exactly
-        // how a revoked credential keeps working.
-        match wslvault_core::auth::is_token_revoked(bearer).await {
-            Ok(false) => {}
-            Ok(true) => {
-                warn!("a revoked token was presented to api key management");
-                return Err(AdminRejection::Unauthenticated);
-            }
-            Err(e) => {
-                error!(error = %e.0, "revocation lookup failed — denying");
-                return Err(AdminRejection::Unauthenticated);
-            }
-        }
-
-        // Try the per-tenant EdDSA path first, then the legacy shared HS256.
-        //
-        // This used to be HS256 only, which broke every Bearer-authorised admin
-        // operation the moment issuance moved to per-tenant keys: the token was
-        // valid, the policy was right, and it could not be decoded. Found by
-        // logging into the UI and watching API-key management fail.
-        let claims = match &self.signing_keys {
-            Some(keys) => match keys.verify(bearer).await {
-                Ok(c) => c,
-                Err(_) => self
-                    .token_manager
-                    .validate_token(bearer)
-                    .map_err(|_| AdminRejection::Unauthenticated)?,
-            },
-            None => self
-                .token_manager
-                .validate_token(bearer)
-                .map_err(|_| AdminRejection::Unauthenticated)?,
-        };
+        let claims = self.bearer_claims(headers).await?;
 
         // A superuser is an administrator by definition: the claim already
         // grants cross-tenant access, so requiring a separate policy on top
@@ -1286,6 +1444,67 @@ impl AdminAuth {
             // reads across them. Escalating between the two must be deliberate.
             superuser: false,
         })
+    }
+
+    /// The caller's claims, if it is a superuser by its token's signed
+    /// `superuser` claim. The bootstrap `X-Admin-Token` is not accepted: it
+    /// names no one, and it sits in an environment variable.
+    pub async fn superuser(&self, headers: &HeaderMap) -> Result<TokenClaims, AdminRejection> {
+        let claims = self.bearer_claims(headers).await?;
+        if !claims.superuser {
+            warn!(principal = %claims.sub, "a superuser-only operation was refused");
+            return Err(AdminRejection::Forbidden);
+        }
+        Ok(claims)
+    }
+
+    /// The verified claims of the request's Bearer token.
+    async fn bearer_claims(&self, headers: &HeaderMap) -> Result<TokenClaims, AdminRejection> {
+        let bearer = headers
+            .get(axum::http::header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .ok_or(AdminRejection::Unauthenticated)?;
+
+        // Try the per-tenant EdDSA path first, then the legacy shared HS256.
+        //
+        // This used to be HS256 only, which broke every Bearer-authorised admin
+        // operation the moment issuance moved to per-tenant keys: the token was
+        // valid, the policy was right, and it could not be decoded. Found by
+        // logging into the UI and watching API-key management fail.
+        let claims =
+            crate::signing_keys::verify(&self.token_manager, self.signing_keys.as_ref(), bearer)
+                .await
+                .map_err(|_| AdminRejection::Unauthenticated)?;
+
+        // Revocation (of the token or of its API key), and the deletion of the
+        // token's tenant, are checked before the claims grant anything, so a
+        // revoked token cannot mint keys. This gate verifies tokens itself
+        // rather than going through `resolve_identity`, so it does not inherit
+        // that function's revocation check and had none of its own: a revoked
+        // administrator token could call POST /v1/api-keys, receive a working
+        // key, and exchange it for clean tokens. Every Bearer path of this gate
+        // comes through here. After the verify: the tenant and subject are claims.
+        //
+        // Fails closed. An unreachable revocation list denies the request,
+        // because answering "not revoked" when the answer is unknown is exactly
+        // how a revoked credential keeps working.
+        match wslvault_core::auth::is_token_revoked(bearer, &claims.tenant_id, &claims.sub).await {
+            Ok(false) => Ok(claims),
+            Ok(true) => {
+                warn!(
+                    "a revoked token, or one of a deleted tenant, was presented to api key \
+                     management"
+                );
+                Err(AdminRejection::Unauthenticated)
+            }
+            Err(e) => {
+                error!(error = %e.0, "revocation lookup failed — denying");
+                Err(AdminRejection::Unauthenticated)
+            }
+        }
     }
 }
 
@@ -1473,14 +1692,7 @@ pub async fn handle_create_api_key(
             principal = %identity.principal_id,
             "refused an attempt to mint a superuser key without superuser authority"
         );
-        return (
-            StatusCode::FORBIDDEN,
-            Json(serde_json::json!({
-                "code": "superuser_grant_denied",
-                "message": "only a superuser can create a superuser key",
-            })),
-        )
-            .into_response();
+        return superuser_denied("only a superuser can create a superuser key");
     }
 
     // A JWT caller mints only inside its own tenant, whatever the body says.
@@ -1499,6 +1711,92 @@ pub async fn handle_create_api_key(
             warn!(error = %err, "failed to create api key");
             err.into_response()
         }
+    }
+}
+
+fn superuser_denied(message: &str) -> axum::response::Response {
+    (
+        StatusCode::FORBIDDEN,
+        Json(serde_json::json!({
+            "code": "superuser_grant_denied",
+            "message": message,
+        })),
+    )
+        .into_response()
+}
+
+/// Only a superuser rotates or revokes a superuser key, as only one creates
+/// one. Rotation hands the caller the new raw key, and the enrolment routes
+/// are authorised by that key alone: a platform administrator in the key's
+/// tenant could rotate a superuser key, enrol an authenticator of their own on
+/// the replacement and sign in as a superuser. Revoking is gated too, so a
+/// tenant administrator cannot revoke the platform's superuser keys one by one.
+/// It does not stop a platform administrator deleting the whole tenant
+/// (`DELETE /v1/tenants/:id`), which disables its keys; #150 refuses that
+/// while the tenant holds a live superuser key.
+///
+/// Fails closed: a failed lookup refuses the request. Returns whether the key
+/// is a superuser key, for the caller's log line.
+async fn superuser_key_gate(
+    state: &ApiKeyState,
+    identity: &AdminIdentity,
+    key_id: Uuid,
+    tenant_id: &str,
+    action: &str,
+) -> Result<bool, axum::response::Response> {
+    let superuser_key = match state.manager.is_superuser_key(key_id, tenant_id).await {
+        Ok(found) => found,
+        Err(ApiKeyError::KeyNotFound) => return Err(ApiKeyError::KeyNotFound.into_response()),
+        Err(err) => {
+            error!(
+                error = %err,
+                key_id = %key_id,
+                "could not tell whether the key is a superuser key; refusing to {action} it"
+            );
+            return Err(err.into_response());
+        }
+    };
+    if superuser_key && !identity.superuser {
+        warn!(
+            principal = %identity.principal_id,
+            key_id = %key_id,
+            "refused an attempt to {action} a superuser key without superuser authority"
+        );
+        return Err(superuser_denied(&format!(
+            "only a superuser can {action} a superuser key"
+        )));
+    }
+    Ok(superuser_key)
+}
+
+/// Records who changed a key. Nothing else does: identity-service emits no
+/// audit events, and a rotated key keeps its predecessor's `created_by`.
+fn log_key_change(
+    identity: &AdminIdentity,
+    action: &str,
+    key_id: Uuid,
+    new_key_id: Option<Uuid>,
+    tenant_id: &str,
+    superuser_key: bool,
+) {
+    if superuser_key {
+        warn!(
+            principal = %identity.principal_id,
+            principal_tenant = ?identity.tenant_id,
+            key_id = %key_id,
+            new_key_id = ?new_key_id,
+            tenant_id = %tenant_id,
+            "superuser api key {action}"
+        );
+    } else {
+        info!(
+            principal = %identity.principal_id,
+            principal_tenant = ?identity.tenant_id,
+            key_id = %key_id,
+            new_key_id = ?new_key_id,
+            tenant_id = %tenant_id,
+            "api key {action}"
+        );
     }
 }
 
@@ -1555,6 +1853,7 @@ pub async fn handle_list_api_keys(
         (status = 204, description = "API key revoked (idempotent)"),
         (status = 400, description = "Invalid UUID or missing X-Tenant-Id header"),
         (status = 401, description = "Missing or insufficient administrator credential"),
+        (status = 403, description = "A superuser key, and the caller is not a superuser"),
         (status = 404, description = "API key not found"),
     ),
     tag = "api-keys"
@@ -1584,8 +1883,24 @@ pub async fn handle_revoke_api_key(
         Err(err) => return err.into_response(),
     };
 
+    let superuser_key =
+        match superuser_key_gate(&state, &identity, key_id, &tenant_id, "revoke").await {
+            Ok(superuser_key) => superuser_key,
+            Err(refused) => return refused,
+        };
+
     match state.manager.revoke_key(key_id, &tenant_id).await {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Ok(()) => {
+            log_key_change(
+                &identity,
+                "revoked",
+                key_id,
+                None,
+                &tenant_id,
+                superuser_key,
+            );
+            StatusCode::NO_CONTENT.into_response()
+        }
         Err(err) => {
             warn!(error = %err, key_id = %key_id, "failed to revoke api key");
             err.into_response()
@@ -1608,7 +1923,11 @@ pub async fn handle_revoke_api_key(
         (status = 200, description = "Old key revoked and new key issued; raw key shown once", body = ApiKeyCreateResponse),
         (status = 400, description = "Invalid UUID or missing X-Tenant-Id header"),
         (status = 401, description = "Missing or insufficient administrator credential"),
+        (status = 403, description = "A superuser key, and the caller is not a superuser"),
         (status = 404, description = "API key not found"),
+        (status = 409, description = "The key is already revoked (`key_revoked`), or its authenticator changed during the rotation (`enrolment_changed`)"),
+        (status = 500, description = "The crypto-service refused the key's authenticator secret, or the store failed"),
+        (status = 503, description = "The key has an authenticator, and the crypto-service is missing, sealed or unreachable"),
     ),
     tag = "api-keys"
 )]
@@ -1637,11 +1956,38 @@ pub async fn handle_rotate_api_key(
         Err(err) => return err.into_response(),
     };
 
-    match state.manager.rotate_key(key_id, &tenant_id).await {
-        Ok(response) => (StatusCode::OK, Json(response)).into_response(),
+    let superuser_key =
+        match superuser_key_gate(&state, &identity, key_id, &tenant_id, "rotate").await {
+            Ok(superuser_key) => superuser_key,
+            Err(refused) => return refused,
+        };
+
+    match state
+        .manager
+        .rotate_key(key_id, &tenant_id, state.crypto.as_ref())
+        .await
+    {
+        Ok(response) => {
+            log_key_change(
+                &identity,
+                "rotated",
+                key_id,
+                Some(response.id),
+                &tenant_id,
+                superuser_key,
+            );
+            (StatusCode::OK, Json(response)).into_response()
+        }
         Err(err) => {
             warn!(error = %err, key_id = %key_id, "failed to rotate api key");
-            err.into_response()
+            let revoked = matches!(err, ApiKeyError::KeyRevoked);
+            let mut resp = err.into_response();
+            // Revoked or rotated by someone else: a conflict, not the admin's
+            // own credential failing. The console signs out on any 401.
+            if revoked {
+                *resp.status_mut() = StatusCode::CONFLICT;
+            }
+            resp
         }
     }
 }
@@ -1689,59 +2035,29 @@ async fn mfa_enrolment_active(
         .unwrap_or(false))
 }
 
-/// Mint a token signed with the tenant's own key, falling back to the shared
-/// HS256 secret only where per-tenant keys are not configured.
-///
-/// The fallback exists so an upgrade does not require the crypto-service to be
-/// reachable before anyone can log in. It warns, because a shared symmetric
-/// secret means any service that can verify a token can also forge one.
+/// Mint an API-key session token. See [`crate::signing_keys::issue`].
 pub(crate) async fn issue_for_tenant(
     state: &ApiKeyState,
     subject: &str,
     tenant_id: &str,
     policies: Vec<String>,
     superuser: bool,
-) -> Result<(String, chrono::DateTime<chrono::Utc>), String> {
-    let Some(signing_keys) = state.signing_keys.as_ref() else {
-        if superuser {
-            // A superuser token authorises across every tenant. Minting one
-            // under a secret every service already holds would mean any of them
-            // could forge cross-tenant authority.
-            return Err(
-                "per-tenant signing keys are required to issue a superuser token".to_string(),
-            );
-        }
-        warn!(
-            "issuing a legacy HS256 token: per-tenant signing keys are not configured, \
-             so any service holding VAULT_JWT_SECRET can forge this token"
-        );
-        return state
-            .token_manager
-            .issue_token(subject, tenant_id, policies, API_KEY_JWT_TTL_SECONDS)
-            .map_err(|e| e.to_string());
-    };
-
-    // Superuser tokens are signed by the system key rather than any tenant's,
-    // so no tenant key can mint cross-tenant authority.
-    let key_tenant = if superuser {
-        None
-    } else {
-        Some(Uuid::parse_str(tenant_id).map_err(|e| format!("tenant_id is not a UUID: {e}"))?)
-    };
-
-    let signer = signing_keys.signer_for(key_tenant.as_ref()).await?;
-    state
-        .token_manager
-        .issue_token_with_key(
-            subject,
-            tenant_id,
-            policies,
-            API_KEY_JWT_TTL_SECONDS,
-            &signer.encoding,
-            crate::signing_keys::SigningKeys::header(&signer.kid),
-            superuser,
-        )
-        .map_err(|e| e.to_string())
+) -> Result<(String, chrono::DateTime<chrono::Utc>), ApiKeyError> {
+    crate::signing_keys::issue(
+        &state.token_manager,
+        state.signing_keys.as_ref(),
+        subject,
+        tenant_id,
+        policies,
+        API_KEY_JWT_TTL_SECONDS,
+        superuser,
+    )
+    .await
+    .map_err(|e| match e {
+        // Answered like a deleted tenant's key at lookup (`find_by_hash`).
+        crate::signing_keys::IssueError::TenantInactive => ApiKeyError::KeyNotFound,
+        e => ApiKeyError::TokenIssuance(e),
+    })
 }
 
 /// `POST /v1/auth/api-key` — exchange a raw API key for a short-lived JWT.
@@ -1791,8 +2107,6 @@ pub async fn handle_auth_api_key(
                     .issue(crate::mfa::PendingChallenge {
                         api_key_id: validation_result.key_id,
                         tenant_id: validation_result.tenant_id.clone(),
-                        policies: validation_result.policies.clone(),
-                        superuser: validation_result.is_superuser,
                         expires_at: crate::mfa::challenge_expiry(),
                     })
                     .await;
@@ -1843,10 +2157,7 @@ pub async fn handle_auth_api_key(
     .await
     {
         Ok(pair) => pair,
-        Err(err) => {
-            let api_err = ApiKeyError::TokenIssuance(err);
-            return api_err.into_response();
-        }
+        Err(err) => return err.into_response(),
     };
 
     if validation_result.is_superuser {
@@ -1954,6 +2265,34 @@ pub async fn handle_mfa_verify(
                 .into_response();
         }
     };
+    // The key as it is now, not as the login found it up to two minutes ago.
+    // Before the code is checked, so a revoked (or rotated) key's challenge
+    // spends no TOTP step and counts no wrong code. And the token carries the
+    // key's current policies and superuser flag. A revocation that commits
+    // after this read is caught where every token is checked: a token whose
+    // `sub` names a revoked key is refused (`revocation_store::is_revoked`).
+    // (`mfa_scope` has parsed the tenant; the nil id would match no key.)
+    let tenant = Uuid::parse_str(pending.tenant_id.trim()).unwrap_or_default();
+    let key = match api_key_store::find_by_id(scope.conn(), pending.api_key_id, tenant).await {
+        Ok(Some(k)) if k.revoked_at.is_none() => k,
+        Ok(_) => {
+            warn!(key_id = %pending.api_key_id, "MFA refused: the key was revoked since the login");
+            return ApiKeyError::KeyRevoked.into_response();
+        }
+        Err(e) => {
+            error!(error = %e, "API key lookup failed");
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(serde_json::json!({ "message": "could not verify the second factor" })),
+            )
+                .into_response();
+        }
+    };
+    // Answered as the login answers an expired key (`validate_key`).
+    if key.expires_at.is_some_and(|t| Utc::now() > t) {
+        warn!(key_id = %pending.api_key_id, "MFA refused: the key expired since the login");
+        return ApiKeyError::KeyExpired.into_response();
+    }
     let enrolment = match wslvault_storage::mfa_store::find(scope.conn(), pending.api_key_id).await
     {
         Ok(Some(e)) if e.is_active() => e,
@@ -1973,6 +2312,10 @@ pub async fn handle_mfa_verify(
                 .into_response();
         }
     };
+    // Only a read: give the connection back before verifying, which opens its
+    // own scope and signs the token with a third. Holding them together let a
+    // few concurrent MFA logins take every connection in identity's pool.
+    drop(scope);
 
     let accepted = match verify_second_factor(pool, crypto, &enrolment, &pending, &req.code).await {
         Ok(v) => v,
@@ -2000,23 +2343,23 @@ pub async fn handle_mfa_verify(
             )
                 .into_response();
         }
-        SecondFactor::LockedOut => return mfa_locked_out(pending.api_key_id),
+        SecondFactor::LockedOut(secs) => return mfa_locked_out(pending.api_key_id, secs),
     }
 
     let (token, expires_at) = match issue_for_tenant(
         &state,
         &pending.api_key_id.to_string(),
         &pending.tenant_id,
-        pending.policies.clone(),
-        pending.superuser,
+        key.policies.clone(),
+        key.is_superuser,
     )
     .await
     {
         Ok(pair) => pair,
-        Err(err) => return ApiKeyError::TokenIssuance(err).into_response(),
+        Err(err) => return err.into_response(),
     };
 
-    if pending.superuser {
+    if key.is_superuser {
         warn!(
             key_id = %pending.api_key_id,
             "SUPERUSER token issued after MFA — grants cross-tenant access"
@@ -2038,20 +2381,100 @@ pub async fn handle_mfa_verify(
             token,
             expires_at,
             tenant_id: pending.tenant_id.clone(),
-            policies: pending.policies.clone(),
+            policies: key.policies,
             lease_id,
         }),
     )
         .into_response()
 }
 
-/// 429 for a key locked out after too many wrong MFA codes.
-fn mfa_locked_out(api_key_id: Uuid) -> axum::response::Response {
-    warn!(key_id = %api_key_id, "MFA refused: key is locked out after repeated wrong codes");
+/// 429 for a key locked out after too many wrong MFA codes, for `secs` more.
+fn mfa_locked_out(api_key_id: Uuid, secs: i64) -> axum::response::Response {
+    warn!(key_id = %api_key_id, secs, "MFA refused: key is locked out after repeated wrong codes");
     (
         StatusCode::TOO_MANY_REQUESTS,
         Json(serde_json::json!({
-            "message": "too many wrong codes for this key; try again in 15 minutes"
+            "message": format!(
+                "too many wrong codes for this key; try again in {}",
+                wait_text(secs)
+            )
+        })),
+    )
+        .into_response()
+}
+
+/// `secs`, rounded up to whole minutes, or hours past 90 minutes.
+fn wait_text(secs: i64) -> String {
+    match (secs.max(1) + 59) / 60 {
+        1 => "1 minute".to_string(),
+        m if m <= 90 => format!("{m} minutes"),
+        m => format!("{} hours", (m + 59) / 60),
+    }
+}
+
+/// An enrolment re-read under its row lock, before any code is checked.
+enum Relocked {
+    Ready,
+    /// For this many more seconds.
+    LockedOut(i64),
+    /// The same enrolment, confirmed since it was read: a double-submitted
+    /// confirmation, whose other half won.
+    ConfirmedMeanwhile,
+    /// Replaced or removed since it was read: the secret unwrapped from that
+    /// read is not the one to check a code against.
+    Changed,
+    /// The key was revoked since it was validated, by a rotation for one.
+    KeyRevoked,
+}
+
+/// Lock `read`'s row (as the lockout check does, so guesses still queue) and
+/// confirm it is unchanged. The crypto call happens between the read and this,
+/// outside any transaction, so the row can move in between.
+async fn relock(
+    conn: &mut sqlx::PgConnection,
+    read: &wslvault_storage::mfa_store::TotpEnrolment,
+) -> Result<Relocked, wslvault_core::VaultError> {
+    use wslvault_storage::mfa_store;
+    // Takes the row lock, which a rotation also takes first: a rotation that
+    // committed while this waited has revoked the key. Revoked is answered
+    // before locked out: the key is gone either way.
+    let locked_out =
+        mfa_store::locked_out_for(conn, read.api_key_id, MFA_MAX_LOCKOUT_SECS.into()).await?;
+    let key = api_key_store::find_by_id(conn, read.api_key_id, read.tenant_id).await?;
+    if key.is_none_or(|k| k.revoked_at.is_some()) {
+        return Ok(Relocked::KeyRevoked);
+    }
+    if let Some(secs) = locked_out {
+        return Ok(Relocked::LockedOut(secs));
+    }
+    let now = mfa_store::find(conn, read.api_key_id).await?;
+    Ok(match now {
+        Some(n) if n.wrapped_secret == read.wrapped_secret => {
+            if n.confirmed_at == read.confirmed_at {
+                Relocked::Ready
+            } else if read.confirmed_at.is_none() {
+                Relocked::ConfirmedMeanwhile
+            } else {
+                Relocked::Changed
+            }
+        }
+        _ => Relocked::Changed,
+    })
+}
+
+fn already_confirmed() -> axum::response::Response {
+    (
+        StatusCode::CONFLICT,
+        Json(serde_json::json!({ "message": "this key's authenticator is already confirmed" })),
+    )
+        .into_response()
+}
+
+fn enrolment_changed() -> axum::response::Response {
+    (
+        StatusCode::CONFLICT,
+        Json(serde_json::json!({
+            "message": "this key's authenticator changed during the request; start again"
         })),
     )
         .into_response()
@@ -2059,16 +2482,37 @@ fn mfa_locked_out(api_key_id: Uuid) -> axum::response::Response {
 
 /// Wrong MFA codes allowed per key before it is locked out.
 const MFA_MAX_FAILURES: i32 = 5;
-/// How long a lockout lasts. Each further wrong code renews it.
+/// How long the first lockout lasts. Each further wrong code doubles it.
 const MFA_LOCKOUT_SECS: i32 = 15 * 60;
+/// The longest lockout: one guess a day. The lock reaches every region (055),
+/// but when it ends each region takes one guess before it hears of another's.
+const MFA_MAX_LOCKOUT_SECS: i32 = 24 * 60 * 60;
+
+/// Count a wrong code against the key, under the lockout schedule. Every
+/// path that checks a code (login, enrolment confirm, recovery-code reissue)
+/// counts through here, so they cannot drift apart.
+async fn count_wrong_code(
+    conn: &mut sqlx::PgConnection,
+    api_key_id: Uuid,
+) -> Result<(), wslvault_core::VaultError> {
+    wslvault_storage::mfa_store::record_failed_code(
+        conn,
+        api_key_id,
+        MFA_MAX_FAILURES,
+        MFA_LOCKOUT_SECS,
+        MFA_MAX_LOCKOUT_SECS,
+    )
+    .await
+}
 
 /// Outcome of checking a second factor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SecondFactor {
     Accepted,
     Rejected,
-    /// Too many wrong codes; refused without looking at this one.
-    LockedOut,
+    /// Too many wrong codes; refused without looking at this one, for this
+    /// many more seconds.
+    LockedOut(i64),
 }
 
 /// Check a TOTP code, falling back to a recovery code, under the per-key
@@ -2085,11 +2529,11 @@ async fn prove_second_factor(
 ) -> Result<SecondFactor, String> {
     use wslvault_storage::mfa_store;
 
-    if mfa_store::is_locked_out(conn, api_key_id)
+    if let Some(secs) = mfa_store::locked_out_for(conn, api_key_id, MFA_MAX_LOCKOUT_SECS.into())
         .await
         .map_err(|e| e.to_string())?
     {
-        return Ok(SecondFactor::LockedOut);
+        return Ok(SecondFactor::LockedOut(secs));
     }
 
     let now = chrono::Utc::now().timestamp();
@@ -2129,7 +2573,7 @@ async fn prove_second_factor(
             .map_err(|e| e.to_string())?;
         Ok(SecondFactor::Accepted)
     } else {
-        mfa_store::record_failed_code(conn, api_key_id, MFA_MAX_FAILURES, MFA_LOCKOUT_SECS)
+        count_wrong_code(conn, api_key_id)
             .await
             .map_err(|e| e.to_string())?;
         Ok(SecondFactor::Rejected)
@@ -2154,8 +2598,8 @@ async fn verify_second_factor(
     let secret = String::from_utf8(secret_bytes)
         .map_err(|_| "stored TOTP secret is not valid UTF-8".to_string())?;
 
-    // Its own scope: this runs from a match arm where the caller's scope is
-    // already borrowed, and every write here belongs to the same tenant anyway.
+    // Its own scope, committed here: a wrong code's count must stick even
+    // though the login then fails.
     let mut scope = mfa_scope(pool, &pending.tenant_id).await?;
     let verdict = prove_second_factor(scope.conn(), pending.api_key_id, &secret, code).await?;
     scope.commit().await.map_err(|e| e.to_string())?;
@@ -2397,6 +2841,15 @@ pub async fn handle_mfa_confirm(
         }
     };
 
+    // A confirmed authenticator is not re-confirmed: it would rewind the replay
+    // defence and turn this endpoint into a code checker for a live factor.
+    if enrolment.is_active() {
+        return already_confirmed();
+    }
+    // Not held across the crypto call: a few slow unwraps took every
+    // connection in identity's pool. Reopened below.
+    drop(scope);
+
     let secret = match crypto
         .unwrap(
             enrolment.tenant_id.to_string(),
@@ -2416,8 +2869,46 @@ pub async fn handle_mfa_confirm(
         }
     };
 
+    let unavailable = || {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({ "message": "could not confirm the enrolment" })),
+        )
+            .into_response()
+    };
+    let mut scope = match mfa_scope(pool, &validated.tenant_id).await {
+        Ok(s) => s,
+        Err(e) => {
+            error!(error = %e, "could not scope the MFA confirmation");
+            return unavailable();
+        }
+    };
+    // Same lockout as login. Without it this endpoint was an unlimited code
+    // oracle for anyone holding the API key.
+    match relock(scope.conn(), &enrolment).await {
+        Ok(Relocked::Ready) => {}
+        Ok(Relocked::LockedOut(secs)) => return mfa_locked_out(validated.key_id, secs),
+        Ok(Relocked::ConfirmedMeanwhile) => return already_confirmed(),
+        Ok(Relocked::Changed) => return enrolment_changed(),
+        Ok(Relocked::KeyRevoked) => return ApiKeyError::KeyRevoked.into_response(),
+        Err(e) => {
+            error!(error = %e, "could not read the MFA lockout");
+            return unavailable();
+        }
+    }
+
     let now = chrono::Utc::now().timestamp();
     let Some(step) = crate::mfa::verify_code(&secret, &req.code, now) else {
+        // Committed so the failure counts even though the request fails.
+        let recorded = count_wrong_code(scope.conn(), validated.key_id).await;
+        if let Err(e) = recorded {
+            error!(error = %e, "could not record the failed MFA code");
+            return unavailable();
+        }
+        if let Err(e) = scope.commit().await {
+            error!(error = %e, "could not commit the failed MFA code");
+            return unavailable();
+        }
         return (
             StatusCode::FORBIDDEN,
             Json(serde_json::json!({ "message": "that code does not match the enrolment" })),
@@ -2425,14 +2916,27 @@ pub async fn handle_mfa_confirm(
             .into_response();
     };
 
-    if let Err(e) = wslvault_storage::mfa_store::confirm(scope.conn(), validated.key_id, step).await
-    {
-        error!(error = %e, "could not confirm the enrolment");
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({ "message": "could not confirm the enrolment" })),
+    let confirmed = async {
+        wslvault_storage::mfa_store::confirm(
+            scope.conn(),
+            validated.key_id,
+            &enrolment.wrapped_secret,
+            step,
         )
-            .into_response();
+        .await?;
+        wslvault_storage::mfa_store::clear_failed_codes(scope.conn(), validated.key_id).await
+    }
+    .await;
+    match confirmed {
+        Ok(()) => {}
+        // Revoked after `relock`, by a plain revoke: it takes no enrolment lock.
+        Err(wslvault_core::VaultError::ValidationError { ref field, .. }) if field == "api_key" => {
+            return ApiKeyError::KeyRevoked.into_response()
+        }
+        Err(e) => {
+            error!(error = %e, "could not confirm the enrolment");
+            return unavailable();
+        }
     }
 
     // Without this the ScopedTx rolls back on drop and the confirmation is
@@ -2641,6 +3145,9 @@ pub async fn handle_mfa_recovery_codes(
                 .into_response();
         }
     };
+    // Not held across the crypto call: a few slow unwraps took every
+    // connection in identity's pool. Reopened below.
+    drop(scope);
 
     let secret = match crypto
         .unwrap(
@@ -2661,6 +3168,31 @@ pub async fn handle_mfa_recovery_codes(
         }
     };
 
+    let unavailable = || {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({ "message": "could not verify the code" })),
+        )
+            .into_response()
+    };
+    let mut scope = match mfa_scope(pool, &validated.tenant_id).await {
+        Ok(s) => s,
+        Err(e) => {
+            error!(error = %e, "could not scope the recovery code reissue");
+            return unavailable();
+        }
+    };
+    match relock(scope.conn(), &enrolment).await {
+        Ok(Relocked::Ready) => {}
+        Ok(Relocked::LockedOut(secs)) => return mfa_locked_out(validated.key_id, secs),
+        Ok(Relocked::ConfirmedMeanwhile | Relocked::Changed) => return enrolment_changed(),
+        Ok(Relocked::KeyRevoked) => return ApiKeyError::KeyRevoked.into_response(),
+        Err(e) => {
+            error!(error = %e, "could not read the MFA lockout");
+            return unavailable();
+        }
+    }
+
     // Prove the second factor. TOTP first, then a recovery code, exactly as at
     // sign-in — and consuming whichever was used, so neither can be replayed.
     let verdict =
@@ -2678,11 +3210,13 @@ pub async fn handle_mfa_recovery_codes(
 
     match verdict {
         SecondFactor::Accepted => {}
-        SecondFactor::LockedOut => return mfa_locked_out(validated.key_id),
+        SecondFactor::LockedOut(secs) => return mfa_locked_out(validated.key_id, secs),
         SecondFactor::Rejected => {
-            // Commit so the failure counts toward the lockout.
+            // Commit so the failure counts toward the lockout. A code that
+            // could not be counted is not answered as merely wrong.
             if let Err(e) = scope.commit().await {
-                error!(error = %e, "could not record the failed MFA code");
+                error!(error = %e, "could not commit the failed MFA code");
+                return unavailable();
             }
             warn!(
                 key_id = %validated.key_id,
@@ -3173,7 +3707,7 @@ mod tests {
         let old_resp = mgr.create_key(req, "op").await.unwrap();
         let old_id = old_resp.id;
 
-        let new_resp = mgr.rotate_key(old_id, "tenant-rot").await.unwrap();
+        let new_resp = mgr.rotate_key(old_id, "tenant-rot", None).await.unwrap();
 
         // New key should differ from the old one.
         assert_ne!(new_resp.id, old_id);
@@ -3281,13 +3815,11 @@ mod tests {
     #[tokio::test]
     async fn a_non_superuser_cannot_mint_a_superuser_key() {
         let app = make_app();
+        // The gate's own policy, so the request reaches the superuser check.
+        // It used to carry DEFAULT_ADMIN_POLICY, which this gate does not
+        // require, and passed on the gate's 403 without ever testing it.
         let (token, _) = make_token_manager()
-            .issue_token(
-                "admin-1",
-                "tenant-x",
-                vec![DEFAULT_ADMIN_POLICY.to_string()],
-                3600,
-            )
+            .issue_token("admin-1", "tenant-x", vec!["admin".to_string()], 3600)
             .unwrap();
 
         let body = serde_json::to_string(&serde_json::json!({
@@ -3314,6 +3846,12 @@ mod tests {
             "carrying the administrator policy must not confer the ability to \
              mint cross-tenant superuser keys"
         );
+        // The superuser check, not the admin gate's own 403.
+        let body = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["code"], "superuser_grant_denied");
     }
 
     /// The bootstrap token may, because that is how the first one exists.
@@ -3344,6 +3882,205 @@ mod tests {
             "the bootstrap path must remain able to create the first superuser, \
              or a fresh deployment has no way to get one"
         );
+    }
+
+    /// A platform administrator in a superuser key's tenant used to be able to
+    /// rotate it, receive the new raw key, enrol their own authenticator on it
+    /// and sign in as a superuser. Now only a superuser rotates or revokes one.
+    #[tokio::test]
+    async fn only_a_superuser_rotates_or_revokes_a_superuser_key() {
+        let state = make_state();
+        let key = |name: &str, superuser: bool| ApiKeyCreateRequest {
+            name: name.into(),
+            tenant_id: "tenant-x".into(),
+            policies: Some(vec!["read".into()]),
+            path_prefixes: None,
+            expires_in_seconds: None,
+            rate_limit_per_minute: None,
+            is_superuser: superuser,
+            mfa_required: superuser,
+        };
+        let root = state
+            .manager
+            .create_key(key("root", true), "op")
+            .await
+            .unwrap();
+        let plain = state
+            .manager
+            .create_key(key("plain", false), "op")
+            .await
+            .unwrap();
+        let app = router(state.clone(), make_admin_auth());
+        let (admin, _) = make_token_manager()
+            .issue_token("admin-1", "tenant-x", vec!["admin".to_string()], 3600)
+            .unwrap();
+        let call = |method: &str, uri: String| {
+            let app = app.clone();
+            let req = Request::builder()
+                .method(method)
+                .uri(uri)
+                .header("authorization", format!("Bearer {admin}"))
+                .body(Body::empty())
+                .unwrap();
+            async move { app.oneshot(req).await.unwrap() }
+        };
+
+        // A platform administrator is refused both, and the key still works.
+        for (method, uri) in [
+            ("POST", format!("/v1/api-keys/{}/rotate", root.id)),
+            ("DELETE", format!("/v1/api-keys/{}", root.id)),
+        ] {
+            let resp = call(method, uri).await;
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{method}");
+            let body = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+                .await
+                .unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(body["code"], "superuser_grant_denied");
+        }
+        assert!(state.manager.validate_key(&root.key).await.is_ok());
+
+        // It still rotates and revokes an ordinary key.
+        let resp = call("POST", format!("/v1/api-keys/{}/rotate", plain.id)).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let rotated: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let resp = call(
+            "DELETE",
+            format!("/v1/api-keys/{}", rotated["id"].as_str().unwrap()),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+
+        // A superuser rotates one. (A superuser's JWT is EdDSA only, so the
+        // identity the gate would resolve from it is passed directly.)
+        let superuser = AdminIdentity {
+            principal_id: "root-1".into(),
+            tenant_id: Some("tenant-x".into()),
+            superuser: true,
+        };
+        let resp = handle_rotate_api_key(
+            State(state.clone()),
+            Extension(superuser),
+            Path(root.id.to_string()),
+            HeaderMap::new(),
+        )
+        .await
+        .into_response();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let rotated: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let new_root = state
+            .manager
+            .validate_key(rotated["key"].as_str().unwrap())
+            .await
+            .unwrap();
+        assert!(new_root.is_superuser);
+
+        // So does the bootstrap token, which creates superusers too.
+        let req = Request::builder()
+            .method("DELETE")
+            .uri(format!("/v1/api-keys/{}", rotated["id"].as_str().unwrap()))
+            .header(ADMIN_TOKEN_HEADER, TEST_ADMIN_TOKEN)
+            .header("x-tenant-id", "tenant-x")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    }
+
+    /// A lookup that fails refuses the request: the gate fails closed.
+    #[tokio::test]
+    async fn the_superuser_gate_fails_closed() {
+        let unreachable = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(std::time::Duration::from_secs(2))
+            .connect_lazy("postgres://nobody:nothing@127.0.0.1:1/none")
+            .unwrap();
+        let mut state = make_state();
+        state.manager = ApiKeyManager::with_pool(DbPool::from_pool(unreachable));
+        let admin = AdminIdentity {
+            principal_id: "admin-1".into(),
+            tenant_id: None,
+            superuser: false,
+        };
+        let tenant = Uuid::now_v7().to_string();
+        let refused = superuser_key_gate(&state, &admin, Uuid::now_v7(), &tenant, "rotate")
+            .await
+            .expect_err("a failed lookup refuses");
+        assert_eq!(refused.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    /// The gate's lookup against Postgres. A revoked superuser key still
+    /// counts: rotating it would mint a live one. Needs DATABASE_URL.
+    #[tokio::test]
+    async fn the_gate_finds_superuser_keys_in_postgres() {
+        let Ok(url) = std::env::var("DATABASE_URL") else {
+            return;
+        };
+        let config = wslvault_core::config::DatabaseConfig {
+            url,
+            ..Default::default()
+        };
+        let pool = DbPool::connect(&config).await.expect("connect");
+        let (tenant, other) = (Uuid::now_v7(), Uuid::now_v7());
+        let mut setup = pool.begin_cross_tenant("test setup").await.unwrap();
+        for id in [tenant, other] {
+            sqlx::query(
+                "INSERT INTO system.tenants (id, slug, display_name, tier, root_key_id)
+                 VALUES ($1, $2, 'gate test', 'shared', 'test')",
+            )
+            .bind(id)
+            .bind(format!("gate-{id}"))
+            .execute(setup.conn())
+            .await
+            .unwrap();
+        }
+        setup.commit().await.unwrap();
+
+        let mgr = ApiKeyManager::with_pool(pool.clone());
+        let key = |name: &str, superuser: bool| ApiKeyCreateRequest {
+            name: name.into(),
+            tenant_id: tenant.to_string(),
+            policies: None,
+            path_prefixes: None,
+            expires_in_seconds: None,
+            rate_limit_per_minute: None,
+            is_superuser: superuser,
+            mfa_required: superuser,
+        };
+        let root = mgr.create_key(key("root", true), "op").await.unwrap();
+        let plain = mgr.create_key(key("plain", false), "op").await.unwrap();
+        mgr.revoke_key(root.id, &tenant.to_string()).await.unwrap();
+
+        assert!(mgr
+            .is_superuser_key(root.id, &tenant.to_string())
+            .await
+            .unwrap());
+        assert!(!mgr
+            .is_superuser_key(plain.id, &tenant.to_string())
+            .await
+            .unwrap());
+        assert!(matches!(
+            mgr.is_superuser_key(root.id, &other.to_string()).await,
+            Err(ApiKeyError::KeyNotFound)
+        ));
+
+        let mut cleanup = pool.begin_cross_tenant("test cleanup").await.unwrap();
+        for sql in [
+            "DELETE FROM shared.api_keys WHERE tenant_id = ANY($1)",
+            "DELETE FROM system.tenants WHERE id = ANY($1)",
+        ] {
+            sqlx::query(sql)
+                .bind(vec![tenant, other])
+                .execute(cleanup.conn())
+                .await
+                .unwrap();
+        }
+        cleanup.commit().await.unwrap();
     }
 
     #[tokio::test]
@@ -3684,9 +4421,10 @@ mod tests {
         ));
     }
 
-    /// The namespaced policy does confer it.
+    /// The namespaced policy confers it only from a per-tenant key. Under the
+    /// shared secret, which every service holds, it is a forgery.
     #[tokio::test]
-    async fn the_platform_admin_policy_is_accepted() {
+    async fn a_shared_secret_platform_admin_token_is_refused() {
         let tm = TokenManager::new(b"test-secret-that-is-at-least-32-bytes!!");
         let auth = AdminAuth::new(tm.clone(), None, DEFAULT_ADMIN_POLICY);
 
@@ -3705,6 +4443,1431 @@ mod tests {
             format!("Bearer {token}").parse().unwrap(),
         );
 
-        assert!(auth.authenticate(&headers).await.is_ok());
+        assert!(matches!(
+            auth.authenticate(&headers).await,
+            Err(AdminRejection::Unauthenticated)
+        ));
+    }
+
+    /// The gate asks the revocation checker about the token's own tenant and
+    /// subject, so a deleted tenant's administrator, or a revoked key's, cannot
+    /// mint keys with a token it still holds. A lookup that fails refuses the
+    /// token too.
+    #[tokio::test]
+    async fn the_gate_refuses_a_deleted_tenants_token() {
+        crate::api_keys::test_revocation::install();
+        crate::api_keys::test_revocation::REVOKED
+            .lock()
+            .unwrap()
+            .push("revoked-admin-key".into());
+
+        let tm = TokenManager::new(b"test-secret-that-is-at-least-32-bytes!!");
+        let auth = AdminAuth::new(tm.clone(), None, "ops:admin");
+        let mut outcomes = Vec::new();
+        for tenant in [
+            crate::api_keys::test_revocation::DELETED_TENANT,
+            "live-tenant",
+            crate::api_keys::test_revocation::UNREACHABLE_TENANT,
+        ] {
+            // One subject for all: a checker asked about it treats them alike.
+            let (token, _) = tm
+                .issue_token("deleted-tenant", tenant, vec!["ops:admin".into()], 3600)
+                .expect("issue");
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                axum::http::header::AUTHORIZATION,
+                format!("Bearer {token}").parse().unwrap(),
+            );
+            outcomes.push(auth.authenticate(&headers).await);
+        }
+
+        assert!(matches!(outcomes[0], Err(AdminRejection::Unauthenticated)));
+        assert!(outcomes[1].is_ok());
+        assert!(
+            matches!(outcomes[2], Err(AdminRejection::Unauthenticated)),
+            "fails closed"
+        );
+
+        let (token, _) = tm
+            .issue_token(
+                "revoked-admin-key",
+                "live-tenant",
+                vec!["ops:admin".into()],
+                3600,
+            )
+            .expect("issue");
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::header::AUTHORIZATION,
+            format!("Bearer {token}").parse().unwrap(),
+        );
+        assert!(
+            matches!(
+                auth.authenticate(&headers).await,
+                Err(AdminRejection::Unauthenticated)
+            ),
+            "a revoked key's token"
+        );
+    }
+}
+
+/// The process-wide revocation checker for this crate's tests. It can be
+/// installed only once per process, so every test that needs one installs
+/// this one, whichever runs first. It refuses tokens, and subjects, in
+/// [`REVOKED`] and every token of [`DELETED_TENANT`], fails for [`UNREACHABLE_TENANT`] as a lookup
+/// that cannot reach the database would, and passes everything else, so no
+/// other test notices it.
+#[cfg(test)]
+pub(crate) mod test_revocation {
+    pub(crate) static REVOKED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    pub(crate) const DELETED_TENANT: &str = "deleted-tenant";
+    pub(crate) const UNREACHABLE_TENANT: &str = "unreachable-tenant";
+
+    struct Checker;
+
+    #[async_trait::async_trait]
+    impl wslvault_core::auth::TokenRevocation for Checker {
+        async fn is_revoked(
+            &self,
+            token: &str,
+            tenant_id: &str,
+            principal_id: &str,
+        ) -> Result<bool, wslvault_core::auth::AuthFailure> {
+            if tenant_id == UNREACHABLE_TENANT {
+                return Err(wslvault_core::auth::AuthFailure("unreachable".into()));
+            }
+            let revoked = REVOKED.lock().unwrap();
+            Ok(tenant_id == DELETED_TENANT
+                || revoked.iter().any(|t| t == token || t == principal_id))
+        }
+    }
+
+    pub(crate) fn install() {
+        wslvault_core::auth::set_token_revocation(std::sync::Arc::new(Checker));
+    }
+}
+
+#[cfg(test)]
+mod lockout_message_tests {
+    /// The 429 says how long the lock really has left, now that it is not
+    /// always 15 minutes.
+    #[test]
+    fn the_wait_is_rounded_up() {
+        for (secs, text) in [
+            (0, "1 minute"),
+            (59, "1 minute"),
+            (900, "15 minutes"),
+            (901, "16 minutes"),
+            (3600, "60 minutes"),
+            (5400, "90 minutes"),
+            (5401, "2 hours"),
+            (57_600, "16 hours"),
+            (86_400, "24 hours"),
+        ] {
+            assert_eq!(super::wait_text(secs), text, "{secs}s");
+        }
+    }
+}
+
+#[cfg(test)]
+mod rotation_tests {
+    use super::*;
+    use wslvault_storage::mfa_store;
+
+    fn state_with(
+        pool: &DbPool,
+        crypto: Option<crate::crypto_client::CryptoClient>,
+    ) -> ApiKeyState {
+        ApiKeyState {
+            signing_keys: None,
+            mfa_pool: Some(pool.clone()),
+            crypto,
+            challenges: crate::mfa::ChallengeStore::new(),
+            manager: ApiKeyManager::with_pool(pool.clone()),
+            token_manager: TokenManager::new(b"test-secret-that-is-at-least-32-bytes-long!!"),
+        }
+    }
+
+    /// `POST /v1/api-keys/:id/rotate`, as the superuser `tenant`'s keys need.
+    async fn rotate_route(
+        state: &ApiKeyState,
+        tenant: Uuid,
+        key: Uuid,
+    ) -> (StatusCode, serde_json::Value) {
+        let superuser = AdminIdentity {
+            principal_id: "root-1".into(),
+            tenant_id: Some(tenant.to_string()),
+            superuser: true,
+        };
+        let resp = handle_rotate_api_key(
+            State(state.clone()),
+            Extension(superuser),
+            Path(key.to_string()),
+            HeaderMap::new(),
+        )
+        .await
+        .into_response();
+        let status = resp.status();
+        let body = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        (status, serde_json::from_slice(&body).unwrap())
+    }
+
+    fn key_request(tenant: Uuid, name: &str, superuser: bool) -> ApiKeyCreateRequest {
+        ApiKeyCreateRequest {
+            name: name.into(),
+            tenant_id: tenant.to_string(),
+            policies: Some(vec!["read".into()]),
+            path_prefixes: None,
+            expires_in_seconds: None,
+            rate_limit_per_minute: None,
+            is_superuser: superuser,
+            mfa_required: superuser,
+        }
+    }
+
+    /// Rotation is one transaction, and moves the old key's authenticator,
+    /// recovery codes and lockout to the new key. Needs Postgres; skipped when
+    /// DATABASE_URL is unset.
+    #[tokio::test]
+    async fn rotation_keeps_the_authenticator_and_is_atomic() {
+        let Ok(url) = std::env::var("DATABASE_URL") else {
+            return;
+        };
+        let config = wslvault_core::config::DatabaseConfig {
+            url,
+            ..Default::default()
+        };
+        let pool = DbPool::connect(&config).await.expect("connect");
+        let tenant = Uuid::now_v7();
+        let mut setup = pool.begin_cross_tenant("test setup").await.unwrap();
+        sqlx::query(
+            "INSERT INTO system.tenants (id, slug, display_name, tier, root_key_id)
+             VALUES ($1, $2, 'rotation test', 'shared', 'test')",
+        )
+        .bind(tenant)
+        .bind(format!("rotation-{tenant}"))
+        .execute(setup.conn())
+        .await
+        .unwrap();
+        setup.commit().await.unwrap();
+        let tid = TenantId(tenant);
+        let scope_of = || pool.begin_tenant(&tid);
+
+        let crypto = crate::crypto_client::fake().await;
+        let state = state_with(&pool, Some(crypto.clone()));
+        let mgr = state.manager.clone();
+        // A superuser key, so the rotation must also keep `is_superuser`.
+        let old = mgr
+            .create_key(key_request(tenant, "ci", true), "op")
+            .await
+            .unwrap();
+
+        // Enrolled as the routes do it: the secret wrapped for this key,
+        // confirmed at an earlier step, recovery codes (one spent), a wrong
+        // code then a correct one, and locked out by five wrong codes.
+        let secret = crate::mfa::generate_secret().unwrap();
+        let wrapped = crypto
+            .wrap(tenant.to_string(), secret.as_bytes(), totp_aad(old.id))
+            .await
+            .unwrap();
+        let codes = crate::mfa::generate_recovery_codes(2).unwrap();
+        let now = Utc::now().timestamp();
+        let used_step = crate::mfa::step_at(now) - 10;
+        let mut scope = scope_of().await.unwrap();
+        mfa_store::upsert_pending(scope.conn(), old.id, tenant, &wrapped)
+            .await
+            .unwrap();
+        mfa_store::confirm(scope.conn(), old.id, &wrapped, used_step)
+            .await
+            .unwrap();
+        let hashes: Vec<String> = codes.iter().map(|(_, hash)| hash.clone()).collect();
+        mfa_store::replace_recovery_codes(scope.conn(), old.id, tenant, &hashes)
+            .await
+            .unwrap();
+        assert!(
+            mfa_store::consume_recovery_code(scope.conn(), old.id, &hashes[1..])
+                .await
+                .unwrap()
+        );
+        count_wrong_code(scope.conn(), old.id).await.unwrap();
+        mfa_store::clear_failed_codes(scope.conn(), old.id)
+            .await
+            .unwrap();
+        for _ in 0..5 {
+            count_wrong_code(scope.conn(), old.id).await.unwrap();
+        }
+        let enrolled = mfa_store::find(scope.conn(), old.id)
+            .await
+            .unwrap()
+            .unwrap();
+        scope.commit().await.unwrap();
+
+        // A failure after the new key is inserted rolls the revocation back
+        // with it: the old key keeps working and the new one never existed.
+        let (_, doomed) = ApiKeyManager::mint_row(tenant, "ci", vec![], "op", true);
+        let failed = ApiKeyManager::replace_in_db(
+            &pool,
+            old.id,
+            &doomed,
+            Some(("not the stored secret".into(), "x".into())),
+        )
+        .await;
+        let Err(changed) = failed else {
+            panic!("a stale enrolment was carried")
+        };
+        assert!(
+            matches!(changed, ApiKeyError::EnrolmentChanged),
+            "{changed}"
+        );
+        assert_eq!(changed.into_response().status(), StatusCode::CONFLICT);
+        assert!(
+            mgr.validate_key(&old.key).await.is_ok(),
+            "old key still works"
+        );
+        let mut scope = scope_of().await.unwrap();
+        let ghost = api_key_store::find_by_id(scope.conn(), doomed.id, tenant)
+            .await
+            .unwrap();
+        scope.commit().await.unwrap();
+        assert!(ghost.is_none(), "the failed rotation left no new key");
+
+        // Without a working crypto-service, 503 and the old key stays live.
+        for down in [
+            None,
+            Some(crate::crypto_client::CryptoClient::new(
+                "http://127.0.0.1:1",
+            )),
+        ] {
+            let (status, body) = rotate_route(&state_with(&pool, down), tenant, old.id).await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(body["code"], "crypto_unavailable");
+        }
+        assert!(mgr.validate_key(&old.key).await.is_ok());
+
+        // A secret the crypto-service refuses to unwrap (here: wrapped for
+        // another key) is not a 503, which would invite a retry: 500.
+        let broken = mgr
+            .create_key(key_request(tenant, "broken", false), "op")
+            .await
+            .unwrap();
+        let mut scope = scope_of().await.unwrap();
+        mfa_store::upsert_pending(scope.conn(), broken.id, tenant, &wrapped)
+            .await
+            .unwrap();
+        mfa_store::confirm(scope.conn(), broken.id, &wrapped, used_step)
+            .await
+            .unwrap();
+        scope.commit().await.unwrap();
+        let (status, body) = rotate_route(&state, tenant, broken.id).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+        assert_eq!(body["code"], "storage_error");
+        assert!(mgr.validate_key(&broken.key).await.is_ok());
+
+        // Through the route, with the crypto-service it is given.
+        let (status, body) = rotate_route(&state, tenant, old.id).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let new_id: Uuid = body["id"].as_str().unwrap().parse().unwrap();
+        let new_key = body["key"].as_str().unwrap().to_string();
+        assert!(matches!(
+            mgr.validate_key(&old.key).await,
+            Err(ApiKeyError::KeyRevoked)
+        ));
+        let validated = mgr.validate_key(&new_key).await.unwrap();
+        assert!(validated.mfa_required && validated.is_superuser);
+        // A revoked key is not rotated again: 409, not a 401 that would sign
+        // the admin out, and before any crypto call, so also with the
+        // crypto-service down.
+        let (status, body) = rotate_route(&state_with(&pool, None), tenant, old.id).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["code"], "key_revoked");
+        // The transaction checks too, for a rotation that read the key before
+        // another revoked it.
+        let (_, again) = ApiKeyManager::mint_row(tenant, "ci-again", vec![], "op", true);
+        assert!(matches!(
+            ApiKeyManager::replace_in_db(&pool, old.id, &again, None).await,
+            Err(ApiKeyError::KeyRevoked)
+        ));
+
+        let mut scope = scope_of().await.unwrap();
+        // A reissue or confirm on the old key that waited for the rotation
+        // finds it revoked.
+        assert!(matches!(
+            relock(scope.conn(), &enrolled).await.unwrap(),
+            Relocked::KeyRevoked
+        ));
+        let enrolment = mfa_store::find(scope.conn(), new_id)
+            .await
+            .unwrap()
+            .expect("the new key has the authenticator");
+        assert!(enrolment.is_active());
+        assert_eq!(enrolment.last_used_step, used_step, "replay window kept");
+        // The wrong-code count and lock, and the times that order them
+        // against a peer's (055).
+        type Lockout = (
+            i32,
+            Option<DateTime<Utc>>,
+            Option<DateTime<Utc>>,
+            Option<DateTime<Utc>>,
+        );
+        let mut lockouts = Vec::new();
+        for id in [old.id, new_id] {
+            lockouts.push(
+                sqlx::query_as::<_, Lockout>(
+                    "SELECT failed_attempts, locked_until, last_failed_at, cleared_at
+                       FROM shared.mfa_totp WHERE api_key_id = $1",
+                )
+                .bind(id)
+                .fetch_one(scope.conn())
+                .await
+                .unwrap(),
+            );
+        }
+        assert_eq!(lockouts[1], lockouts[0], "wrong-code count kept");
+        let (failures, locked, failed_at, cleared) = lockouts[1];
+        assert_eq!(failures, 5);
+        assert!(locked.is_some() && cleared.is_some() && failed_at > cleared);
+        // Wrapped for the new key, in the same tenant: the old key's AAD no
+        // longer opens it.
+        let unwrapped = crypto
+            .unwrap(
+                tenant.to_string(),
+                &enrolment.wrapped_secret,
+                totp_aad(new_id),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unwrapped, secret.as_bytes());
+
+        // It replicates as the new key's confirmed enrolment (045's payload).
+        let sent: (Option<String>, String, i32) = sqlx::query_as(
+            "SELECT payload->'mfa'->>'confirmed_at', payload->'mfa'->>'wrapped_secret',
+                    jsonb_array_length(payload->'mfa'->'recovery_codes')
+               FROM system.replication_events
+              WHERE event_type = 'api_key_upsert' AND payload->>'id' = $1
+              LIMIT 1",
+        )
+        .bind(new_id.to_string())
+        .fetch_one(scope.conn())
+        .await
+        .unwrap();
+        assert!(sent.0.is_some());
+        assert_eq!((sent.1, sent.2), (enrolment.wrapped_secret.clone(), 2));
+
+        // Whoever holds the new key cannot enrol an authenticator of their own.
+        assert!(
+            mfa_store::upsert_pending(scope.conn(), new_id, tenant, "someone else's")
+                .await
+                .is_err()
+        );
+        // Still locked out: a new key is no way round the lockout.
+        let totp = crate::mfa::code_at(&secret, now);
+        assert!(matches!(
+            prove_second_factor(scope.conn(), new_id, &secret, &totp)
+                .await
+                .unwrap(),
+            SecondFactor::LockedOut(_)
+        ));
+        mfa_store::clear_failed_codes(scope.conn(), new_id)
+            .await
+            .unwrap();
+        // Then the holder's authenticator app and an unspent recovery code
+        // work, and the spent one stays spent.
+        for (code, expected) in [
+            (totp, SecondFactor::Accepted),
+            (codes[0].0.clone(), SecondFactor::Accepted),
+            (codes[1].0.clone(), SecondFactor::Rejected),
+        ] {
+            assert_eq!(
+                prove_second_factor(scope.conn(), new_id, &secret, &code)
+                    .await
+                    .unwrap(),
+                expected
+            );
+        }
+        scope.rollback().await.unwrap();
+
+        // A pending enrolment is not carried: the holder enrols the new key.
+        // Nothing to re-wrap, so no crypto-service is needed.
+        let pending = mgr
+            .create_key(key_request(tenant, "pending", false), "op")
+            .await
+            .unwrap();
+        let mut scope = scope_of().await.unwrap();
+        mfa_store::upsert_pending(scope.conn(), pending.id, tenant, "half-done")
+            .await
+            .unwrap();
+        let half_done = mfa_store::find(scope.conn(), pending.id)
+            .await
+            .unwrap()
+            .unwrap();
+        scope.commit().await.unwrap();
+        let rotated = mgr
+            .rotate_key(pending.id, &tenant.to_string(), None)
+            .await
+            .unwrap();
+        let mut scope = scope_of().await.unwrap();
+        assert!(mfa_store::find(scope.conn(), rotated.id)
+            .await
+            .unwrap()
+            .is_none());
+        // Nor does the store copy one if asked to.
+        assert!(
+            mfa_store::carry_enrolment(scope.conn(), pending.id, rotated.id, "x")
+                .await
+                .is_err()
+        );
+        // A confirm that waited for the rotation finds the key revoked, and
+        // the store will not require MFA on a revoked key either.
+        assert!(matches!(
+            relock(scope.conn(), &half_done).await.unwrap(),
+            Relocked::KeyRevoked
+        ));
+        assert!(mfa_store::confirm(scope.conn(), pending.id, "half-done", 1)
+            .await
+            .is_err());
+        scope.rollback().await.unwrap();
+
+        let mut cleanup = pool.begin_cross_tenant("test cleanup").await.unwrap();
+        for sql in [
+            "DELETE FROM shared.api_keys WHERE tenant_id = $1",
+            "DELETE FROM system.tenants WHERE id = $1",
+        ] {
+            sqlx::query(sql)
+                .bind(tenant)
+                .execute(cleanup.conn())
+                .await
+                .unwrap();
+        }
+        cleanup.commit().await.unwrap();
+    }
+
+    /// A confirm in flight holds the enrolment row: the rotation waits for
+    /// it, then sees the enrolment changed and fails, leaving the old key live
+    /// with its authenticator. Needs Postgres.
+    #[tokio::test]
+    async fn a_rotation_waits_for_a_confirm_in_flight() {
+        let Ok(url) = std::env::var("DATABASE_URL") else {
+            return;
+        };
+        let config = wslvault_core::config::DatabaseConfig {
+            url,
+            ..Default::default()
+        };
+        let pool = DbPool::connect(&config).await.expect("connect");
+        let tenant = Uuid::now_v7();
+        let mut setup = pool.begin_cross_tenant("test setup").await.unwrap();
+        sqlx::query(
+            "INSERT INTO system.tenants (id, slug, display_name, tier, root_key_id)
+             VALUES ($1, $2, 'rotation race', 'shared', 'test')",
+        )
+        .bind(tenant)
+        .bind(format!("rotation-race-{tenant}"))
+        .execute(setup.conn())
+        .await
+        .unwrap();
+        setup.commit().await.unwrap();
+        let tid = TenantId(tenant);
+        let mgr = ApiKeyManager::with_pool(pool.clone());
+        let key = mgr
+            .create_key(key_request(tenant, "racing", false), "op")
+            .await
+            .unwrap();
+        let mut scope = pool.begin_tenant(&tid).await.unwrap();
+        mfa_store::upsert_pending(scope.conn(), key.id, tenant, "w")
+            .await
+            .unwrap();
+        let read = mfa_store::find(scope.conn(), key.id)
+            .await
+            .unwrap()
+            .unwrap();
+        scope.commit().await.unwrap();
+
+        // The confirm has taken the row.
+        let mut confirming = pool.begin_tenant(&tid).await.unwrap();
+        assert!(matches!(
+            relock(confirming.conn(), &read).await.unwrap(),
+            Relocked::Ready
+        ));
+        let rotation = {
+            let mgr = mgr.clone();
+            let id = key.id;
+            tokio::spawn(async move { mgr.rotate_key(id, &tenant.to_string(), None).await })
+        };
+        // Until the rotation is seen waiting for the row (or 5 s pass).
+        let mut waited = false;
+        for _ in 0..50 {
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+                  WHERE datname = current_database() AND wait_event_type = 'Lock'
+                    AND query LIKE 'SELECT 1 FROM shared.mfa_totp%FOR UPDATE')",
+            )
+            .fetch_one(pool.inner())
+            .await
+            .unwrap();
+            if waiting || rotation.is_finished() {
+                waited = waiting;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        mfa_store::confirm(confirming.conn(), key.id, "w", 1)
+            .await
+            .unwrap();
+        confirming.commit().await.unwrap();
+        let rotated = rotation.await.unwrap();
+
+        let validated = mgr.validate_key(&key.key).await;
+        let mut cleanup = pool.begin_cross_tenant("test cleanup").await.unwrap();
+        for sql in [
+            "DELETE FROM shared.api_keys WHERE tenant_id = $1",
+            "DELETE FROM system.tenants WHERE id = $1",
+        ] {
+            sqlx::query(sql)
+                .bind(tenant)
+                .execute(cleanup.conn())
+                .await
+                .unwrap();
+        }
+        cleanup.commit().await.unwrap();
+        assert!(waited, "the rotation waited for the confirm's row lock");
+        assert!(
+            matches!(rotated, Err(ApiKeyError::EnrolmentChanged)),
+            "the rotation saw the confirm and failed: {rotated:?}"
+        );
+        assert!(
+            validated.unwrap().mfa_required,
+            "the old key is live and confirmed"
+        );
+    }
+
+    /// Until a backend is seen waiting on `holder`'s locks, or `call`
+    /// finishes, or 5 s pass. Whether it was seen.
+    async fn blocked_by<T>(pool: &DbPool, holder: i32, call: &tokio::task::JoinHandle<T>) -> bool {
+        for _ in 0..50 {
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+                  WHERE $1 = ANY (pg_blocking_pids(pid)))",
+            )
+            .bind(holder)
+            .fetch_one(pool.inner())
+            .await
+            .unwrap();
+            if waiting || call.is_finished() {
+                return waiting;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        false
+    }
+
+    async fn pid(conn: &mut sqlx::PgConnection) -> i32 {
+        sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(conn)
+            .await
+            .unwrap()
+    }
+
+    /// A confirm, and a recovery-code reissue, that wait in `relock` for the
+    /// enrolment row while a rotation holds it and revokes the key answer 401
+    /// `key_revoked`. So does a confirm whose key a plain revoke, which takes
+    /// no enrolment lock, revoked after `relock`. Needs Postgres.
+    #[tokio::test]
+    async fn a_confirm_or_reissue_that_waited_for_a_rotation_is_refused() {
+        let Ok(url) = std::env::var("DATABASE_URL") else {
+            return;
+        };
+        let config = wslvault_core::config::DatabaseConfig {
+            url,
+            ..Default::default()
+        };
+        let pool = DbPool::connect(&config).await.expect("connect");
+        let tenant = Uuid::now_v7();
+        let mut setup = pool.begin_cross_tenant("test setup").await.unwrap();
+        sqlx::query(
+            "INSERT INTO system.tenants (id, slug, display_name, tier, root_key_id)
+             VALUES ($1, $2, 'revoked meanwhile', 'shared', 'test')",
+        )
+        .bind(tenant)
+        .bind(format!("revoked-meanwhile-{tenant}"))
+        .execute(setup.conn())
+        .await
+        .unwrap();
+        setup.commit().await.unwrap();
+        let tid = TenantId(tenant);
+        let crypto = crate::crypto_client::fake().await;
+        let state = state_with(&pool, Some(crypto.clone()));
+
+        let mut outcomes = Vec::new();
+        for (name, reissue, late) in [
+            ("confirm", false, false),
+            ("reissue", true, false),
+            ("confirm, revoked after relock", false, true),
+        ] {
+            let key = state
+                .manager
+                .create_key(key_request(tenant, name, false), "op")
+                .await
+                .unwrap();
+            let secret = crate::mfa::generate_secret().unwrap();
+            let wrapped = crypto
+                .wrap(tenant.to_string(), secret.as_bytes(), totp_aad(key.id))
+                .await
+                .unwrap();
+            let mut scope = pool.begin_tenant(&tid).await.unwrap();
+            mfa_store::upsert_pending(scope.conn(), key.id, tenant, &wrapped)
+                .await
+                .unwrap();
+            if reissue {
+                mfa_store::confirm(scope.conn(), key.id, &wrapped, 1)
+                    .await
+                    .unwrap();
+            }
+            scope.commit().await.unwrap();
+
+            // As a rotation does: the enrolment row first.
+            let mut rotating = pool.begin_tenant(&tid).await.unwrap();
+            let holder = pid(rotating.conn()).await;
+            sqlx::query("SELECT 1 FROM shared.mfa_totp WHERE api_key_id = $1 FOR UPDATE")
+                .bind(key.id)
+                .execute(rotating.conn())
+                .await
+                .unwrap();
+
+            // A right code only where the request must get past `relock`.
+            let code = if late {
+                crate::mfa::code_at(&secret, Utc::now().timestamp())
+            } else {
+                "000000".into()
+            };
+            let req = MfaConfirmRequest {
+                api_key: key.key.clone(),
+                code,
+            };
+            let call = {
+                let state = state.clone();
+                tokio::spawn(async move {
+                    let resp = if reissue {
+                        handle_mfa_recovery_codes(State(state), Json(req))
+                            .await
+                            .into_response()
+                    } else {
+                        handle_mfa_confirm(State(state), Json(req))
+                            .await
+                            .into_response()
+                    };
+                    let status = resp.status();
+                    let body = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+                        .await
+                        .unwrap();
+                    (
+                        status,
+                        serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+                    )
+                })
+            };
+            // The request waits in `relock`, having read the key as live.
+            let mut waited = blocked_by(&pool, holder, &call).await;
+            if late {
+                // Revoked by another transaction, which `relock` does not
+                // wait for: the confirm waits for it when it sets
+                // `mfa_required`.
+                let mut revoking = pool.begin_tenant(&tid).await.unwrap();
+                let revoker = pid(revoking.conn()).await;
+                assert!(api_key_store::revoke(revoking.conn(), key.id, tenant)
+                    .await
+                    .unwrap());
+                rotating.commit().await.unwrap();
+                waited &= blocked_by(&pool, revoker, &call).await;
+                revoking.commit().await.unwrap();
+            } else {
+                assert!(api_key_store::revoke(rotating.conn(), key.id, tenant)
+                    .await
+                    .unwrap());
+                rotating.commit().await.unwrap();
+            }
+            outcomes.push((name, waited, call.await.unwrap()));
+        }
+
+        let mut cleanup = pool.begin_cross_tenant("test cleanup").await.unwrap();
+        for sql in [
+            "DELETE FROM shared.api_keys WHERE tenant_id = $1",
+            "DELETE FROM system.tenants WHERE id = $1",
+        ] {
+            sqlx::query(sql)
+                .bind(tenant)
+                .execute(cleanup.conn())
+                .await
+                .unwrap();
+        }
+        cleanup.commit().await.unwrap();
+        for (name, waited, (status, body)) in outcomes {
+            assert!(waited, "{name} waited for the row");
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{name}: {body}");
+            assert_eq!(body["code"], "key_revoked", "{name}");
+        }
+    }
+
+    async fn json_of(resp: axum::response::Response) -> (StatusCode, serde_json::Value) {
+        let status = resp.status();
+        let body = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        (status, serde_json::from_slice(&body).unwrap())
+    }
+
+    /// `POST /v1/auth/api-key`.
+    async fn login(state: &ApiKeyState, key: &str) -> (StatusCode, serde_json::Value) {
+        let req = ApiKeyAuthRequest {
+            api_key: key.into(),
+        };
+        json_of(
+            handle_auth_api_key(State(state.clone()), Json(req))
+                .await
+                .into_response(),
+        )
+        .await
+    }
+
+    /// `POST /v1/auth/mfa/totp`.
+    async fn verify(
+        state: &ApiKeyState,
+        challenge: &str,
+        code: &str,
+    ) -> (StatusCode, serde_json::Value) {
+        let req = crate::mfa::VerifyRequest {
+            challenge: challenge.into(),
+            code: code.into(),
+        };
+        json_of(
+            handle_mfa_verify(State(state.clone()), Json(req))
+                .await
+                .into_response(),
+        )
+        .await
+    }
+
+    /// Whether the token check refuses `token`, asked as `resolve_identity`
+    /// asks it: with the token's own `tenant_id` and `sub` claims.
+    async fn refused(pool: &DbPool, state: &ApiKeyState, token: &serde_json::Value) -> bool {
+        let token = token.as_str().unwrap();
+        let claims = state.token_manager.validate_token(token).unwrap();
+        wslvault_storage::revocation_store::is_revoked(pool, token, &claims.tenant_id, &claims.sub)
+            .await
+            .unwrap()
+    }
+
+    /// Whether this role sees `key`'s row through the raw pool: not when RLS
+    /// applies to it, as it does to `wslvault_app`, so the token check cannot
+    /// see the key either (see `revocation_store::is_revoked`).
+    async fn visible(pool: &DbPool, key: Uuid) -> bool {
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM shared.api_keys WHERE id = $1)")
+            .bind(key)
+            .fetch_one(pool.inner())
+            .await
+            .unwrap()
+    }
+
+    /// An MFA login reads the key again before it checks the code: a key
+    /// revoked or expired since the challenge is refused as that key's login
+    /// is, without spending a TOTP step or counting a wrong code, and a key
+    /// whose grants changed gets a token with its grants as they are now,
+    /// whose `sub` is the key. Needs Postgres.
+    #[tokio::test]
+    async fn an_mfa_login_reads_the_key_again() {
+        let Ok(url) = std::env::var("DATABASE_URL") else {
+            return;
+        };
+        let config = wslvault_core::config::DatabaseConfig {
+            url,
+            ..Default::default()
+        };
+        let pool = DbPool::connect(&config).await.expect("connect");
+        let tenant = Uuid::now_v7();
+        let mut setup = pool.begin_cross_tenant("test setup").await.unwrap();
+        sqlx::query(
+            "INSERT INTO system.tenants (id, slug, display_name, tier, root_key_id)
+             VALUES ($1, $2, 'mfa re-read test', 'shared', 'test')",
+        )
+        .bind(tenant)
+        .bind(format!("mfa-reread-{tenant}"))
+        .execute(setup.conn())
+        .await
+        .unwrap();
+        setup.commit().await.unwrap();
+        let tid = TenantId(tenant);
+        let crypto = crate::crypto_client::fake().await;
+        let state = state_with(&pool, Some(crypto.clone()));
+        let now = Utc::now().timestamp();
+        let used_step = crate::mfa::step_at(now) - 10;
+        // Enrolled as the routes do it, its last step well in the past.
+        let enrol = |id: Uuid| {
+            let (pool, crypto, tid) = (&pool, &crypto, &tid);
+            async move {
+                let secret = crate::mfa::generate_secret().unwrap();
+                let wrapped = crypto
+                    .wrap(tenant.to_string(), secret.as_bytes(), totp_aad(id))
+                    .await
+                    .unwrap();
+                let mut scope = pool.begin_tenant(tid).await.unwrap();
+                mfa_store::upsert_pending(scope.conn(), id, tenant, &wrapped)
+                    .await
+                    .unwrap();
+                mfa_store::confirm(scope.conn(), id, &wrapped, used_step)
+                    .await
+                    .unwrap();
+                scope.commit().await.unwrap();
+                secret
+            }
+        };
+
+        // Revoked, or expired, between the challenge and the code: answered
+        // as the login answers such a key.
+        for (name, answer) in [("revoked", "key_revoked"), ("expired", "key_expired")] {
+            let key = state
+                .manager
+                .create_key(key_request(tenant, name, false), "op")
+                .await
+                .unwrap();
+            let secret = enrol(key.id).await;
+            let (status, body) = login(&state, &key.key).await;
+            assert_eq!(status, StatusCode::OK, "{name}: {body}");
+            let challenge = body["challenge"].as_str().unwrap().to_string();
+            if name == "revoked" {
+                state
+                    .manager
+                    .revoke_key(key.id, &tenant.to_string())
+                    .await
+                    .unwrap();
+            } else {
+                let mut scope = pool.begin_tenant(&tid).await.unwrap();
+                sqlx::query(
+                    "UPDATE shared.api_keys SET expires_at = now() - interval '1 second'
+                      WHERE id = $1",
+                )
+                .bind(key.id)
+                .execute(scope.conn())
+                .await
+                .unwrap();
+                scope.commit().await.unwrap();
+            }
+            let (status, body) =
+                verify(&state, &challenge, &crate::mfa::code_at(&secret, now)).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{name}: {body}");
+            assert_eq!(body["code"], answer, "{name}");
+            let mut scope = pool.begin_tenant(&tid).await.unwrap();
+            let enrolment = mfa_store::find(scope.conn(), key.id)
+                .await
+                .unwrap()
+                .unwrap();
+            let failures: i32 = sqlx::query_scalar(
+                "SELECT failed_attempts FROM shared.mfa_totp WHERE api_key_id = $1",
+            )
+            .bind(key.id)
+            .fetch_one(scope.conn())
+            .await
+            .unwrap();
+            scope.commit().await.unwrap();
+            assert_eq!(enrolment.last_used_step, used_step, "{name}: no step spent");
+            assert_eq!(failures, 0, "{name}: no wrong code counted");
+        }
+
+        // Demoted, and its policies changed, between the challenge and the
+        // code: the token carries what the key grants now. The superuser
+        // claim it had at the challenge could not be issued here at all
+        // (no per-tenant signing keys), so keeping it would fail the login.
+        let changed = state
+            .manager
+            .create_key(key_request(tenant, "changed", true), "op")
+            .await
+            .unwrap();
+        let secret = enrol(changed.id).await;
+        let (status, body) = login(&state, &changed.key).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let challenge = body["challenge"].as_str().unwrap().to_string();
+        let mut scope = pool.begin_tenant(&tid).await.unwrap();
+        sqlx::query(
+            "UPDATE shared.api_keys SET policies = '{write}', is_superuser = false WHERE id = $1",
+        )
+        .bind(changed.id)
+        .execute(scope.conn())
+        .await
+        .unwrap();
+        scope.commit().await.unwrap();
+        let (status, body) = verify(&state, &challenge, &crate::mfa::code_at(&secret, now)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["policies"], serde_json::json!(["write"]));
+        let claims = state
+            .token_manager
+            .validate_token(body["token"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(claims.policies, vec!["write".to_string()]);
+        assert!(!claims.superuser);
+        // Its `sub` names the key: revoking the key refuses the token.
+        let token = body["token"].clone();
+        assert!(!refused(&pool, &state, &token).await, "a live key's token");
+        state
+            .manager
+            .revoke_key(changed.id, &tenant.to_string())
+            .await
+            .unwrap();
+        assert_eq!(
+            refused(&pool, &state, &token).await,
+            visible(&pool, changed.id).await,
+            "a revoked key's token"
+        );
+
+        let mut cleanup = pool.begin_cross_tenant("test cleanup").await.unwrap();
+        for sql in [
+            "DELETE FROM shared.api_keys WHERE tenant_id = $1",
+            "DELETE FROM system.tenants WHERE id = $1",
+        ] {
+            sqlx::query(sql)
+                .bind(tenant)
+                .execute(cleanup.conn())
+                .await
+                .unwrap();
+        }
+        cleanup.commit().await.unwrap();
+    }
+
+    /// Rotating a key ends the sessions of the key it replaces: the old key's
+    /// token is refused at once, and the new key's is accepted. Under a role
+    /// RLS applies to, the check cannot see the key and lets the old token
+    /// through (`revocation_store::is_revoked`); this pins that too. Needs
+    /// Postgres.
+    #[tokio::test]
+    async fn a_rotated_keys_tokens_are_refused() {
+        let Ok(url) = std::env::var("DATABASE_URL") else {
+            return;
+        };
+        let config = wslvault_core::config::DatabaseConfig {
+            url,
+            ..Default::default()
+        };
+        let pool = DbPool::connect(&config).await.expect("connect");
+        let tenant = Uuid::now_v7();
+        let mut setup = pool.begin_cross_tenant("test setup").await.unwrap();
+        sqlx::query(
+            "INSERT INTO system.tenants (id, slug, display_name, tier, root_key_id)
+             VALUES ($1, $2, 'rotated token test', 'shared', 'test')",
+        )
+        .bind(tenant)
+        .bind(format!("rotated-token-{tenant}"))
+        .execute(setup.conn())
+        .await
+        .unwrap();
+        setup.commit().await.unwrap();
+        let state = state_with(&pool, None);
+        let old = state
+            .manager
+            .create_key(key_request(tenant, "ci", false), "op")
+            .await
+            .unwrap();
+        // Asked with the login token's own claims, so its `sub` must be the
+        // key's id for the rotation to refuse it.
+        let (status, body) = login(&state, &old.key).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let old_token = body["token"].clone();
+        assert!(
+            !refused(&pool, &state, &old_token).await,
+            "before the rotation"
+        );
+
+        let (status, body) = rotate_route(&state, tenant, old.id).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let (status, body) = login(&state, body["key"].as_str().unwrap()).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            refused(&pool, &state, &old_token).await,
+            visible(&pool, old.id).await,
+            "the old key's token"
+        );
+        assert!(
+            !refused(&pool, &state, &body["token"]).await,
+            "the new key's token"
+        );
+
+        let mut cleanup = pool.begin_cross_tenant("test cleanup").await.unwrap();
+        for sql in [
+            "DELETE FROM shared.api_keys WHERE tenant_id = $1",
+            "DELETE FROM system.tenants WHERE id = $1",
+        ] {
+            sqlx::query(sql)
+                .bind(tenant)
+                .execute(cleanup.conn())
+                .await
+                .unwrap();
+        }
+        cleanup.commit().await.unwrap();
+    }
+}
+
+#[cfg(test)]
+mod relock_tests {
+    use super::{relock, Relocked};
+    use wslvault_storage::mfa_store;
+
+    /// Confirmation and recovery-code reissue read the enrolment, unwrap its
+    /// secret outside any transaction, then relock. A row that moved in that
+    /// gap must be refused, and the lockout must still be seen. Needs Postgres.
+    #[tokio::test]
+    async fn an_enrolment_that_moved_during_the_unwrap_is_refused() {
+        let Ok(url) = std::env::var("DATABASE_URL") else {
+            return;
+        };
+        let config = wslvault_core::config::DatabaseConfig {
+            url,
+            ..Default::default()
+        };
+        let pool = wslvault_storage::pool::DbPool::connect(&config)
+            .await
+            .expect("connect");
+        let (tenant, key) = (uuid::Uuid::now_v7(), uuid::Uuid::now_v7());
+        sqlx::query(
+            "INSERT INTO system.tenants (id, slug, display_name, tier, root_key_id)
+             VALUES ($1, $2, 'relock test', 'shared', 'test')",
+        )
+        .bind(tenant)
+        .bind(format!("relock-{tenant}"))
+        .execute(pool.inner())
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO shared.api_keys (id, tenant_id, name, key_hash, key_prefix, created_by)
+             VALUES ($1, $2, 'k', $3, 'wslv_rel', 'test')",
+        )
+        .bind(key)
+        .bind(tenant)
+        .bind(key.as_bytes().to_vec())
+        .execute(pool.inner())
+        .await
+        .unwrap();
+        let mut conn = pool.inner().acquire().await.unwrap();
+
+        mfa_store::upsert_pending(&mut conn, key, tenant, "dek:first")
+            .await
+            .unwrap();
+        let read = mfa_store::find(&mut conn, key).await.unwrap().unwrap();
+        assert!(matches!(
+            relock(&mut conn, &read).await.unwrap(),
+            Relocked::Ready
+        ));
+
+        // Re-enrolled with a new secret in between.
+        mfa_store::upsert_pending(&mut conn, key, tenant, "dek:second")
+            .await
+            .unwrap();
+        assert!(matches!(
+            relock(&mut conn, &read).await.unwrap(),
+            Relocked::Changed
+        ));
+
+        // Confirmed in between: a double-submitted confirmation.
+        let read = mfa_store::find(&mut conn, key).await.unwrap().unwrap();
+        mfa_store::confirm(&mut conn, key, "dek:second", 1)
+            .await
+            .unwrap();
+        assert!(matches!(
+            relock(&mut conn, &read).await.unwrap(),
+            Relocked::ConfirmedMeanwhile
+        ));
+
+        // Locked out wins over everything else.
+        let read = mfa_store::find(&mut conn, key).await.unwrap().unwrap();
+        for _ in 0..super::MFA_MAX_FAILURES {
+            mfa_store::record_failed_code(
+                &mut conn,
+                key,
+                super::MFA_MAX_FAILURES,
+                super::MFA_LOCKOUT_SECS,
+                super::MFA_MAX_LOCKOUT_SECS,
+            )
+            .await
+            .unwrap();
+        }
+        assert!(matches!(
+            relock(&mut conn, &read).await.unwrap(),
+            Relocked::LockedOut(_)
+        ));
+    }
+}
+
+#[cfg(test)]
+mod lockout_tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::Request;
+    use tower::ServiceExt;
+    use wslvault_storage::mfa_store;
+
+    async fn pool_and_tenant() -> Option<(DbPool, Uuid)> {
+        let url = std::env::var("DATABASE_URL").ok()?;
+        let config = wslvault_core::config::DatabaseConfig {
+            url,
+            ..Default::default()
+        };
+        let pool = DbPool::connect(&config).await.expect("connect");
+        let tenant = Uuid::now_v7();
+        let mut setup = pool.begin_cross_tenant("test setup").await.unwrap();
+        sqlx::query(
+            "INSERT INTO system.tenants (id, slug, display_name, tier, root_key_id)
+             VALUES ($1, $2, 'lockout test', 'shared', 'test')",
+        )
+        .bind(tenant)
+        .bind(format!("lockout-{tenant}"))
+        .execute(setup.conn())
+        .await
+        .unwrap();
+        setup.commit().await.unwrap();
+        Some((pool, tenant))
+    }
+
+    async fn remove(pool: &DbPool, tenant: Uuid) {
+        let mut cleanup = pool.begin_cross_tenant("test cleanup").await.unwrap();
+        for sql in [
+            "DELETE FROM shared.api_keys WHERE tenant_id = $1",
+            "DELETE FROM system.tenants WHERE id = $1",
+        ] {
+            sqlx::query(sql)
+                .bind(tenant)
+                .execute(cleanup.conn())
+                .await
+                .unwrap();
+        }
+        cleanup.commit().await.unwrap();
+    }
+
+    fn new_key(tenant: Uuid) -> ApiKeyCreateRequest {
+        ApiKeyCreateRequest {
+            name: "lockout".into(),
+            tenant_id: tenant.to_string(),
+            policies: None,
+            path_prefixes: None,
+            expires_in_seconds: None,
+            rate_limit_per_minute: None,
+            is_superuser: false,
+            mfa_required: false,
+        }
+    }
+
+    async fn prove(
+        conn: &mut sqlx::PgConnection,
+        id: Uuid,
+        secret: &str,
+        code: &str,
+    ) -> SecondFactor {
+        prove_second_factor(conn, id, secret, code).await.unwrap()
+    }
+
+    /// Expire the lock and set the count, as if earlier locks had run out.
+    async fn after_failures(conn: &mut sqlx::PgConnection, key: Uuid, count: i32) {
+        sqlx::query(
+            "UPDATE shared.mfa_totp
+                SET failed_attempts = $2, locked_until = now() - interval '1 second'
+              WHERE api_key_id = $1",
+        )
+        .bind(key)
+        .bind(count)
+        .execute(conn)
+        .await
+        .unwrap();
+    }
+
+    /// Login, and recovery-code reissue, check codes through
+    /// `prove_second_factor`: the lock refuses even a right code, a right code
+    /// clears the count, and wrong codes escalate the lock up to the cap. One
+    /// transaction, so `now()` stands still and the waits are exact.
+    #[tokio::test]
+    async fn the_second_factor_is_locked_out_and_escalates() {
+        let Some((pool, tenant)) = pool_and_tenant().await else {
+            return;
+        };
+        let key = ApiKeyManager::with_pool(pool.clone())
+            .create_key(new_key(tenant), "op")
+            .await
+            .unwrap();
+        let secret = crate::mfa::generate_secret().unwrap();
+        let now = Utc::now().timestamp();
+        let right = crate::mfa::code_at(&secret, now);
+        let mut scope = pool.begin_tenant(&TenantId(tenant)).await.unwrap();
+        let conn = scope.conn();
+        mfa_store::upsert_pending(&mut *conn, key.id, tenant, "w")
+            .await
+            .unwrap();
+        mfa_store::confirm(&mut *conn, key.id, "w", crate::mfa::step_at(now) - 10)
+            .await
+            .unwrap();
+        let (id, secret) = (key.id, secret.as_str());
+
+        for _ in 0..4 {
+            assert_eq!(
+                prove(conn, id, secret, "nope").await,
+                SecondFactor::Rejected
+            );
+        }
+        assert_eq!(
+            prove(conn, id, secret, &right).await,
+            SecondFactor::Accepted
+        );
+        // Cleared: five more wrong codes before the lock, not one.
+        for _ in 0..5 {
+            assert_eq!(
+                prove(conn, id, secret, "nope").await,
+                SecondFactor::Rejected
+            );
+        }
+        // Locked: refused without looking at the code.
+        assert_eq!(
+            prove(conn, id, secret, &right).await,
+            SecondFactor::LockedOut(15 * 60)
+        );
+
+        // A wrong code after the lock runs out doubles it.
+        after_failures(conn, id, 5).await;
+        assert_eq!(
+            prove(conn, id, secret, "nope").await,
+            SecondFactor::Rejected
+        );
+        assert_eq!(
+            prove(conn, id, secret, "nope").await,
+            SecondFactor::LockedOut(30 * 60)
+        );
+        // Up to the cap.
+        after_failures(conn, id, 40).await;
+        assert_eq!(
+            prove(conn, id, secret, "nope").await,
+            SecondFactor::Rejected
+        );
+        assert_eq!(
+            prove(conn, id, secret, "nope").await,
+            SecondFactor::LockedOut(24 * 60 * 60)
+        );
+
+        scope.rollback().await.unwrap();
+        remove(&pool, tenant).await;
+    }
+
+    /// Enrolment confirm counts wrong codes on the same schedule, and its 429
+    /// says how long is left.
+    #[tokio::test]
+    async fn confirm_escalates_the_lock_and_says_how_long() {
+        let Some((pool, tenant)) = pool_and_tenant().await else {
+            return;
+        };
+        let crypto = crate::crypto_client::fake().await;
+        let token_manager = TokenManager::new(b"test-secret-that-is-at-least-32-bytes-long!!");
+        let state = ApiKeyState {
+            signing_keys: None,
+            mfa_pool: Some(pool.clone()),
+            crypto: Some(crypto.clone()),
+            challenges: crate::mfa::ChallengeStore::new(),
+            manager: ApiKeyManager::with_pool(pool.clone()),
+            token_manager: token_manager.clone(),
+        };
+        let key = state
+            .manager
+            .create_key(new_key(tenant), "op")
+            .await
+            .unwrap();
+        let secret = crate::mfa::generate_secret().unwrap();
+        let wrapped = crypto
+            .wrap(tenant.to_string(), secret.as_bytes(), totp_aad(key.id))
+            .await
+            .unwrap();
+        let mut scope = pool.begin_tenant(&TenantId(tenant)).await.unwrap();
+        mfa_store::upsert_pending(scope.conn(), key.id, tenant, &wrapped)
+            .await
+            .unwrap();
+        // Two locks already run out: the next wrong code locks for an hour.
+        after_failures(scope.conn(), key.id, 6).await;
+        scope.commit().await.unwrap();
+
+        let app = router(state, AdminAuth::new(token_manager, None, "admin"));
+        let confirm = |code: String| {
+            let body = serde_json::json!({ "api_key": &key.key, "code": code }).to_string();
+            let req = Request::builder()
+                .method("POST")
+                .uri("/v1/auth/mfa/totp/confirm")
+                .header("content-type", "application/json")
+                .body(Body::from(body))
+                .unwrap();
+            app.clone().oneshot(req)
+        };
+        let wrong = confirm("abcdef".into()).await.unwrap();
+        assert_eq!(wrong.status(), StatusCode::FORBIDDEN);
+        let right = crate::mfa::code_at(&secret, Utc::now().timestamp());
+        let locked = confirm(right).await.unwrap();
+        let status = locked.status();
+        let body = axum::body::to_bytes(locked.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        remove(&pool, tenant).await;
+
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            body["message"],
+            "too many wrong codes for this key; try again in 60 minutes"
+        );
+    }
+
+    /// A wrong code at recovery-code reissue counts toward the lockout.
+    #[tokio::test]
+    async fn reissue_counts_a_wrong_code() {
+        let Some((pool, tenant)) = pool_and_tenant().await else {
+            return;
+        };
+        let crypto = crate::crypto_client::fake().await;
+        let token_manager = TokenManager::new(b"test-secret-that-is-at-least-32-bytes-long!!");
+        let state = ApiKeyState {
+            signing_keys: None,
+            mfa_pool: Some(pool.clone()),
+            crypto: Some(crypto.clone()),
+            challenges: crate::mfa::ChallengeStore::new(),
+            manager: ApiKeyManager::with_pool(pool.clone()),
+            token_manager: token_manager.clone(),
+        };
+        let key = state
+            .manager
+            .create_key(new_key(tenant), "op")
+            .await
+            .unwrap();
+        let secret = crate::mfa::generate_secret().unwrap();
+        let wrapped = crypto
+            .wrap(tenant.to_string(), secret.as_bytes(), totp_aad(key.id))
+            .await
+            .unwrap();
+        let mut scope = pool.begin_tenant(&TenantId(tenant)).await.unwrap();
+        mfa_store::upsert_pending(scope.conn(), key.id, tenant, &wrapped)
+            .await
+            .unwrap();
+        mfa_store::confirm(scope.conn(), key.id, &wrapped, 1)
+            .await
+            .unwrap();
+        scope.commit().await.unwrap();
+
+        let app = router(state, AdminAuth::new(token_manager, None, "admin"));
+        let body = serde_json::json!({ "api_key": &key.key, "code": "abcdef" }).to_string();
+        let req = Request::builder()
+            .method("POST")
+            .uri("/v1/auth/mfa/totp/recovery-codes")
+            .header("content-type", "application/json")
+            .body(Body::from(body))
+            .unwrap();
+        let status = app.oneshot(req).await.unwrap().status();
+        let mut scope = pool.begin_tenant(&TenantId(tenant)).await.unwrap();
+        let failures: i32 =
+            sqlx::query_scalar("SELECT failed_attempts FROM shared.mfa_totp WHERE api_key_id = $1")
+                .bind(key.id)
+                .fetch_one(scope.conn())
+                .await
+                .unwrap();
+        drop(scope);
+        remove(&pool, tenant).await;
+
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(failures, 1, "the wrong code was counted");
     }
 }

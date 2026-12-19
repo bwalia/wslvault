@@ -2,6 +2,7 @@
 name = "mcp-server"
 version = "0.1.0"
 edition = "2021"
+rust-version.workspace = true
 description = "MCP server for AI agent integration with WSLVault"
 license = "Apache-2.0"
 
@@ -29,3 +30,10 @@ anyhow = { workspace = true }
 async-trait = { workspace = true }
 reqwest = { workspace = true }
 base64 = { workspace = true }
+prometheus = { workspace = true }
+
+[build-dependencies]
+tonic-build = { workspace = true }
+
+[dev-dependencies]
+jsonwebtoken = { workspace = true }

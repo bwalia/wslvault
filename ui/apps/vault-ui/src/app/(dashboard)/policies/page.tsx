@@ -24,6 +24,9 @@ interface PolicyRule {
 interface Policy {
   name: string
   rules: PolicyRule[]
+  // Set by policy-engine when the stored document can't be decoded: `rules`
+  // is then the deny-all it enforces, not what is stored.
+  unreadable?: boolean
 }
 
 const ALL_CAPS = ['read', 'write', 'create', 'update', 'delete', 'list', 'deny'] as const
@@ -134,11 +137,14 @@ export default function PoliciesPage() {
     {
       field: 'rules',
       label: 'Rules',
-      render: row => (
-        <Badge variant="default">
-          {Array.isArray(row.rules) ? row.rules.length : 0} rule{row.rules?.length === 1 ? '' : 's'}
-        </Badge>
-      ),
+      render: row =>
+        row.unreadable ? (
+          <Badge variant="warning">unreadable: denies all</Badge>
+        ) : (
+          <Badge variant="default">
+            {Array.isArray(row.rules) ? row.rules.length : 0} rule{row.rules?.length === 1 ? '' : 's'}
+          </Badge>
+        ),
     },
     {
       field: '_caps',
@@ -267,6 +273,14 @@ export default function PoliciesPage() {
       >
         <div className="space-y-4">
           <ErrorBanner message={save.error} onDismiss={save.clearError} />
+          {editTarget?.unreadable && (
+            <p role="alert" className="rounded-lg border border-warn-600/30 bg-warn-600/5 px-3 py-2 text-sm">
+              This policy&apos;s stored document can&apos;t be read by this version of WSLVault, so it
+              denies everything. The rules below are that deny-all, not the stored document.
+              Saving or deleting replaces the stored document, in every region: check which
+              region wrote it before changing it.
+            </p>
+          )}
 
           <Input
             label="Policy name"
@@ -380,7 +394,12 @@ export default function PoliciesPage() {
         onClose={() => { setDeleteTarget(null); remove.clearError() }}
         onConfirm={onDelete}
         title="Delete policy"
-        description={`Delete policy "${deleteTarget?.name}"? This may revoke access for API keys using this policy.`}
+        description={
+          `Delete policy "${deleteTarget?.name}"? This may revoke access for API keys using this policy.` +
+          (deleteTarget?.unreadable
+            ? ' Its stored document can\'t be read by this version of WSLVault. Deleting it removes that document, and its denies, in every region: check which region wrote it first.'
+            : '')
+        }
         confirmLabel="Delete"
         loading={remove.pending}
         error={remove.error}

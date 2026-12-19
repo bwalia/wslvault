@@ -10,8 +10,9 @@
 use std::collections::HashMap;
 
 use async_trait::async_trait;
-use tracing::warn;
-use wslvault_core::types::secret::{SecretEngine, SecretEnvironment};
+use wslvault_core::types::secret::{
+    SecretEngine, SecretEnvironment, SecretMetadata, VersionStatus,
+};
 use wslvault_core::types::tenant::TenantId;
 use wslvault_core::VaultError;
 use wslvault_storage::pool::DbPool;
@@ -76,12 +77,16 @@ impl PgSecretBackend {
         Self { pool, region_id }
     }
 
-    /// Write a replication event to the outbox table for cross-region sync.
+    /// Write a replication event to the outbox, in the write's own transaction.
     ///
-    /// Best-effort: called after the write commits, and a failure is logged by
-    /// the caller rather than failing a write that already landed.
+    /// It commits or rolls back with the write, so a write is never left
+    /// unannounced, and peers never see the event before the write commits:
+    /// the outbox serves only events from finished transactions (044). The
+    /// event's created_at is the transaction's start, the same now() the
+    /// write stamped on the row, so peers order it by the row's own time.
     async fn emit_replication_event(
         &self,
+        conn: &mut sqlx::PgConnection,
         event_type: &str,
         payload: serde_json::Value,
     ) -> Result<(), VaultError> {
@@ -94,12 +99,71 @@ impl PgSecretBackend {
         .bind(event_type)
         .bind(&self.region_id)
         .bind(payload)
-        .execute(self.pool.inner())
+        .execute(conn)
         .await
         .map_err(|e| VaultError::Database {
             reason: format!("replication event write failed: {}", e),
         })?;
 
+        Ok(())
+    }
+
+    /// Announce a secret's current value, in the write's own transaction.
+    ///
+    /// Built from the row as written: `updated_at` is when the write took the
+    /// row's lock (046), which peers order writes by.
+    ///
+    /// `version_id` is the version's id, which peers give their copy: deletes
+    /// and destroys name versions by it. The version is marked `id_shared`
+    /// (056) here, in the same statement: nothing else sets it, so a version
+    /// written by a pod that predates 056's code, which announces no id,
+    /// stays legacy. Only a version that has just become
+    /// current is announced, once: a peer that already holds the id takes the
+    /// event as delivered again and skips it, so announcing a version a second
+    /// time (to carry new labels, say) would change nothing there.
+    ///
+    /// `custom_metadata` is the write's own, which sets the secret's labels
+    /// (048): peers apply it as this write did. None from a confirmed
+    /// rotation, which sets no labels, so peers keep theirs. Not the
+    /// row's labels: a write that sets none would carry this region's over
+    /// the ones a peer was given.
+    async fn announce_current(
+        &self,
+        conn: &mut sqlx::PgConnection,
+        tenant_id: &TenantId,
+        path: &str,
+        custom_metadata: Option<&HashMap<String, String>>,
+    ) -> Result<(), VaultError> {
+        sqlx::query(
+            r#"
+            WITH v AS (
+                UPDATE shared.secret_versions v SET id_shared = true
+                FROM shared.secrets s
+                WHERE v.secret_id = s.id AND v.version = s.current_version
+                  AND s.tenant_id = $2 AND s.path = $3
+                RETURNING s.tenant_id, s.path, v.id, v.ciphertext, v.dek_id, s.updated_at
+            )
+            INSERT INTO system.replication_events (event_type, source_region, payload)
+            SELECT 'secret_upsert', $1, jsonb_build_object(
+                       'tenant_id',       v.tenant_id,
+                       'path',            v.path,
+                       'version_id',      v.id,
+                       'ciphertext',      v.ciphertext,
+                       'dek_id',          v.dek_id,
+                       'updated_at',      v.updated_at,
+                       'custom_metadata', $4::jsonb)
+            FROM v
+            "#,
+        )
+        .bind(&self.region_id)
+        .bind(tenant_id.as_uuid())
+        .bind(path)
+        .bind(custom_metadata.map(|m| serde_json::json!(m)))
+        .execute(conn)
+        .await
+        .map_err(|e| VaultError::Database {
+            reason: format!("replication event write failed: {}", e),
+        })?;
         Ok(())
     }
 
@@ -111,6 +175,31 @@ impl PgSecretBackend {
             reason: format!("'{}' is not a valid UUID", tenant_id),
         })
     }
+}
+
+/// The version stubs `get_metadata` returns, in ascending order:
+/// `current_version_number()` scans in reverse and takes the first live hit.
+///
+/// A pending version is a rotation's candidate, not a version of the secret.
+/// Listed, it became `current_version`, and a CAS write sending that number was
+/// refused for as long as the rotation lasted, and after: the CAS check runs
+/// before an expired rotation is settled.
+fn metadata_stubs(history: Vec<wslvault_core::types::secret::VersionMeta>) -> Vec<VersionEntry> {
+    let mut versions: Vec<VersionEntry> = history
+        .into_iter()
+        .filter(|v| v.status != VersionStatus::Pending)
+        .map(|v| VersionEntry {
+            version: v.version,
+            ciphertext: String::new(),
+            dek_id: String::new(),
+            created_at: v.created_at,
+            deleted_at: v.deleted_at,
+            destroyed: v.destroyed,
+            custom_metadata: HashMap::new(),
+        })
+        .collect();
+    versions.sort_by_key(|v| v.version);
+    versions
 }
 
 #[async_trait]
@@ -127,9 +216,8 @@ impl SecretStoreBackend for PgSecretBackend {
     /// through it returned the plaintext of a secret the caller had just
     /// deleted — the delete appeared to do nothing.
     ///
-    /// An explicitly requested `Some(version)` is returned even when
-    /// soft-deleted (only `destroyed` is an error), matching the in-memory
-    /// backend and leaving room for undelete.
+    /// An explicitly requested `Some(version)` that is soft-deleted or
+    /// destroyed is refused: see `secret_store::check_readable`.
     async fn get(
         &self,
         tenant_id: &str,
@@ -137,28 +225,13 @@ impl SecretStoreBackend for PgSecretBackend {
         version: Option<u32>,
     ) -> Result<VersionEntry, VaultError> {
         let tid = Self::parse_tenant_id(tenant_id)?;
-        // One scope for all three queries. Besides setting the tenant that RLS
-        // resolves against, it makes the metadata read, the version resolution
-        // and the version fetch a consistent snapshot — previously a concurrent
-        // delete between the second and third query could return a version the
-        // second had just certified as live.
+        // The scope sets the tenant RLS resolves against. It is no snapshot:
+        // each statement sees what had committed when it began, so the
+        // latest version is chosen and fetched in one (see
+        // `get_secret_version`). With none live, the secret reads as absent.
         let mut scope = self.pool.begin_tenant(&tid).await?;
         let meta = secret_store::get_secret_metadata(scope.conn(), &tid, path).await?;
-
-        let target_version = match version {
-            Some(v) => v,
-            None => secret_store::latest_live_version(scope.conn(), &meta.id).await?,
-        };
-
-        if target_version == 0 {
-            // Every version is deleted or destroyed — the secret reads as absent.
-            return Err(VaultError::SecretNotFound {
-                path: path.to_string(),
-                version: None,
-            });
-        }
-
-        let sv = secret_store::get_secret_version(scope.conn(), &meta.id, target_version).await?;
+        let sv = secret_store::get_secret_version(scope.conn(), &meta.id, path, version).await?;
         scope.commit().await?;
 
         Ok(VersionEntry {
@@ -203,17 +276,8 @@ impl SecretStoreBackend for PgSecretBackend {
             });
         }
 
-        // `None` keeps the stored value: KV v2 and gRPC writes carry no labels.
-        let environment: Option<SecretEnvironment> = custom_metadata
-            .get("environment")
-            .and_then(|s| s.parse().ok());
-        let tags: Option<Vec<String>> = custom_metadata.get("tags").map(|s| {
-            s.split(',')
-                .map(str::trim)
-                .filter(|t| !t.is_empty())
-                .map(str::to_string)
-                .collect()
-        });
+        let (environment, tags): (Option<SecretEnvironment>, Option<Vec<String>>) =
+            secret_store::labels_from_metadata(&custom_metadata);
 
         let (secret_id, version) = secret_store::upsert_secret_version(
             scope.conn(),
@@ -232,26 +296,9 @@ impl SecretStoreBackend for PgSecretBackend {
         )
         .await?;
 
-        // Commit before emitting: the event announces a write that has landed,
-        // and emitting from inside the transaction would advertise one that
-        // could still roll back.
+        self.announce_current(scope.conn(), &tid, path, Some(&custom_metadata))
+            .await?;
         scope.commit().await?;
-
-        // Emit a replication event so cross-region agents can propagate this write.
-        // This is best-effort: failure to write the event does not fail the write.
-        let payload = serde_json::json!({
-            "tenant_id": tenant_id,
-            "path": path,
-            "ciphertext": ciphertext,
-            "dek_id": dek_id,
-        });
-        if let Err(e) = self.emit_replication_event("secret_upsert", payload).await {
-            warn!(
-                error = %e,
-                path,
-                "failed to emit replication event for secret upsert"
-            );
-        }
 
         Ok((secret_id.to_string(), version))
     }
@@ -271,6 +318,8 @@ impl SecretStoreBackend for PgSecretBackend {
     ) -> Result<u32, VaultError> {
         let tid = Self::parse_tenant_id(tenant_id)?;
         let mut scope = self.pool.begin_tenant(&tid).await?;
+        // Before choosing versions: see lock_secret.
+        secret_store::lock_secret(scope.conn(), &tid, path).await?;
         let meta = secret_store::get_secret_metadata(scope.conn(), &tid, path).await?;
 
         let targets = resolve_soft_delete_targets(versions, meta.current_version);
@@ -278,19 +327,21 @@ impl SecretStoreBackend for PgSecretBackend {
             return Ok(0);
         }
 
+        let refs = secret_store::version_refs(scope.conn(), &meta.id, &targets).await?;
         let deleted = secret_store::soft_delete_versions(scope.conn(), &meta.id, &targets).await?;
-        scope.commit().await?;
-
-        // Peers already apply secret_delete; nothing emitted it, so a secret
-        // deleted here stayed readable in every other region.
+        // The canonical id, as secret_upsert carries it: peers order one
+        // secret's events by the tenant id and path they name. Peers act on
+        // `version_refs`; `versions`, this region's numbers, is for agents
+        // that predate them.
         let payload = serde_json::json!({
-            "tenant_id": tenant_id,
+            "tenant_id": tid.to_string(),
             "path": path,
             "versions": targets,
+            "version_refs": refs,
         });
-        if let Err(e) = self.emit_replication_event("secret_delete", payload).await {
-            warn!(error = %e, path, "failed to emit replication event for secret delete");
-        }
+        self.emit_replication_event(scope.conn(), "secret_delete", payload)
+            .await?;
+        scope.commit().await?;
         Ok(deleted)
     }
 
@@ -309,6 +360,8 @@ impl SecretStoreBackend for PgSecretBackend {
     ) -> Result<u32, VaultError> {
         let tid = Self::parse_tenant_id(tenant_id)?;
         let mut scope = self.pool.begin_tenant(&tid).await?;
+        // Before choosing versions: see lock_secret.
+        secret_store::lock_secret(scope.conn(), &tid, path).await?;
         let meta = secret_store::get_secret_metadata(scope.conn(), &tid, path).await?;
 
         // Only pay for the history query on the "destroy everything" path.
@@ -328,38 +381,36 @@ impl SecretStoreBackend for PgSecretBackend {
             return Ok(0);
         }
 
+        // Before the destroy wipes the ciphertext they hash.
+        let refs = secret_store::version_refs(scope.conn(), &meta.id, &targets).await?;
         let destroyed = secret_store::destroy_versions(scope.conn(), &meta.id, &targets).await?;
-        scope.commit().await?;
-
-        // As for delete: without this, destroyed ciphertext lived on in peers.
+        // As in soft_delete.
         let payload = serde_json::json!({
-            "tenant_id": tenant_id,
+            "tenant_id": tid.to_string(),
             "path": path,
             "versions": targets,
+            "version_refs": refs,
         });
-        if let Err(e) = self.emit_replication_event("secret_destroy", payload).await {
-            warn!(error = %e, path, "failed to emit replication event for secret destroy");
-        }
+        self.emit_replication_event(scope.conn(), "secret_destroy", payload)
+            .await?;
+        scope.commit().await?;
         Ok(destroyed)
     }
 
     /// List secret paths matching a prefix for the given tenant.
     ///
-    /// On failure (e.g. invalid tenant UUID, database error) an empty list is
-    /// returned rather than propagating the error, consistent with the
-    /// `KvStore` fallback behaviour for listing.
-    async fn list(&self, tenant_id: &str, prefix: &str) -> Vec<String> {
-        let tid = match Self::parse_tenant_id(tenant_id) {
-            Ok(t) => t,
-            Err(_) => return Vec::new(),
-        };
-
-        let Ok(mut scope) = self.pool.begin_tenant(&tid).await else {
-            return Vec::new();
-        };
-        secret_store::list_secret_paths(scope.conn(), &tid, prefix)
-            .await
-            .unwrap_or_default()
+    /// Errors are returned. They used to become an empty list, so during a
+    /// database outage every caller was told the tenant had no secrets.
+    async fn list(
+        &self,
+        tenant_id: &str,
+        prefix: &str,
+    ) -> Result<Vec<secret_store::ListedSecret>, VaultError> {
+        let tid = Self::parse_tenant_id(tenant_id)?;
+        let mut scope = self.pool.begin_tenant(&tid).await?;
+        let listed = secret_store::list_secrets(scope.conn(), &tid, prefix, None, None).await?;
+        scope.commit().await?;
+        Ok(listed)
     }
 
     /// Retrieve metadata for a secret path without loading any secret material.
@@ -382,22 +433,7 @@ impl SecretStoreBackend for PgSecretBackend {
         let history = secret_store::list_version_history(scope.conn(), &tid, path).await?;
         scope.commit().await?;
 
-        let mut versions: Vec<VersionEntry> = history
-            .into_iter()
-            .map(|v| VersionEntry {
-                version: v.version,
-                ciphertext: String::new(),
-                dek_id: String::new(),
-                created_at: v.created_at,
-                deleted_at: v.deleted_at,
-                destroyed: v.destroyed,
-                custom_metadata: HashMap::new(),
-            })
-            .collect();
-
-        // `current_version_number()` scans in reverse and takes the first live
-        // hit, so ascending order is part of the contract.
-        versions.sort_by_key(|v| v.version);
+        let versions = metadata_stubs(history);
 
         Ok(SecretEntry {
             secret_id: meta.id.to_string(),
@@ -453,24 +489,47 @@ impl SecretStoreBackend for PgSecretBackend {
         let out =
             secret_store::confirm_rotation(scope.conn(), &tid, path, rotation_id, confirmed_by)
                 .await?;
+        // The new version is now the value: peers take it as a write.
+        self.announce_current(scope.conn(), &tid, path, None)
+            .await?;
         scope.commit().await?;
         Ok(out)
     }
 
-    async fn rollback(
+    /// `current_version` is the write pointer a write's CAS is checked
+    /// against, which names a soft-deleted current version too.
+    async fn rollback_source(
         &self,
         tenant_id: &str,
         path: &str,
         target_version: u32,
-        rolled_back_by: &str,
-    ) -> Result<u32, VaultError> {
+    ) -> Result<(VersionEntry, u32), VaultError> {
         let tid = Self::parse_tenant_id(tenant_id)?;
         let mut scope = self.pool.begin_tenant(&tid).await?;
-        let out =
-            secret_store::rollback_secret(scope.conn(), &tid, path, target_version, rolled_back_by)
+        let meta = secret_store::get_secret_metadata(scope.conn(), &tid, path).await?;
+        let sv =
+            secret_store::get_secret_version(scope.conn(), &meta.id, path, Some(target_version))
                 .await?;
         scope.commit().await?;
-        Ok(out)
+        // A deleted version is refused above, as a read of it is. A
+        // candidate is not a version of the secret yet, and an expired one's
+        // value is discarded by the next write.
+        if sv.status == VersionStatus::Pending {
+            return Err(VaultError::SecretNotFound {
+                path: path.to_string(),
+                version: Some(target_version),
+            });
+        }
+        let entry = VersionEntry {
+            version: sv.version,
+            ciphertext: sv.ciphertext,
+            dek_id: sv.dek_id,
+            created_at: sv.created_at,
+            deleted_at: sv.deleted_at,
+            destroyed: sv.destroyed,
+            custom_metadata: sv.custom_metadata,
+        };
+        Ok((entry, meta.current_version))
     }
 
     async fn list_versions(
@@ -521,6 +580,33 @@ impl SecretStoreBackend for PgSecretBackend {
             expires_at: r.expires_at,
         }))
     }
+
+    async fn rotation_schedule(
+        &self,
+        tenant_id: &str,
+        path: &str,
+    ) -> Result<SecretMetadata, VaultError> {
+        let tid = Self::parse_tenant_id(tenant_id)?;
+        let mut scope = self.pool.begin_tenant(&tid).await?;
+        let meta = secret_store::get_secret_metadata(scope.conn(), &tid, path).await?;
+        scope.commit().await?;
+        Ok(meta)
+    }
+
+    /// Not announced to peers: see `secret_store::set_rotation_schedule`.
+    async fn set_rotation_schedule(
+        &self,
+        tenant_id: &str,
+        path: &str,
+        schedule: Option<(i32, &str)>,
+    ) -> Result<SecretMetadata, VaultError> {
+        let tid = Self::parse_tenant_id(tenant_id)?;
+        let mut scope = self.pool.begin_tenant(&tid).await?;
+        secret_store::set_rotation_schedule(scope.conn(), &tid, path, schedule).await?;
+        let meta = secret_store::get_secret_metadata(scope.conn(), &tid, path).await?;
+        scope.commit().await?;
+        Ok(meta)
+    }
 }
 
 #[cfg(test)]
@@ -534,6 +620,41 @@ mod tests {
     // empty array — so an unresolved empty slice makes the delete a silent
     // no-op that still answers 200. That shipped once; these tests exist so it
     // cannot ship again without turning red.
+
+    #[test]
+    fn metadata_does_not_count_a_rotation_candidate_as_a_version() {
+        let at = chrono::Utc::now();
+        let meta = |version, status| wslvault_core::types::secret::VersionMeta {
+            version,
+            status,
+            created_by: None,
+            created_at: at,
+            deleted_at: None,
+            deprecated_at: None,
+            revoked_at: None,
+            destroyed: false,
+        };
+        let stubs = metadata_stubs(vec![
+            meta(3, VersionStatus::Pending),
+            meta(2, VersionStatus::Active),
+            meta(1, VersionStatus::Deprecated),
+        ]);
+        assert_eq!(stubs.iter().map(|v| v.version).collect::<Vec<_>>(), [1, 2]);
+        let entry = SecretEntry {
+            secret_id: String::new(),
+            tenant_id: String::new(),
+            path: String::new(),
+            max_versions: 10,
+            cas_required: false,
+            created_at: at,
+            updated_at: at,
+            versions: stubs,
+            environment: String::new(),
+            tags: vec![],
+            custom_metadata: HashMap::new(),
+        };
+        assert_eq!(entry.current_version_number(), 2);
+    }
 
     #[test]
     fn soft_delete_empty_versions_targets_current_version() {
@@ -583,6 +704,445 @@ mod tests {
     #[test]
     fn destroy_with_nothing_live_is_a_no_op() {
         assert!(resolve_destroy_targets(&[], &[]).is_empty());
+    }
+
+    /// A pool and a new tenant, when `DATABASE_URL` is set.
+    /// (id, id_shared) of a secret's versions, by number.
+    async fn versions_shared(
+        pool: &DbPool,
+        tenant: uuid::Uuid,
+        path: &str,
+    ) -> Vec<(uuid::Uuid, Option<bool>)> {
+        let mut scope = pool.begin_tenant(&TenantId(tenant)).await.unwrap();
+        let held = sqlx::query_as(
+            "SELECT v.id, v.id_shared FROM shared.secret_versions v
+             JOIN shared.secrets s ON s.id = v.secret_id
+             WHERE s.tenant_id = $1 AND s.path = $2 ORDER BY v.version",
+        )
+        .bind(tenant)
+        .bind(path)
+        .fetch_all(scope.conn())
+        .await
+        .unwrap();
+        scope.commit().await.unwrap();
+        held
+    }
+
+    async fn db_tenant() -> Option<(DbPool, uuid::Uuid)> {
+        let url = std::env::var("DATABASE_URL").ok()?;
+        let pool = DbPool::connect(&wslvault_core::config::DatabaseConfig {
+            url,
+            ..Default::default()
+        })
+        .await
+        .expect("DATABASE_URL is set but unreachable");
+        let tenant = uuid::Uuid::now_v7();
+        // Cross-tenant: creating a tenant also creates its quota row, which is
+        // row-level secured.
+        let mut scope = pool
+            .begin_cross_tenant("test: create tenant")
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO system.tenants (id, slug, display_name, tier, root_key_id)
+             VALUES ($1, $2, 'pg_store test', 'shared', 'test')",
+        )
+        .bind(tenant)
+        .bind(format!("pg-store-test-{tenant}"))
+        .execute(scope.conn())
+        .await
+        .unwrap();
+        scope.commit().await.unwrap();
+        Some((pool, tenant))
+    }
+
+    /// A write's event carries the custom metadata that set its labels (048);
+    /// one that sets none (KV v2, a rollback) carries an empty map.
+    #[tokio::test]
+    async fn a_writes_labels_travel_in_its_event() {
+        let Some((pool, tenant)) = db_tenant().await else {
+            return;
+        };
+        let backend = PgSecretBackend::new(pool.clone());
+        let tid = tenant.to_string();
+        let meta = HashMap::from([
+            ("environment".to_string(), "TEST".to_string()),
+            ("owner".to_string(), "billing".to_string()),
+        ]);
+        backend
+            .put(
+                &tid,
+                "app/labels",
+                "ct".into(),
+                "dek".into(),
+                None,
+                meta.clone(),
+                None,
+            )
+            .await
+            .unwrap();
+        backend
+            .put(
+                &tid,
+                "app/labels",
+                "ct".into(),
+                "dek".into(),
+                None,
+                HashMap::new(),
+                None,
+            )
+            .await
+            .unwrap();
+
+        let sent: Vec<serde_json::Value> = sqlx::query_scalar(
+            "SELECT payload->'custom_metadata' FROM system.replication_events
+             WHERE event_type = 'secret_upsert' AND payload->>'tenant_id' = $1
+             ORDER BY txid, seq",
+        )
+        .bind(&tid)
+        .fetch_all(pool.inner())
+        .await
+        .unwrap();
+        assert_eq!(sent, vec![serde_json::json!(meta), serde_json::json!({})]);
+    }
+
+    /// Peers learn each version's id when it becomes current, from a write or
+    /// a confirmed rotation, and each only once. Deletes and
+    /// destroys name versions by id, number and the hash of the ciphertext
+    /// they had before a destroy wiped it.
+    #[tokio::test]
+    async fn events_name_versions_by_id() {
+        let Some((pool, tenant)) = db_tenant().await else {
+            return;
+        };
+        let backend = PgSecretBackend::new(pool.clone());
+        let tid = tenant.to_string();
+        let path = "app/ids";
+        for ct in ["c1", "c2"] {
+            backend
+                .put(
+                    &tid,
+                    path,
+                    ct.into(),
+                    "dek".into(),
+                    None,
+                    HashMap::new(),
+                    None,
+                )
+                .await
+                .unwrap();
+        }
+        // v3 holds v1's ciphertext again, as the SQL rollback copied it.
+        backend
+            .put(
+                &tid,
+                path,
+                "c1".into(),
+                "dek".into(),
+                None,
+                HashMap::new(),
+                None,
+            )
+            .await
+            .unwrap();
+        let (rotation, _) = backend
+            .initiate_rotation(&tid, path, "c4".into(), "dek".into(), "test", None, None)
+            .await
+            .unwrap();
+        let t = TenantId(tenant);
+        // Announced versions are shared; the candidate is not, until confirmed.
+        let shared = |held: Vec<(uuid::Uuid, Option<bool>)>| -> Vec<Option<bool>> {
+            held.into_iter().map(|v| v.1).collect()
+        };
+        let (y, n) = (Some(true), None);
+        assert_eq!(
+            shared(versions_shared(&pool, tenant, path).await),
+            [y, y, y, n]
+        );
+        backend
+            .confirm_rotation(&tid, path, &rotation, "test")
+            .await
+            .unwrap();
+        let held = versions_shared(&pool, tenant, path).await;
+        let ids: Vec<uuid::Uuid> = held.iter().map(|v| v.0).collect();
+        assert_eq!(shared(held), [y, y, y, y]);
+
+        // A write by a pod that predates 056's code goes through the SQL
+        // function alone and announces no id: its version stays legacy.
+        let mut scope = pool.begin_tenant(&t).await.unwrap();
+        sqlx::query("SELECT shared.vault_upsert_secret($1, 'app/old-pod', 'kv_v2', 'o1', 'dek')")
+            .bind(tenant)
+            .execute(scope.conn())
+            .await
+            .unwrap();
+        scope.commit().await.unwrap();
+        assert_eq!(
+            shared(versions_shared(&pool, tenant, "app/old-pod").await),
+            [n]
+        );
+        let sent = |event_type: &'static str, field: &'static str| {
+            sqlx::query_scalar::<_, serde_json::Value>(
+                "SELECT payload->$3 FROM system.replication_events
+                 WHERE event_type = $2 AND payload->>'tenant_id' = $1
+                 ORDER BY txid, seq",
+            )
+            .bind(&tid)
+            .bind(event_type)
+            .bind(field)
+            .fetch_all(pool.inner())
+        };
+        let announced: Vec<serde_json::Value> =
+            ids.iter().map(|id| serde_json::json!(id)).collect();
+        assert_eq!(
+            sent("secret_upsert", "version_id").await.unwrap(),
+            announced
+        );
+
+        // v1 and v2 as rows from before 056: their ids are this region's own.
+        let mut scope = pool.begin_tenant(&t).await.unwrap();
+        sqlx::query("UPDATE shared.secret_versions SET id_shared = NULL WHERE id = ANY($1)")
+            .bind(&ids[..2])
+            .execute(scope.conn())
+            .await
+            .unwrap();
+        scope.commit().await.unwrap();
+
+        // By id, and by its hash where its ciphertext is its own, legacy or
+        // not: v3 is v1's copy, so neither carries one.
+        let c2 = "9c0abe51c6e6655d81de2d044d4fb194931f058c0426c67c7285d8f5657ed64a";
+        let c4 = "0012a3fa000c5dc26ee658c3c58e12cecd58d6455cec3d5621f0c787675b38aa";
+        let named = |v: &[usize]| {
+            serde_json::json!(v
+                .iter()
+                .map(|n| {
+                    let mut r =
+                        serde_json::json!({"id": ids[n - 1], "version": n, "legacy": *n < 3});
+                    match n {
+                        2 => r["sha256"] = serde_json::json!(c2),
+                        4 => r["sha256"] = serde_json::json!(c4),
+                        _ => {}
+                    }
+                    r
+                })
+                .collect::<Vec<_>>())
+        };
+        assert_eq!(backend.soft_delete(&tid, path, &[1]).await.unwrap(), 1);
+        assert_eq!(
+            sent("secret_delete", "version_refs").await.unwrap(),
+            vec![named(&[1])]
+        );
+        // Every version not destroyed, the deleted one included.
+        assert_eq!(backend.destroy(&tid, path, &[]).await.unwrap(), 4);
+        // Destroyed here already, maybe not at peers: named, by id only.
+        assert_eq!(backend.destroy(&tid, path, &[2, 3]).await.unwrap(), 0);
+        let destroyed_two = serde_json::json!([
+            {"id": ids[1], "version": 2, "legacy": true},
+            {"id": ids[2], "version": 3, "legacy": false},
+        ]);
+        assert_eq!(
+            sent("secret_destroy", "version_refs").await.unwrap(),
+            vec![named(&[1, 2, 3, 4]), destroyed_two]
+        );
+        assert_eq!(
+            sent("secret_destroy", "versions").await.unwrap(),
+            vec![serde_json::json!([4, 3, 2, 1]), serde_json::json!([2, 3])]
+        );
+    }
+
+    /// A version the rotation grace sweep destroyed here, which peers never
+    /// heard of, is still named when the user destroys it.
+    #[tokio::test]
+    async fn a_destroy_of_a_version_destroyed_here_still_names_it() {
+        let Some((pool, tenant)) = db_tenant().await else {
+            return;
+        };
+        let backend = PgSecretBackend::new(pool.clone());
+        let tid = tenant.to_string();
+        let path = "app/swept";
+        for ct in ["c1", "c2"] {
+            backend
+                .put(
+                    &tid,
+                    path,
+                    ct.into(),
+                    "dek".into(),
+                    None,
+                    HashMap::new(),
+                    None,
+                )
+                .await
+                .unwrap();
+        }
+        let mut scope = pool.begin_tenant(&TenantId(tenant)).await.unwrap();
+        let swept: uuid::Uuid = sqlx::query_scalar(
+            "UPDATE shared.secret_versions v SET ciphertext = '', dek_id = '', destroyed = true,
+                    status = 'revoked'
+             FROM shared.secrets s WHERE s.id = v.secret_id AND s.tenant_id = $1
+               AND s.path = $2 AND v.version = 1
+             RETURNING v.id",
+        )
+        .bind(tenant)
+        .bind(path)
+        .fetch_one(scope.conn())
+        .await
+        .unwrap();
+        scope.commit().await.unwrap();
+        backend.destroy(&tid, path, &[1]).await.unwrap();
+        let refs: serde_json::Value = sqlx::query_scalar(
+            "SELECT payload->'version_refs' FROM system.replication_events
+             WHERE event_type = 'secret_destroy' AND payload->>'tenant_id' = $1",
+        )
+        .bind(&tid)
+        .fetch_one(pool.inner())
+        .await
+        .unwrap();
+        assert_eq!(
+            refs,
+            serde_json::json!([{"id": swept, "version": 1, "legacy": false}])
+        );
+    }
+
+    /// Deletes and destroys wait for the secret's lock before choosing
+    /// versions, as writes take it: a write that reuses an expired rotation's
+    /// number and a delete naming that number then reach peers in the order
+    /// they took effect here.
+    #[tokio::test]
+    async fn deletes_and_destroys_wait_for_the_secrets_lock() {
+        let Some((pool, tenant)) = db_tenant().await else {
+            return;
+        };
+        let backend = PgSecretBackend::new(pool.clone());
+        let tid = tenant.to_string();
+        backend
+            .put(
+                &tid,
+                "app/locked",
+                "ct".into(),
+                "dek".into(),
+                None,
+                HashMap::new(),
+                None,
+            )
+            .await
+            .unwrap();
+        for destroy in [false, true] {
+            let t = TenantId(tenant);
+            let mut writing = pool.begin_tenant(&t).await.unwrap();
+            secret_store::lock_secret(writing.conn(), &t, "app/locked")
+                .await
+                .unwrap();
+            let (b, tid) = (backend.clone(), tid.clone());
+            let task = tokio::spawn(async move {
+                if destroy {
+                    b.destroy(&tid, "app/locked", &[]).await
+                } else {
+                    b.soft_delete(&tid, "app/locked", &[]).await
+                }
+            });
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            let waited = !task.is_finished();
+            writing.commit().await.unwrap();
+            assert!(
+                waited,
+                "destroy={destroy} did not wait for the secret's lock"
+            );
+            assert_eq!(task.await.unwrap().unwrap(), 1, "destroy={destroy}");
+        }
+    }
+
+    /// A database that cannot be reached is an error, not an empty tenant.
+    #[tokio::test]
+    async fn a_list_that_cannot_reach_the_database_fails() {
+        let dead = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(std::time::Duration::from_millis(200))
+            .connect_lazy("postgres://nobody@127.0.0.1:1/none")
+            .unwrap();
+        let backend = PgSecretBackend::new(DbPool::from_pool(dead));
+        let tenant = uuid::Uuid::now_v7().to_string();
+        let err = backend.list(&tenant, "").await.unwrap_err();
+        assert!(matches!(err, VaultError::Database { .. }), "{err:?}");
+    }
+
+    /// A tenant id that is not a UUID names no tenant here. It is refused (400),
+    /// as by every other method, not answered as a tenant with no secrets.
+    #[tokio::test]
+    async fn a_list_for_a_tenant_id_that_is_not_a_uuid_fails() {
+        let unused = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://nobody@127.0.0.1:1/none")
+            .unwrap();
+        let backend = PgSecretBackend::new(DbPool::from_pool(unused));
+        let err = backend.list("not-a-uuid", "").await.unwrap_err();
+        assert!(matches!(err, VaultError::ValidationError { .. }), "{err:?}");
+    }
+
+    /// A query that fails on a reachable database is an error too. Another
+    /// connection holds `shared.secrets` locked, and this pool waits 50 ms
+    /// for a lock.
+    #[tokio::test]
+    async fn a_list_whose_query_fails_is_an_error() {
+        let Some((pool, tenant)) = db_tenant().await else {
+            return;
+        };
+        let url = std::env::var("DATABASE_URL").unwrap();
+        let impatient = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .after_connect(|conn, _| {
+                Box::pin(async move {
+                    sqlx::query("SET lock_timeout = '50ms'")
+                        .execute(conn)
+                        .await?;
+                    Ok(())
+                })
+            })
+            .connect(&url)
+            .await
+            .unwrap();
+        let backend = PgSecretBackend::new(DbPool::from_pool(impatient));
+
+        let mut locker = pool.inner().begin().await.unwrap();
+        sqlx::query("LOCK TABLE shared.secrets IN ACCESS EXCLUSIVE MODE")
+            .execute(&mut *locker)
+            .await
+            .unwrap();
+        let listed = backend.list(&tenant.to_string(), "").await;
+        locker.rollback().await.unwrap();
+
+        match listed {
+            Err(VaultError::Database { reason }) => {
+                assert!(reason.contains("lock timeout"), "{reason}")
+            }
+            other => panic!("expected a database error, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn list_returns_the_tenants_secrets_under_the_prefix() {
+        let Some((pool, tenant)) = db_tenant().await else {
+            return;
+        };
+        let backend = PgSecretBackend::new(pool);
+        let tid = tenant.to_string();
+        for (path, env) in [("app/b", "PROD"), ("app/a", "TEST"), ("other/c", "INT")] {
+            let meta = HashMap::from([
+                ("environment".to_string(), env.to_string()),
+                ("tags".to_string(), "x,y".to_string()),
+            ]);
+            backend
+                .put(&tid, path, "ct".into(), "dek".into(), None, meta, None)
+                .await
+                .unwrap();
+        }
+        let listed = backend.list(&tid, "app/").await.unwrap();
+        let got: Vec<_> = listed
+            .iter()
+            .map(|s| (s.path.as_str(), s.environment.as_str(), s.tags.clone()))
+            .collect();
+        let tags = vec!["x".to_string(), "y".to_string()];
+        assert_eq!(
+            got,
+            [("app/a", "TEST", tags.clone()), ("app/b", "PROD", tags)]
+        );
+        assert_eq!(backend.list(&tid, "").await.unwrap().len(), 3);
     }
 
     #[test]

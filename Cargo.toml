@@ -23,6 +23,11 @@ members = [
     "wslvault-cli",
 ]
 
+[workspace.package]
+# The aws-* crates (sync-scheduler's default `aws` feature) need 1.94.1.
+# .clippy.toml's msrv must match.
+rust-version = "1.94.1"
+
 [workspace.dependencies]
 tokio = { version = "1.40", features = ["full"] }
 tonic = { version = "0.12", features = ["tls", "transport"] }

@@ -43,7 +43,7 @@ vault_headers=(-H "Authorization: Bearer ${JWT}")
 
 # ── 1. Write a secret (base64-encode the payload) ────────────────────────────
 echo "==> 1. Writing secret to '${SECRET_PATH}'..."
-PAYLOAD=$(echo -n '{"username":"db_admin","password":"hunter2","host":"postgres:5432"}' | base64)
+PAYLOAD=$(echo -n '{"username":"db_admin","password":"hunter2","host":"postgres:5432"}' | base64 | tr -d '\n')
 
 WRITE_RESP=$(curl -s -f -X POST "${VAULT_ADDR}/v1/secret/data/${SECRET_PATH}" \
   -H "Content-Type: application/json" \
@@ -85,7 +85,7 @@ curl -s -f -X POST "${VAULT_ADDR}/v1/secret/delete/${SECRET_PATH}" \
   "${vault_headers[@]}" \
   -d "{\"versions\": [${VERSION}]}"
 echo ""
-echo "    Deleted (soft — data retained for undelete)."
+echo "    Deleted (soft — no longer readable; kept until destroyed)."
 
 echo ""
 echo "Done! All WSLVault operations completed successfully."

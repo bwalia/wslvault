@@ -38,6 +38,8 @@ export {
   VaultConflictError,
   VaultConnectionError,
   VaultError,
+  VaultInvalidPathError,
+  VaultMfaRequiredError,
   VaultNotFoundError,
   VaultPermissionError,
 } from "./errors";
@@ -59,6 +61,7 @@ export type {
   PolicyListResponse,
   PolicyResponse,
   PolicyRule,
+  RotationSchedule,
   SecretData,
   TenantCreateRequest,
   TenantResponse,

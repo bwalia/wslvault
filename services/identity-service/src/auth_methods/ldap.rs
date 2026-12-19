@@ -82,8 +82,9 @@ pub enum LdapError {
     #[error("no tenant could be resolved for the authenticated user")]
     NoTenantResolved,
 
-    #[error("token issuance failed: {0}")]
-    TokenIssuance(String),
+    /// The detail is in the log, not the response.
+    #[error("{0}")]
+    TokenIssuance(crate::signing_keys::IssueError),
 }
 
 impl LdapError {
@@ -94,7 +95,7 @@ impl LdapError {
             LdapError::ConnectionError(_) => StatusCode::BAD_GATEWAY,
             LdapError::SearchError(_) => StatusCode::BAD_GATEWAY,
             LdapError::NoTenantResolved => StatusCode::FORBIDDEN,
-            LdapError::TokenIssuance(_) => StatusCode::INTERNAL_SERVER_ERROR,
+            LdapError::TokenIssuance(e) => e.status(),
         }
     }
 
@@ -105,7 +106,7 @@ impl LdapError {
             LdapError::ConnectionError(_) => "ldap_connection_error",
             LdapError::SearchError(_) => "ldap_search_error",
             LdapError::NoTenantResolved => "no_tenant_resolved",
-            LdapError::TokenIssuance(_) => "token_issuance_failed",
+            LdapError::TokenIssuance(e) => e.code(),
         }
     }
 }
@@ -492,6 +493,7 @@ pub fn sanitise_username(username: &str) -> Result<String, LdapError> {
 pub struct LdapState {
     pub manager: Arc<LdapManager>,
     pub token_manager: TokenManager,
+    pub signing_keys: Option<crate::signing_keys::SigningKeys>,
 }
 
 /// Request body for `POST /v1/auth/ldap/login`.
@@ -527,12 +529,17 @@ pub async fn handle_ldap_login(
     {
         Ok(result) => {
             let subject = result.dn.clone();
-            match state.token_manager.issue_token(
+            match crate::signing_keys::issue(
+                &state.token_manager,
+                state.signing_keys.as_ref(),
                 &subject,
                 &result.tenant_id,
                 result.policies.clone(),
                 LDAP_JWT_TTL_SECONDS,
-            ) {
+                false,
+            )
+            .await
+            {
                 Ok((token, expires_at)) => {
                     let lease_id = crate::lease_client::try_create_token_lease(
                         &result.tenant_id,
@@ -558,10 +565,11 @@ pub async fn handle_ldap_login(
                     )
                         .into_response()
                 }
-                Err(e) => {
-                    let err = LdapError::TokenIssuance(e.to_string());
-                    err.into_response()
+                // Answered like a user no tenant could be resolved for.
+                Err(crate::signing_keys::IssueError::TenantInactive) => {
+                    LdapError::NoTenantResolved.into_response()
                 }
+                Err(e) => LdapError::TokenIssuance(e).into_response(),
             }
         }
         Err(err) => {

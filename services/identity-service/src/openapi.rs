@@ -11,7 +11,7 @@ use crate::api_keys::{
     ApiKeyMetadataResponse,
 };
 use crate::health::HealthResponse;
-use crate::tenant_handlers::{CreateTenantRequest, TenantResponse};
+use crate::tenant_handlers::{CreateTenantRequest, EraseTenantRequest, TenantResponse};
 
 /// Combined OpenAPI 3.x document for all identity-service REST endpoints.
 ///
@@ -29,6 +29,7 @@ use crate::tenant_handlers::{CreateTenantRequest, TenantResponse};
         crate::tenant_handlers::list_tenants,
         crate::tenant_handlers::get_tenant,
         crate::tenant_handlers::delete_tenant,
+        crate::tenant_handlers::erase_tenant,
         // API key management
         crate::api_keys::handle_create_api_key,
         crate::api_keys::handle_list_api_keys,
@@ -40,6 +41,7 @@ use crate::tenant_handlers::{CreateTenantRequest, TenantResponse};
     components(schemas(
         HealthResponse,
         CreateTenantRequest,
+        EraseTenantRequest,
         TenantResponse,
         ApiKeyCreateRequest,
         ApiKeyCreateResponse,

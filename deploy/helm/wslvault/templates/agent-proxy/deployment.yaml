@@ -47,12 +47,7 @@ spec:
           env:
             # Shared token on internal gRPC calls. Optional: while the key is
             # absent the gRPC ports stay unauthenticated (the services log it).
-            - name: VAULT_INTERNAL_TOKEN
-              valueFrom:
-                secretKeyRef:
-                  name: {{ include "wslvault.internalTokenSecretName" . }}
-                  key: {{ include "wslvault.internalTokenSecretKey" . }}
-                  optional: true
+            {{- include "wslvault.internalTokenEnv" . | nindent 12 }}
             - name: VAULT_LISTEN_ADDR
               value: "0.0.0.0:{{ .Values.agentProxy.httpPort }}"
             - name: VAULT_AGENT_PROXY_ROUTES_FILE
@@ -84,6 +79,10 @@ spec:
                   optional: false
             - name: VAULT_JWKS_URL
               value: "http://{{ include "wslvault.componentFullname" (dict "component" "identity-service" "context" $) }}:8082/v1/identity/.well-known/jwks.json"
+            {{- with $.Values.identityService.adminPolicy }}
+            - name: VAULT_ADMIN_POLICY
+              value: {{ . | quote }}
+            {{- end }}
             {{- with .Values.agentProxy.extraEnv }}
             {{- toYaml . | nindent 12 }}
             {{- end }}

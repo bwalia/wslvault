@@ -33,6 +33,11 @@ pub enum VaultError {
     #[error("lease not found: {lease_id}")]
     LeaseNotFound { lease_id: String },
 
+    /// No pending rotation with this id on this secret in this tenant, or it
+    /// expired. Another tenant's rotation reads the same, disclosing nothing.
+    #[error("rotation {rotation_id} not found or expired")]
+    RotationNotFound { rotation_id: String },
+
     // Cryptographic errors
     #[error("encryption failed: {reason}")]
     EncryptionFailed { reason: String },
@@ -49,6 +54,19 @@ pub enum VaultError {
 
     #[error("check-and-set conflict: expected version {expected}, got {actual}")]
     CasConflict { expected: u32, actual: u32 },
+
+    /// A write, rollback or new rotation of a secret while a rotation of it is
+    /// still pending: confirm that one, or wait for it to expire.
+    /// Carries no rotation id: confirm needs only that id and write access.
+    #[error(
+        "conflict: a rotation of secret {path} is pending until {}: \
+         confirm it or wait for it to expire",
+        expires_at.to_rfc3339()
+    )]
+    RotationPending {
+        path: String,
+        expires_at: chrono::DateTime<chrono::Utc>,
+    },
 
     #[error("secret version {version} has been destroyed")]
     VersionDestroyed { version: u32 },
@@ -101,11 +119,13 @@ impl VaultError {
             VaultError::TenantNotFound { .. } => "not_found",
             VaultError::KeyNotFound { .. } => "not_found",
             VaultError::LeaseNotFound { .. } => "not_found",
+            VaultError::RotationNotFound { .. } => "not_found",
             VaultError::EncryptionFailed { .. } => "encryption_failed",
             VaultError::DecryptionFailed => "decryption_failed",
             VaultError::KeyRotationFailed { .. } => "key_rotation_failed",
             VaultError::InvalidPath { .. } => "invalid_path",
             VaultError::CasConflict { .. } => "cas_conflict",
+            VaultError::RotationPending { .. } => "conflict",
             VaultError::VersionDestroyed { .. } => "version_destroyed",
             VaultError::ValidationError { .. } => "validation_error",
             VaultError::InvalidOperation { .. } => "invalid_operation",
@@ -131,14 +151,17 @@ impl VaultError {
             VaultError::SecretNotFound { .. }
             | VaultError::TenantNotFound { .. }
             | VaultError::KeyNotFound { .. }
-            | VaultError::LeaseNotFound { .. } => 404,
-            VaultError::CasConflict { .. } => 409,
+            | VaultError::LeaseNotFound { .. }
+            | VaultError::RotationNotFound { .. } => 404,
+            VaultError::CasConflict { .. } | VaultError::RotationPending { .. } => 409,
             VaultError::VersionDestroyed { .. } => 410,
             VaultError::QuotaExceeded { .. } => 429,
             VaultError::ValidationError { .. }
             | VaultError::InvalidPath { .. }
             | VaultError::InvalidOperation { .. } => 400,
             VaultError::ServiceUnavailable { .. } => 503,
+            // This backend lacks it (the in-memory one); retrying will not help.
+            VaultError::UnsupportedOperation { .. } => 501,
             VaultError::LeaseExpired { .. } => 403,
             _ => 500,
         }

@@ -27,7 +27,7 @@ use wslvault_core::error::VaultError;
 use wslvault_storage::policy_store;
 use wslvault_storage::pool::DbPool;
 
-use crate::model::PolicyDocument;
+use crate::model::{Capability, PolicyDocument, PolicyRule};
 use crate::store::PolicyStoreBackend;
 
 // ---------------------------------------------------------------------------
@@ -77,23 +77,30 @@ fn invalid_tenant(tenant_id: &str) -> VaultError {
     }
 }
 
-/// Decode one stored document. Listing skips a row that fails (logged), so
-/// one damaged policy cannot take down a whole tenant's authorization; a
-/// direct read reports it.
-fn deserialize_document(
-    document: &serde_json::Value,
-    name: &str,
-    tenant_id: &str,
-) -> Result<PolicyDocument, VaultError> {
-    serde_json::from_value::<PolicyDocument>(document.clone()).map_err(|err| {
+/// Decode one stored document. One this binary cannot decode (a capability
+/// added by a newer version during a rolling upgrade or replicated from a
+/// newer region, or a damaged row) becomes a policy of the same name that
+/// denies everything, for every reader.
+///
+/// Dropping it instead (what this did) failed open: a caller holding
+/// `[default, restrict]`, where `restrict` denies `secret/prod/**`, was
+/// evaluated on `default` alone. Holders of the name are denied everything
+/// here until the document decodes; other policies are unaffected.
+fn decode_or_deny_all(document: &serde_json::Value, name: &str, tenant_id: &str) -> PolicyDocument {
+    serde_json::from_value::<PolicyDocument>(document.clone()).unwrap_or_else(|err| {
         error!(
             %tenant_id,
             %name,
             error = %err,
-            "failed to deserialise policy document from database"
+            "stored policy document is unreadable; enforcing it as deny-all"
         );
-        VaultError::Internal {
-            reason: format!("stored policy '{name}' is unreadable: {err}"),
+        PolicyDocument {
+            name: name.to_string(),
+            rules: vec![PolicyRule {
+                paths: vec!["**".into()],
+                capabilities: [Capability::Deny].into(),
+            }],
+            unreadable: true,
         }
     })
 }
@@ -127,10 +134,9 @@ impl PolicyStoreBackend for PgPolicyBackend {
         let Some(tenant_uuid) = parse_tenant_uuid(tenant_id) else {
             return Ok(None);
         };
-        policy_store::get_policy(&self.pool, &tenant_uuid, name)
+        Ok(policy_store::get_policy(&self.pool, &tenant_uuid, name)
             .await?
-            .map(|stored| deserialize_document(&stored.document, name, tenant_id))
-            .transpose()
+            .map(|stored| decode_or_deny_all(&stored.document, name, tenant_id)))
     }
 
     #[instrument(skip(self), fields(tenant_id, name))]
@@ -157,7 +163,7 @@ impl PolicyStoreBackend for PgPolicyBackend {
         Ok(policy_store::get_all_for_tenant(&self.pool, &tenant_uuid)
             .await?
             .iter()
-            .filter_map(|sp| deserialize_document(&sp.document, &sp.name, tenant_id).ok())
+            .map(|sp| decode_or_deny_all(&sp.document, &sp.name, tenant_id))
             .collect())
     }
 
@@ -166,11 +172,10 @@ impl PolicyStoreBackend for PgPolicyBackend {
         Ok(policy_store::get_all_policies(&self.pool)
             .await?
             .iter()
-            .filter_map(|sp| {
+            .map(|sp| {
                 let tenant_id_str = sp.tenant_id.to_string();
-                deserialize_document(&sp.document, &sp.name, &tenant_id_str)
-                    .ok()
-                    .map(|doc| (tenant_id_str, doc))
+                let doc = decode_or_deny_all(&sp.document, &sp.name, &tenant_id_str);
+                (tenant_id_str, doc)
             })
             .collect())
     }
@@ -179,6 +184,41 @@ impl PolicyStoreBackend for PgPolicyBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::evaluator::{evaluate, CompiledPolicies};
+    use crate::model::PolicyDecision;
+
+    /// A `restrict` policy using a capability this binary doesn't know (as a
+    /// newer version or region would write it) must still deny its holders:
+    /// dropping it let `default` alone decide, so the deny failed open.
+    #[test]
+    fn an_undecodable_policy_denies_its_holders_and_nobody_else() {
+        let default = serde_json::json!({
+            "name": "default",
+            "rules": [{ "paths": ["secret/**"], "capabilities": ["read", "write"] }]
+        });
+        let restrict = serde_json::json!({
+            "name": "restrict",
+            "rules": [
+                { "paths": ["secret/prod/**"], "capabilities": ["deny"] },
+                { "paths": ["secret/**"], "capabilities": ["sudo"] }
+            ]
+        });
+        let mut compiled = CompiledPolicies::new();
+        for (name, doc) in [("default", &default), ("restrict", &restrict)] {
+            let doc = decode_or_deny_all(doc, name, "t");
+            compiled.upsert("t".into(), doc.name, doc.rules);
+        }
+        let check = |policies: &[&str], resource: &str| {
+            let policies: Vec<String> = policies.iter().map(|p| p.to_string()).collect();
+            evaluate(&compiled, "t", &policies, "read", resource) == PolicyDecision::Allow
+        };
+
+        assert!(!check(&["default", "restrict"], "secret/prod/db"));
+        assert!(!check(&["default", "restrict"], "secret/dev/db"));
+        assert!(!check(&["restrict"], "secret/dev/db"));
+        // Holders of other policies are unaffected.
+        assert!(check(&["default"], "secret/prod/db"));
+    }
 
     /// Delete on Postgres must report whether it removed anything. It always
     /// answered "not found", so DELETE /v1/policies/:name was a 404 that had
@@ -192,9 +232,9 @@ mod tests {
             url,
             ..Default::default()
         };
-        let Ok(pool) = DbPool::connect(&config).await else {
-            return;
-        };
+        let pool = DbPool::connect(&config)
+            .await
+            .expect("connect to DATABASE_URL");
         let tenant = Uuid::now_v7();
         sqlx::query(
             "INSERT INTO system.tenants (id, slug, display_name, tier, root_key_id)
@@ -211,6 +251,7 @@ mod tests {
         let doc = PolicyDocument {
             name: "reader".into(),
             rules: Vec::new(),
+            unreadable: false,
         };
         store.put_policy(&tid, doc).await.unwrap();
         assert!(store.get_policy(&tid, "reader").await.unwrap().is_some());
@@ -218,5 +259,64 @@ mod tests {
         assert!(store.delete_policy(&tid, "reader").await.unwrap());
         assert!(!store.delete_policy(&tid, "reader").await.unwrap());
         assert!(store.get_policy(&tid, "reader").await.unwrap().is_none());
+    }
+
+    /// Every reader of the store sees an undecodable row as deny-all under its
+    /// own name: the compile loop (`get_all`), listing and a direct read.
+    #[tokio::test]
+    async fn every_reader_sees_an_undecodable_policy_as_deny_all() {
+        let Ok(url) = std::env::var("DATABASE_URL") else {
+            return;
+        };
+        let config = wslvault_core::config::DatabaseConfig {
+            url,
+            ..Default::default()
+        };
+        let pool = DbPool::connect(&config)
+            .await
+            .expect("connect to DATABASE_URL");
+        let tenant = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO system.tenants (id, slug, display_name, tier, root_key_id)
+             VALUES ($1, $2, 'policy test', 'shared', 'test')",
+        )
+        .bind(tenant)
+        .bind(format!("policy-test-{tenant}"))
+        .execute(pool.inner())
+        .await
+        .expect("insert tenant");
+        sqlx::query(
+            "INSERT INTO shared.policies (tenant_id, name, document) VALUES ($1, 'restrict', $2)",
+        )
+        .bind(tenant)
+        .bind(serde_json::json!({
+            "name": "restrict",
+            "rules": [{ "paths": ["secret/**"], "capabilities": ["sudo"] }]
+        }))
+        .execute(pool.inner())
+        .await
+        .expect("insert policy");
+
+        let store = PgPolicyBackend::new(pool);
+        let tid = tenant.to_string();
+        let is_deny_all = |doc: &PolicyDocument| {
+            doc.unreadable
+                && doc.name == "restrict"
+                && doc.rules.len() == 1
+                && doc.rules[0].paths == ["**"]
+                && doc.rules[0].capabilities == [Capability::Deny].into()
+        };
+
+        let all = store.get_all().await.expect("get_all");
+        let mine: Vec<_> = all.iter().filter(|(t, _)| *t == tid).collect();
+        assert_eq!(mine.len(), 1);
+        assert!(is_deny_all(&mine[0].1));
+
+        let listed = store.get_all_for_tenant(&tid).await.expect("list");
+        assert_eq!(listed.len(), 1);
+        assert!(is_deny_all(&listed[0]));
+
+        let read = store.get_policy(&tid, "restrict").await.expect("get");
+        assert!(is_deny_all(&read.expect("policy present")));
     }
 }

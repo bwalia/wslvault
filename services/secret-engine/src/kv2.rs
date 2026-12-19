@@ -63,7 +63,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use tracing::{error, info, instrument};
 
-use crate::grpc::crypto_proto;
+use crate::crypto_proto;
 use crate::http::AppState;
 use crate::path::normalize_and_validate;
 use wslvault_core::auth::Identity;
@@ -256,8 +256,9 @@ async fn audit(
     detail: &str,
     headers: &HeaderMap,
 ) {
+    // Set by `build_router`'s client-address layer, not by the caller.
     let client_ip = headers
-        .get("x-client-ip")
+        .get(wslvault_core::client_ip::CLIENT_IP_HEADER)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
 
@@ -398,7 +399,7 @@ async fn read(
         .into_response()
 }
 
-/// `POST /v1/kv/data/*path` — KV v2 write.
+/// `POST|PUT /v1/kv/data/*path` — KV v2 write.
 #[instrument(skip(state, headers, body), fields(path, tenant_id))]
 async fn write(
     State(state): State<AppState>,
@@ -421,6 +422,15 @@ async fn write(
 
     if body.data.is_empty() {
         return vault_error(StatusCode::BAD_REQUEST, "data must not be empty");
+    }
+
+    // The deleted-tenant guard the native write runs. KV v2 names no
+    // environment, so only that part of the check applies. Before the policy
+    // check, as on the native routes.
+    if let Err((status, Json(refused))) =
+        crate::http::validate_secret_environment(&state, &identity.tenant_id, None).await
+    {
+        return vault_error(status, refused.message);
     }
 
     let resource = format!("secret/data/{}", normalized);
@@ -661,7 +671,12 @@ async fn sys_health() -> Response {
 /// Router for the Vault-compatible surface, merged into the main app router.
 pub fn routes() -> Router<AppState> {
     Router::new()
-        .route("/v1/kv/data/*path", get(read).post(write))
+        // Vault's KV v2 writes with POST or PUT, and the HashiCorp Go client's
+        // `Logical().Write("kv/data/…")` sends PUT. That alone does not make
+        // `vault kv put` or ESO's PushSecret work: the CLI probes
+        // `sys/internal/ui/mounts/kv` and, on 404, falls back to KV v1 paths;
+        // PushSecret writes `kv/metadata/…` first. Neither is served.
+        .route("/v1/kv/data/*path", get(read).post(write).put(write))
         .route("/v1/auth/token/lookup-self", get(lookup_self))
         // Vault accepts POST and PUT here; the HashiCorp Go client — and so
         // the External Secrets Operator — sends PUT (`RevokeSelfWithContext`).

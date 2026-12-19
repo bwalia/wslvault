@@ -7,16 +7,21 @@ use serde::{Deserialize, Serialize};
 // Key type
 // ---------------------------------------------------------------------------
 
-/// Supported asymmetric key types for CA and leaf certificate generation.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// Asymmetric key types a role or CA may name.
+///
+/// Only `EcdsaP256` can be generated: rcgen is built with ring, which signs
+/// with RSA keys but cannot generate them. The RSA variants are refused when
+/// a CA or role is created, and exist so that roles stored before that rule
+/// still load (`pki.pki_roles.key_type` allows them). Such a role cannot
+/// issue, and signs only RSA CSRs of at least its size.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum KeyType {
-    /// ECDSA with NIST P-256 curve (default; compact and fast).
-    #[default]
+    /// ECDSA with NIST P-256 curve.
     EcdsaP256,
     /// RSA with 2048-bit modulus.
     Rsa2048,
-    /// RSA with 4096-bit modulus (stronger but slower signing/verification).
+    /// RSA with 4096-bit modulus.
     Rsa4096,
 }
 
@@ -48,7 +53,14 @@ impl std::str::FromStr for KeyType {
 // Key usage flags
 // ---------------------------------------------------------------------------
 
-/// X.509 extended key usage values that may be included in a role or certificate.
+/// The usages a role gives its certificates: extended key usages (the
+/// first six) and key usages (the last two), in one list. A role that holds
+/// only key usages gives its certificates no extendedKeyUsage, which leaves
+/// them good for any purpose.
+///
+/// Versions before `DigitalSignature` and `KeyEncipherment` existed read a
+/// stored list holding either as empty: unrestricted. So the defaults hold
+/// extended key usages only.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum KeyUsage {
@@ -58,6 +70,15 @@ pub enum KeyUsage {
     EmailProtection,
     TimeStamping,
     OcspSigning,
+    DigitalSignature,
+    KeyEncipherment,
+}
+
+impl KeyUsage {
+    /// What a role created without `key_usages` gets: the extended key
+    /// usages of Vault's defaults. Without any, a certificate would be good
+    /// for every usage.
+    pub const DEFAULTS: [KeyUsage; 2] = [KeyUsage::ServerAuth, KeyUsage::ClientAuth];
 }
 
 // ---------------------------------------------------------------------------

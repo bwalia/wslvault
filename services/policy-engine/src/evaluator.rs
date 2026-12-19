@@ -7,6 +7,7 @@
 //!      matches path patterns, and applies the deny-wins rule.
 
 use std::collections::HashMap;
+use std::time::Instant;
 
 use tracing::{debug, trace};
 
@@ -27,14 +28,26 @@ use crate::model::{Capability, PolicyDecision, PolicyRule};
 pub struct CompiledPolicies {
     /// Map from (tenant_id, policy name) to its compiled rule list.
     pub policies: HashMap<(String, String), Vec<PolicyRule>>,
+    /// Until when this snapshot may be served. `None` until a read of the
+    /// store has succeeded. A replica that cannot reach the store must stop
+    /// answering: a policy deleted through another replica would otherwise
+    /// keep granting here for as long as the outage lasts.
+    pub fresh_until: Option<Instant>,
 }
 
 impl CompiledPolicies {
     /// Create a new, empty compiled policy set.
     pub fn new() -> Self {
-        Self {
-            policies: HashMap::new(),
-        }
+        Self::default()
+    }
+
+    /// Whether this snapshot may still be served.
+    pub fn is_fresh(&self) -> bool {
+        self.is_fresh_at(Instant::now())
+    }
+
+    fn is_fresh_at(&self, now: Instant) -> bool {
+        self.fresh_until.is_some_and(|until| now < until)
     }
 
     /// Insert or replace a single policy within a tenant.
@@ -284,6 +297,7 @@ mod tests {
 
     use super::*;
     use crate::model::{Capability, PolicyRule};
+    use std::time::Duration;
 
     /// Tenant every helper-built policy belongs to, unless stated otherwise.
     const T: &str = "tenant-a";
@@ -480,5 +494,200 @@ mod tests {
             ),
             PolicyDecision::Deny { .. }
         ));
+    }
+
+    /// A snapshot nobody compiled from the store is never servable, and one
+    /// that was stops being servable once its age passes the bound.
+    #[test]
+    fn a_snapshot_is_servable_only_until_it_goes_stale() {
+        let now = Instant::now();
+        assert!(!CompiledPolicies::new().is_fresh_at(now));
+
+        let snapshot = CompiledPolicies {
+            fresh_until: Some(now + Duration::from_secs(30)),
+            ..CompiledPolicies::new()
+        };
+        assert!(snapshot.is_fresh_at(now));
+        assert!(snapshot.is_fresh_at(now + Duration::from_secs(29)));
+        assert!(!snapshot.is_fresh_at(now + Duration::from_secs(30)));
+    }
+
+    // --- the actions the services ask for ---
+
+    /// The source of every service, by its path under `services/`:
+    /// `*/src/**/*.rs`.
+    fn service_sources() -> Vec<(std::path::PathBuf, String)> {
+        fn walk(dir: &std::path::Path, out: &mut Vec<(std::path::PathBuf, String)>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    walk(&path, out);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    let source = std::fs::read_to_string(&path).unwrap();
+                    out.push((path, source));
+                }
+            }
+        }
+        let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let services = manifest.parent().unwrap();
+        let mut sources = Vec::new();
+        for service in std::fs::read_dir(services).unwrap() {
+            let src = service.unwrap().path().join("src");
+            if src.is_dir() {
+                walk(&src, &mut sources);
+            }
+        }
+        for (path, _) in &mut sources {
+            *path = path.strip_prefix(services).unwrap().to_path_buf();
+        }
+        sources
+    }
+
+    /// `source` without its test modules: each `#[cfg(test)]` whose item,
+    /// past comments and attributes, is a `mod` with a body, through the brace
+    /// that closes it. A test module can sit anywhere, so nothing after it is
+    /// dropped. The closing brace is found where rustfmt (checked by CI) puts
+    /// it, alone on a line at the attribute's indentation: braces in strings
+    /// (`b"not json {{{"`) would throw a count off. A string can only fake that
+    /// line before the real one, which keeps more of the module in, never
+    /// less of the code after it.
+    fn without_tests(source: &str) -> String {
+        const CFG_TEST: &str = "#[cfg(test)]";
+        let mut kept = String::new();
+        let mut rest = source;
+        while let Some(at) = rest.find(CFG_TEST) {
+            let indent = &rest[rest[..at].rfind('\n').map_or(0, |i| i + 1)..at];
+            let closing_line = format!("{indent}}}");
+            kept.push_str(&rest[..at]);
+            let after = &rest[at + CFG_TEST.len()..];
+            let mut lines = after.split_inclusive('\n');
+            let mut end = 0;
+            let item = lines
+                .by_ref()
+                .inspect(|l| end += l.len())
+                .map(str::trim)
+                .find(|l| !l.is_empty() && !l.starts_with("//") && !l.starts_with("#["))
+                .unwrap_or_default();
+            if !(item.starts_with("mod ") || item.contains(" mod ")) || !item.contains('{') {
+                kept.push_str(CFG_TEST);
+                rest = after;
+                continue;
+            }
+            // Unless it closes on its own line (`mod probe {}`).
+            if !item.ends_with('}') {
+                lines
+                    .inspect(|l| end += l.len())
+                    .find(|l| l.trim_end() == closing_line)
+                    .expect("the line that closes a test module");
+            }
+            rest = &after[end..];
+        }
+        kept.push_str(rest);
+        kept
+    }
+
+    /// The action each `authorize(` call in `source` passes as a literal: the
+    /// call's first string argument that is not a path. A call that passes it
+    /// in a variable is skipped.
+    fn actions_asked_in(source: &str) -> Vec<&str> {
+        source
+            .split("authorize(")
+            .skip(1)
+            .filter_map(|call| {
+                let mut depth = 0;
+                let args_end = call.find(|c: char| {
+                    match c {
+                        '(' => depth += 1,
+                        ')' if depth == 0 => return true,
+                        ')' => depth -= 1,
+                        _ => {}
+                    }
+                    false
+                })?;
+                call[..args_end]
+                    .split('"')
+                    .skip(1)
+                    .step_by(2)
+                    .find(|literal| !literal.contains('/'))
+            })
+            .collect()
+    }
+
+    /// An action this engine does not know is refused whatever the caller's
+    /// policies, so a route asking for one is refused for everyone. Secret
+    /// rollback asked for `rollback`, and was.
+    #[test]
+    fn every_action_the_services_ask_for_is_known() {
+        let mut callers = Vec::new();
+        for (file, source) in service_sources() {
+            let code = without_tests(&source);
+            let actions = actions_asked_in(&code);
+            for action in &actions {
+                assert!(
+                    Capability::from_action(action).is_some(),
+                    "{} asks for {action:?}, which no policy can grant",
+                    file.display()
+                );
+            }
+            if !actions.is_empty() {
+                callers.push(file);
+            }
+        }
+        // A scan that misses a caller's calls checks nothing of them.
+        for known in [
+            "pki-engine/src/http.rs",
+            "secret-engine/src/http.rs",
+            "secret-engine/src/kv2.rs",
+            "transit-engine/src/http.rs",
+        ] {
+            assert!(
+                callers
+                    .iter()
+                    .any(|c| c.as_path() == std::path::Path::new(known)),
+                "no authorize call found in {known}: {callers:?}"
+            );
+        }
+    }
+
+    /// A rollback makes an old value of the secret current again: it needs
+    /// read and write on the secret's data, and either alone is refused.
+    /// secret-engine's test pins the resource it names.
+    #[test]
+    fn a_rollback_needs_read_and_write_on_the_secret() {
+        let source = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../secret-engine/src/http.rs"),
+        )
+        .unwrap();
+        let handler = &source[source.find("fn rollback_secret(").expect("the handler")..];
+        let handler = &handler[..handler.find("\n}\n").expect("its end")];
+        let actions = actions_asked_in(handler);
+        let compiled = make_compiled(vec![
+            (
+                "reader-writer",
+                vec![rule(
+                    &["secret/data/**"],
+                    &[Capability::Read, Capability::Write],
+                )],
+            ),
+            (
+                "writer",
+                vec![rule(&["secret/data/**"], &[Capability::Write])],
+            ),
+            (
+                "reader",
+                vec![rule(&["secret/data/**"], &[Capability::Read])],
+            ),
+        ]);
+        let allowed = |policy: &str| {
+            let policies = [policy.to_string()];
+            actions.iter().all(|action| {
+                evaluate(&compiled, T, &policies, action, "secret/data/app/db")
+                    == PolicyDecision::Allow
+            })
+        };
+        assert!(!actions.is_empty());
+        assert!(allowed("reader-writer"), "{actions:?}");
+        assert!(!allowed("writer"), "{actions:?}");
+        assert!(!allowed("reader"), "{actions:?}");
     }
 }

@@ -20,6 +20,32 @@ impl std::fmt::Debug for DbPool {
     }
 }
 
+/// Options for every service pool. Each new connection sets `app.region_id`
+/// from `REGION_ID`, the region the replication triggers stamp on the events
+/// they emit (`system.current_region_id()`), which otherwise read 'unknown'.
+/// Unset or empty, nothing is set. The value is a bind parameter, never SQL.
+pub fn options() -> PgPoolOptions {
+    options_for(std::env::var("REGION_ID").ok())
+}
+
+/// [`options`] for a given region. An empty one is unset: the triggers'
+/// COALESCE replaces only NULL, so '' would be stamped as the region.
+fn options_for(region: Option<String>) -> PgPoolOptions {
+    let region = region.filter(|r| !r.is_empty());
+    PgPoolOptions::new().after_connect(move |conn, _meta| {
+        let region = region.clone();
+        Box::pin(async move {
+            if let Some(region) = region {
+                sqlx::query("SELECT set_config('app.region_id', $1, false)")
+                    .bind(region)
+                    .execute(conn)
+                    .await?;
+            }
+            Ok(())
+        })
+    })
+}
+
 impl DbPool {
     /// Create a new connection pool from the given database configuration.
     pub async fn connect(config: &DatabaseConfig) -> Result<Self, VaultError> {
@@ -30,7 +56,7 @@ impl DbPool {
             });
         }
 
-        let pool = PgPoolOptions::new()
+        let pool = options()
             .max_connections(config.max_connections)
             .min_connections(config.min_connections)
             .acquire_timeout(std::time::Duration::from_secs(config.acquire_timeout_secs))
@@ -73,5 +99,40 @@ impl DbPool {
                 reason: e.to_string(),
             })?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The region a pooled connection stamps on trigger events. `None` when
+    /// no database is configured.
+    async fn stamped(region: Option<&str>) -> Option<String> {
+        let url = std::env::var("DATABASE_URL").ok()?;
+        let pool = options_for(region.map(str::to_string))
+            .max_connections(1)
+            .connect(&url)
+            .await
+            .expect("connect to DATABASE_URL");
+        Some(
+            sqlx::query_scalar("SELECT system.current_region_id()")
+                .fetch_one(&pool)
+                .await
+                .unwrap(),
+        )
+    }
+
+    /// A pooled connection carries the region verbatim (it is bound, never
+    /// SQL), and nothing when it is unset or empty.
+    #[tokio::test]
+    async fn a_pooled_connection_carries_the_region() {
+        let odd = "eu-west-2'; SELECT 1; --";
+        let Some(set) = stamped(Some(odd)).await else {
+            return;
+        };
+        assert_eq!(set, odd);
+        assert_eq!(stamped(None).await.unwrap(), "unknown");
+        assert_eq!(stamped(Some("")).await.unwrap(), "unknown");
     }
 }

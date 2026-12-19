@@ -8,6 +8,7 @@
 //! | Method   | Path                       | Description                         |
 //! |----------|----------------------------|-------------------------------------|
 //! | GET      | /health                    | Liveness probe                      |
+//! | GET      | /ready                     | Readiness: 503 while snapshot stale |
 //! | GET      | /v1/policies               | List all policies for a tenant      |
 //! | POST     | /v1/policies               | Create / replace a policy           |
 //! | GET      | /v1/policies/:name         | Get a single policy by name         |
@@ -53,6 +54,8 @@ use crate::store::PolicyStoreBackend;
 pub struct AppState {
     pub store: Arc<dyn PolicyStoreBackend>,
     pub compiled: Arc<tokio::sync::RwLock<CompiledPolicies>>,
+    /// False once the compile task has ended; liveness then fails.
+    pub compiler_alive: Arc<std::sync::atomic::AtomicBool>,
 }
 
 // ---------------------------------------------------------------------------
@@ -69,6 +72,11 @@ pub struct PolicyRuleDto {
 pub struct PolicyDocumentDto {
     pub name: String,
     pub rules: Vec<PolicyRuleDto>,
+    /// Set on reads when the stored document can't be decoded and `rules` is
+    /// the deny-all enforced in its place, not what is stored. Never read
+    /// from a request.
+    #[serde(skip_deserializing, skip_serializing_if = "std::ops::Not::not")]
+    pub unreadable: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -102,6 +110,7 @@ pub struct ErrorResponse {
 
 fn doc_to_dto(doc: PolicyDocument) -> PolicyDocumentDto {
     PolicyDocumentDto {
+        unreadable: doc.unreadable,
         name: doc.name,
         rules: doc
             .rules
@@ -156,6 +165,7 @@ fn dto_to_doc(dto: PolicyDocumentDto) -> Result<PolicyDocument, String> {
     Ok(PolicyDocument {
         name: dto.name,
         rules,
+        unreadable: false,
     })
 }
 
@@ -175,6 +185,20 @@ async fn caller_tenant(headers: &HeaderMap) -> Result<String, axum::response::Re
             )
                 .into_response()
         })
+}
+
+/// Refuse a request with no valid caller before any extractor reads its body.
+/// Every policy route needs one. A token whose key is not yet known waits for
+/// the key set, and must wait holding only its headers, not a parsed body (a
+/// 2 MiB policy document parses to about 24 MiB).
+async fn require_caller(
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    match caller_tenant(request.headers()).await {
+        Ok(_) => next.run(request).await,
+        Err(refused) => refused,
+    }
 }
 
 /// Policy names that make a caller an administrator of its **own** tenant.
@@ -233,22 +257,67 @@ async fn admin_caller_tenant(headers: &HeaderMap) -> Result<String, axum::respon
 // Handlers
 // ---------------------------------------------------------------------------
 
-async fn health_handler() -> impl IntoResponse {
-    (
-        StatusCode::OK,
-        Json(serde_json::json!({ "status": "ok", "service": "policy-engine" })),
-    )
+/// Liveness: 503 once the compile task has ended, so the pod is restarted
+/// rather than serve a snapshot nothing refreshes. A stale snapshot alone (the
+/// database unreachable) is not a liveness failure: that is `/ready`'s, and a
+/// shared database outage must not restart every pod.
+async fn health_handler(State(state): State<AppState>) -> impl IntoResponse {
+    if state
+        .compiler_alive
+        .load(std::sync::atomic::Ordering::SeqCst)
+    {
+        (
+            StatusCode::OK,
+            Json(serde_json::json!({ "status": "ok", "service": "policy-engine" })),
+        )
+    } else {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({ "status": "compiler stopped", "service": "policy-engine" })),
+        )
+    }
 }
 
-/// A store failure as a response. A missing policy is `Ok(None)`, so an error
-/// means the store could not answer, which is not the caller's fault.
-fn store_unavailable(err: wslvault_core::error::VaultError) -> axum::response::Response {
+/// Readiness: 503 while the policy snapshot is stale (the store has not been
+/// read successfully for a while) or was never compiled. Liveness stays on
+/// `/health`, so a database outage takes pods out of the Service without
+/// restarting them.
+async fn ready_handler(State(state): State<AppState>) -> impl IntoResponse {
+    if state.compiled.read().await.is_fresh() {
+        (
+            StatusCode::OK,
+            Json(serde_json::json!({ "status": "ready" })),
+        )
+    } else {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({ "status": "stale" })),
+        )
+    }
+}
+
+/// A store failure as a response. A missing policy is `Ok(None)`. 503 (retry)
+/// only for an outage; anything else is a bug or bad data a retry cannot fix,
+/// so 500.
+fn store_error(err: wslvault_core::error::VaultError) -> axum::response::Response {
+    use wslvault_core::error::VaultError;
+    let (status, message) = match &err {
+        VaultError::ValidationError { field, reason } => {
+            (StatusCode::BAD_REQUEST, format!("{field}: {reason}"))
+        }
+        VaultError::Database { .. }
+        | VaultError::Storage { .. }
+        | VaultError::ServiceUnavailable { .. } => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "policy store unavailable".into(),
+        ),
+        _ => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "policy store error".into(),
+        ),
+    };
     tracing::error!(error = %err, "policy store error");
-    (
-        StatusCode::SERVICE_UNAVAILABLE,
-        Json(serde_json::json!({ "message": "policy store unavailable" })),
-    )
-        .into_response()
+    (status, Json(serde_json::json!({ "message": message }))).into_response()
 }
 
 /// GET /v1/policies
@@ -259,7 +328,7 @@ async fn list_policies(State(state): State<AppState>, headers: HeaderMap) -> imp
     };
     let docs = match state.store.get_all_for_tenant(&tid).await {
         Ok(d) => d,
-        Err(e) => return store_unavailable(e),
+        Err(e) => return store_error(e),
     };
     let dtos: Vec<_> = docs.into_iter().map(doc_to_dto).collect();
     (StatusCode::OK, Json(dtos)).into_response()
@@ -286,7 +355,7 @@ async fn create_policy(
         }
     };
     if let Err(e) = state.store.put_policy(&tid, doc.clone()).await {
-        return store_unavailable(e);
+        return store_error(e);
     }
     {
         let mut guard = state.compiled.write().await;
@@ -307,7 +376,7 @@ async fn get_policy(
     };
     match state.store.get_policy(&tid, &name).await {
         Ok(Some(doc)) => (StatusCode::OK, Json(doc_to_dto(doc))).into_response(),
-        Err(e) => store_unavailable(e),
+        Err(e) => store_error(e),
         Ok(None) => (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({ "message": "policy not found" })),
@@ -339,7 +408,7 @@ async fn upsert_policy(
         }
     };
     if let Err(e) = state.store.put_policy(&tid, doc.clone()).await {
-        return store_unavailable(e);
+        return store_error(e);
     }
     {
         let mut guard = state.compiled.write().await;
@@ -359,7 +428,7 @@ async fn delete_policy(
         Err(r) => return r,
     };
     match state.store.delete_policy(&tid, &name).await {
-        Err(e) => store_unavailable(e),
+        Err(e) => store_error(e),
         Ok(true) => {
             // Drop it from the live snapshot too. Without this the deleted
             // policy keeps granting access until the next background
@@ -388,6 +457,14 @@ async fn authorize(
     };
 
     let compiled = state.compiled.read().await;
+    if !compiled.is_fresh() {
+        tracing::warn!("policy snapshot is stale; refusing to authorize");
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({ "message": "policy snapshot is stale" })),
+        )
+            .into_response();
+    }
     let action = body.action.clone();
     let resource = body.resource.clone();
 
@@ -454,6 +531,7 @@ pub fn api_router(state: AppState) -> Router {
             get(get_policy).put(upsert_policy).delete(delete_policy),
         )
         .route("/v1/policies/authorize", post(authorize))
+        .layer(axum::middleware::from_fn(require_caller))
         .layer(axum::middleware::from_fn_with_state(
             GatewayAuth::from_env(),
             require_gateway_auth,
@@ -461,6 +539,7 @@ pub fn api_router(state: AppState) -> Router {
 
     Router::new()
         .route("/health", get(health_handler))
+        .route("/ready", get(ready_handler))
         .merge(policy_routes)
         .layer(cors)
         .with_state(state)
@@ -514,6 +593,7 @@ mod tests {
         AppState {
             store: Arc::new(PolicyStore::new()),
             compiled: Arc::new(tokio::sync::RwLock::new(CompiledPolicies::new())),
+            compiler_alive: Arc::new(std::sync::atomic::AtomicBool::new(true)),
         }
     }
 
@@ -541,6 +621,25 @@ mod tests {
             .await
             .expect("route")
             .status()
+    }
+
+    /// The caller is checked before the body is read: no credential and a
+    /// body that doesn't parse is a 401 in this service's shape, not the
+    /// extractor's 400.
+    #[tokio::test]
+    async fn a_request_without_a_caller_is_refused_before_its_body_is_read() {
+        env();
+        let req = Request::post("/v1/policies")
+            .header("content-type", "application/json")
+            .body(Body::from("{"))
+            .unwrap();
+        let res = api_router(state()).oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+        let body = axum::body::to_bytes(res.into_body(), 1 << 16)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(body["message"].is_string(), "{body}");
     }
 
     fn everything(name: &str) -> serde_json::Value {
@@ -672,8 +771,11 @@ mod tests {
         );
     }
 
+    /// The platform-administrator policy is honoured only from a per-tenant
+    /// key. Under the shared secret every service holds, it is a forgery; that
+    /// a genuine holder passes is pinned by `is_platform_admin`'s tests.
     #[tokio::test]
-    async fn a_platform_admin_manages_policies() {
+    async fn a_shared_secret_platform_admin_claim_is_refused() {
         let s = state();
         let platform = token(&[wslvault_core::auth::DEFAULT_ADMIN_POLICY], false);
         assert_eq!(
@@ -685,7 +787,7 @@ mod tests {
                 Some(everything("ops"))
             )
             .await,
-            StatusCode::CREATED
+            StatusCode::UNAUTHORIZED
         );
     }
 
@@ -738,6 +840,119 @@ mod tests {
         assert_eq!(
             call(&s, "GET", "/v1/policies", None, None).await,
             StatusCode::UNAUTHORIZED
+        );
+    }
+
+    // --- an unreadable policy ---------------------------------------------
+
+    /// A read of an undecodable policy carries `unreadable: true`, so an
+    /// admin can tell the enforced deny-all from a stored document; others
+    /// carry no such key, and a request can't set it.
+    #[test]
+    fn an_unreadable_policy_is_marked_on_reads_only() {
+        let doc = |unreadable| PolicyDocument {
+            name: "restrict".into(),
+            rules: vec![],
+            unreadable,
+        };
+        let shown = serde_json::to_value(doc_to_dto(doc(true))).unwrap();
+        assert_eq!(shown["unreadable"], true);
+        let shown = serde_json::to_value(doc_to_dto(doc(false))).unwrap();
+        assert!(shown.get("unreadable").is_none());
+
+        let sent: PolicyDocumentDto = serde_json::from_value(serde_json::json!({
+            "name": "restrict", "rules": [], "unreadable": true
+        }))
+        .unwrap();
+        assert!(!sent.unreadable);
+        assert!(!dto_to_doc(sent).unwrap().unreadable);
+    }
+
+    /// Liveness fails once the compile task has ended, and only then.
+    #[tokio::test]
+    async fn liveness_fails_once_the_compile_task_ends() {
+        let state = state();
+        assert_eq!(
+            call(&state, "GET", "/health", None, None).await,
+            StatusCode::OK
+        );
+        state
+            .compiler_alive
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            call(&state, "GET", "/health", None, None).await,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+    }
+
+    // --- a stale snapshot -------------------------------------------------
+
+    /// A snapshot that was never compiled, or whose store has been unreadable
+    /// for too long, is not served: authorize answers 503 (every caller fails
+    /// closed on it) and readiness takes the pod out of the Service.
+    #[tokio::test]
+    async fn a_stale_snapshot_is_not_served() {
+        let state = state();
+        let member = token(&["default"], false);
+        let ask = serde_json::json!({
+            "principal_id": "someone",
+            "policies": ["default"],
+            "action": "read",
+            "resource": "secret/a"
+        });
+        let authorize = || {
+            call(
+                &state,
+                "POST",
+                "/v1/policies/authorize",
+                Some(&member),
+                Some(ask.clone()),
+            )
+        };
+
+        assert_eq!(authorize().await, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            call(&state, "GET", "/ready", None, None).await,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(
+            call(&state, "GET", "/health", None, None).await,
+            StatusCode::OK
+        );
+
+        state.compiled.write().await.fresh_until =
+            Some(std::time::Instant::now() + std::time::Duration::from_secs(60));
+        assert_eq!(authorize().await, StatusCode::OK);
+        assert_eq!(
+            call(&state, "GET", "/ready", None, None).await,
+            StatusCode::OK
+        );
+    }
+
+    /// Only an outage is 503: clients retry that, never a permanent error.
+    #[test]
+    fn only_an_outage_is_503() {
+        use wslvault_core::error::VaultError;
+        let r = || "x".to_string();
+        let status = |e| store_error(e).status();
+        for outage in [
+            VaultError::Database { reason: r() },
+            VaultError::Storage { reason: r() },
+            VaultError::ServiceUnavailable { service: r() },
+        ] {
+            let shown = outage.to_string();
+            assert_eq!(status(outage), StatusCode::SERVICE_UNAVAILABLE, "{shown}");
+        }
+        assert_eq!(
+            status(VaultError::Internal { reason: r() }),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+        assert_eq!(
+            status(VaultError::ValidationError {
+                field: r(),
+                reason: r()
+            }),
+            StatusCode::BAD_REQUEST
         );
     }
 }

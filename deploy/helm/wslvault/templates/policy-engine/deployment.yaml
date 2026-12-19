@@ -45,6 +45,7 @@ spec:
       {{- end }}
       serviceAccountName: {{ include "wslvault.serviceAccountName" . }}
       {{- include "wslvault.podSecurityContext" . | nindent 6 }}
+      {{- include "wslvault.waitForMigrations" . | nindent 6 }}
       containers:
         - name: policy-engine
           image: {{ include "wslvault.image" (dict "image" .Values.policyEngine.image "context" $) }}
@@ -60,12 +61,7 @@ spec:
           env:
             # Shared token on internal gRPC calls. Optional: while the key is
             # absent the gRPC ports stay unauthenticated (the services log it).
-            - name: VAULT_INTERNAL_TOKEN
-              valueFrom:
-                secretKeyRef:
-                  name: {{ include "wslvault.internalTokenSecretName" . }}
-                  key: {{ include "wslvault.internalTokenSecretKey" . }}
-                  optional: true
+            {{- include "wslvault.internalTokenEnv" . | nindent 12 }}
             - name: HTTP_PORT
               value: {{ .Values.policyEngine.httpPort | quote }}
             - name: GRPC_PORT
@@ -81,6 +77,14 @@ spec:
             # the whole point of moving off the shared HS256 secret.
             - name: VAULT_JWKS_URL
               value: "http://{{ include "wslvault.componentFullname" (dict "component" "identity-service" "context" $) }}:8082/v1/identity/.well-known/jwks.json"
+            {{- with $.Values.identityService.adminPolicy }}
+            - name: VAULT_ADMIN_POLICY
+              value: {{ . | quote }}
+            {{- end }}
+            # Origin region of the replication events this service's writes
+            # emit (database triggers read it); unset, they say 'unknown'.
+            - name: REGION_ID
+              value: {{ include "wslvault.regionId" $ | quote }}
             - name: DATABASE_URL
               value: {{ printf "postgresql://%s:$(DB_PASSWORD)@%s:%s/%s"
                           (include "wslvault.dbAppUser" .)
@@ -97,9 +101,12 @@ spec:
             initialDelaySeconds: 10
             periodSeconds: 15
             failureThreshold: 3
+          # Not ready while the policy snapshot is stale (store unreadable for
+          # 6 compile intervals) or never compiled. Liveness stays on /health
+          # so a database outage does not restart the pods.
           readinessProbe:
             httpGet:
-              path: /health
+              path: /ready
               port: http
             initialDelaySeconds: 5
             periodSeconds: 10

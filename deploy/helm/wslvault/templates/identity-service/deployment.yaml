@@ -44,6 +44,7 @@ spec:
       {{- end }}
       serviceAccountName: {{ include "wslvault.serviceAccountName" . }}
       {{- include "wslvault.podSecurityContext" . | nindent 6 }}
+      {{- include "wslvault.waitForMigrations" . | nindent 6 }}
       containers:
         - name: identity-service
           image: {{ include "wslvault.image" (dict "image" .Values.identityService.image "context" $) }}
@@ -59,12 +60,7 @@ spec:
           env:
             # Shared token on internal gRPC calls. Optional: while the key is
             # absent the gRPC ports stay unauthenticated (the services log it).
-            - name: VAULT_INTERNAL_TOKEN
-              valueFrom:
-                secretKeyRef:
-                  name: {{ include "wslvault.internalTokenSecretName" . }}
-                  key: {{ include "wslvault.internalTokenSecretKey" . }}
-                  optional: true
+            {{- include "wslvault.internalTokenEnv" . | nindent 12 }}
             # Its own JWKS. `GET /v1/tenants/:id` lets a member read the tenant
             # it belongs to, which means resolving the caller's Ed25519 token
             # through the shared verifier rather than the admin gate — and that
@@ -72,6 +68,14 @@ spec:
             # Self-referential, but the keys it needs are the ones it publishes.
             - name: VAULT_JWKS_URL
               value: "http://127.0.0.1:{{ .Values.identityService.httpPort }}/v1/identity/.well-known/jwks.json"
+            {{- with $.Values.identityService.adminPolicy }}
+            - name: VAULT_ADMIN_POLICY
+              value: {{ . | quote }}
+            {{- end }}
+            # Origin region of the replication events this service's writes
+            # emit (database triggers read it); unset, they say 'unknown'.
+            - name: REGION_ID
+              value: {{ include "wslvault.regionId" $ | quote }}
             - name: VAULT_HTTP_ADDR
               value: {{ printf "0.0.0.0:%v" .Values.identityService.httpPort | quote }}
             - name: VAULT_LISTEN_ADDR
@@ -92,6 +96,11 @@ spec:
             # sits under the root KEK and therefore under the seal.
             - name: CRYPTO_SERVICE_ENDPOINT
               value: "http://{{ include "wslvault.componentFullname" (dict "component" "crypto-service" "context" $) }}:50051"
+            # A tenant erasure commits only once audit-service stores its record.
+            - name: AUDIT_SERVICE_ENDPOINT
+              value: {{ printf "http://%s:%s"
+                          (include "wslvault.componentFullname" (dict "component" "audit-service" "context" $))
+                          (.Values.auditService.grpcPort | toString) }}
             # Legacy shared secret. Only used for tokens issued before
             # per-tenant signing keys existed; remove once those have expired.
             - name: VAULT_JWT_SECRET
@@ -114,11 +123,6 @@ spec:
                   name: {{ include "wslvault.adminTokenSecretName" . }}
                   key: {{ include "wslvault.adminTokenSecretKey" . }}
                   optional: true
-            {{- with .Values.identityService.adminPolicy }}
-            # Policy a JWT must carry to manage API keys (default: "admin").
-            - name: VAULT_ADMIN_POLICY
-              value: {{ . | quote }}
-            {{- end }}
             {{- with .Values.identityService.publicUrl }}
             # Base address invitation links point at. Must be what a recipient
             # can actually open — the service cannot infer it, and a wrong value

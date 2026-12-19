@@ -56,7 +56,10 @@ export function ConfirmModal({
     setTyped('')
   }
 
+  // Not while the action runs, as Cancel is disabled then: an error it ends
+  // with renders only in here, and would be lost with the modal.
   const handleClose = () => {
+    if (loading) return
     setTyped('')
     onClose()
   }

@@ -32,10 +32,13 @@ WHY A PLAIN RESOURCE AND NOT A HELM HOOK
   A pre-install hook would deadlock on a fresh install (Postgres does not exist
   yet), and a post-install hook maps to Argo CD PostSync, which never fires
   while the services are crash-looping on the missing schema. As an ordinary
-  resource the Job is created in the same sync as Postgres, waits for it, and
-  the services back off until it lands. The name carries a content hash so the
-  Job is immutable and re-runs precisely when the SQL or region registry
-  changes.
+  resource the Job is created in the same sync as Postgres and waits for it.
+  Every pod that uses the database waits in turn, in an init container
+  (wslvault.waitForMigrations), until the ledger holds every migration in
+  this chart: on an upgrade the old pods keep serving until then, and a
+  failed migration stops the rollout until the Job is fixed and re-run. The
+  name carries a content hash so the Job is immutable and re-runs precisely
+  when the SQL or region registry changes.
 */}}
 {{- if .Values.migrations.enabled }}
 {{- $hash := include "wslvault.migrationsHash" . }}

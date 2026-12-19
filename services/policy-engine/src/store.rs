@@ -222,6 +222,7 @@ mod tests {
                 paths: vec!["secret/*".to_string()],
                 capabilities: HashSet::new(),
             }],
+            unreadable: false,
         }
     }
 

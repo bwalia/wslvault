@@ -46,7 +46,7 @@
 ## 1. Where you actually are
 
 You have built a lot. The auth surface is broader than most Vault clones ever get (LDAP,
-Kubernetes, AWS IAM, Azure workload identity, OIDC, mTLS, OAuth device flow, SCIM), the
+Kubernetes, AWS IAM, Azure workload identity, OIDC, OAuth device flow, SCIM), the
 multi-region replication engine has real conflict resolution, the MCP server is spec-compliant,
 and the four SDKs plus CLI plus UI are genuine working code rather than scaffolding. The
 envelope-encryption hierarchy (Root KEK → Tenant KEK → DEK) is correctly implemented and tested.
@@ -78,7 +78,7 @@ custody, and durable revocation).
 | `crypto-service` | **Partial — 55%** | 3-tier envelope KMS works. No seal/unseal. Rotation destroys old DEKs. |
 | `secret-engine` | **Partial — 65%** | KV v2 only; no undelete, no patch, no metadata config, no dynamic secrets. |
 | `transit-engine` | **Weak — 35%** | AES-256-GCM only. Postgres backend does not persist key material. |
-| `pki-engine` | **Partial — 50%** | Single-level ECDSA CA, issue/sign/revoke/CRL. No intermediate CA, no OCSP/ACME. RSA advertised but broken. |
+| `pki-engine` | **Partial — 50%** | Single-level ECDSA CA, issue/sign/revoke/CRL. No intermediate CA, no OCSP/ACME. RSA generation is refused: the engine cannot generate RSA keys. An imported RSA CA works. |
 | `identity-service` | **Mixed — auth 75% / tokens 20%** | Excellent auth-method coverage; token model is a bare JWT with no leases, renewal, or durable revocation. |
 | `policy-engine` | **Partial — 45%** | Deny-wins ACL works. **HTTP authorize endpoint has an authz bypass.** No sudo, no templating. |
 | `audit-service` | **Weak — 35%** | Per-record HMAC only. No hash chain, signatures never verified, write failures swallowed. |
@@ -273,10 +273,10 @@ limiting, quota enforcement, the `X-Gateway-Auth` shared secret that stops clien
 | **Intermediate CA** (`/intermediate/generate`, `/set-signed`) | ❌ Absent. Single-level self-signed roots only |
 | OCSP | ❌ Absent |
 | ACME | ❌ Absent |
-| RSA key types | ⚠️ Advertised in the enum but **non-functional** under the `ring` backend; the test is `#[ignore]`d ([ca.rs:663-667](services/pki-engine/src/ca.rs#L663-L667)) |
+| RSA key types | ❌ Refused (`400`) when a CA or role is created: rcgen uses `ring`, which cannot generate RSA keys. An imported RSA CA works. A role stored earlier with an RSA `key_type` still loads; it cannot issue, and signs only RSA CSRs of at least its size |
 | Ed25519 | ❌ Absent |
 | `/tidy`, `/config/urls`, `/cert/:serial`, list certs | ❌ Absent (`list_active_certs` exists but is wired to no route) |
-| Rich role constraints (`allowed_uri_sans`, `enforce_hostnames`, `require_cn`, EKU flags…) | ⚠️ Partial — 8 of ~25 |
+| Rich role constraints (`allowed_uri_sans`, `enforce_hostnames`, `require_cn`, EKU flags…) | ⚠️ Partial — 8 of ~25. The hostname check is always on, with no role setting to turn it off; it is stricter than Vault's `enforce_hostnames`, refusing a trailing dot. A CN is always required |
 
 ### Auth methods
 
@@ -289,7 +289,7 @@ limiting, quota enforcement, the `X-Gateway-Auth` shared secret that stops clien
 | LDAP / AD | ✅ Real — direct + search bind, group mapping |
 | OAuth 2.0 device flow (RFC 8628) | ✅ Real |
 | API keys (`wslv_` prefix) | ✅ Real |
-| mTLS / cert | ⚠️ Weak — single-level chain check, **no CRL/OCSP**, no SAN/`allowed_names` constraints, no roles |
+| mTLS / cert | ❌ Refused — it took the certificate from the request, which does not prove possession of the private key; needs TLS client auth on the gRPC server |
 | **userpass** | ❌ Absent |
 | **AppRole** | ❌ Absent |
 | GitHub, Okta, RADIUS, GCP IAM | ❌ Absent |
@@ -361,7 +361,7 @@ dirs in the repo. Nothing exercises a real database, a real gRPC call, or a real
 | crypto-service | 21 | Good. KMS test `#[ignore]`d |
 | policy-engine | 19 | **0 in `http.rs`** — which is why P0-3 survives |
 | mcp-server | 18 | All in `jsonrpc.rs`; `tools.rs` untested |
-| pki-engine | 16 | Strong on `ca.rs`; 0 on store/http. RSA test ignored |
+| pki-engine | 40 | `ca.rs`, the handlers in `http.rs` (behind a test policy-engine) and the stores (2 against Postgres). RSA test ignored |
 | replication-agent | 14 | All in `conflict.rs`; applier/consumer/producer untested |
 | k8s-operator | 13 | All in `policy_controller.rs` |
 | secret-engine | 10 | Store only; **no rotation, HTTP, or gRPC tests** |
@@ -443,7 +443,7 @@ Additional gaps:
    `hash`, `random`, batch input.
 10. Dynamic secrets engines (start with `database/postgres` — you already have
     `postgres_rotation.rs` doing the hard part).
-11. PKI intermediate CA + OCSP. Fix or remove the broken RSA key types.
+11. PKI intermediate CA + OCSP. RSA keys (now refused) need rcgen's `aws_lc_rs` backend.
 12. Lease model on tokens: accessors, renewal, TTL config.
 13. `userpass` + `AppRole` auth.
 

@@ -25,15 +25,22 @@ use crate::store::PolicyStoreBackend;
 use wslvault_core::error::VaultError;
 
 /// A store failure as a gRPC status. Never "not found": a missing row is
-/// `Ok(None)`, so an error here means the store could not answer.
+/// `Ok(None)`. UNAVAILABLE (retry) only for an outage; anything else is a bug
+/// or bad data a retry cannot fix, so INTERNAL.
 fn store_status(err: VaultError) -> Status {
     match err {
         VaultError::ValidationError { field, reason } => {
             Status::invalid_argument(format!("{field}: {reason}"))
         }
+        outage @ (VaultError::Database { .. }
+        | VaultError::Storage { .. }
+        | VaultError::ServiceUnavailable { .. }) => {
+            tracing::error!(error = %outage, "policy store error");
+            Status::unavailable("policy store unavailable")
+        }
         other => {
             tracing::error!(error = %other, "policy store error");
-            Status::unavailable("policy store unavailable")
+            Status::internal("policy store error")
         }
     }
 }
@@ -89,6 +96,7 @@ fn proto_to_domain_document(proto: ProtoPolicyDocument) -> Result<PolicyDocument
     Ok(PolicyDocument {
         name: proto.name,
         rules,
+        unreadable: false,
     })
 }
 
@@ -146,6 +154,7 @@ fn domain_to_proto_document(doc: PolicyDocument) -> ProtoPolicyDocument {
     ProtoPolicyDocument {
         name: doc.name,
         rules,
+        unreadable: doc.unreadable,
     }
 }
 
@@ -182,6 +191,12 @@ impl PolicyService for PolicyServiceImpl {
         }
 
         let compiled_guard = self.compiled.read().await;
+        // A NotReady pod still answers on connections callers already hold,
+        // so refuse here too; every caller fails closed on UNAVAILABLE.
+        if !compiled_guard.is_fresh() {
+            warn!("policy snapshot is stale; refusing to authorize");
+            return Err(Status::unavailable("policy snapshot is stale"));
+        }
         // req.tenant_id was previously validated as non-empty and then never
         // used, which is what let policy names collide across tenants.
         let decision = evaluator::evaluate(
@@ -359,5 +374,76 @@ impl PolicyService for PolicyServiceImpl {
         Ok(Response::new(GetPolicyResponse {
             policy: Some(domain_to_proto_document(doc)),
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::PolicyStore;
+    use tonic::Code;
+
+    fn ask() -> Request<AuthorizeRequest> {
+        Request::new(AuthorizeRequest {
+            tenant_id: "t".into(),
+            principal_id: "p".into(),
+            policies: vec!["default".into()],
+            action: "read".into(),
+            resource: "secret/a".into(),
+        })
+    }
+
+    /// A snapshot that was never compiled (or went stale) is refused over gRPC
+    /// too: a NotReady pod still answers on connections callers already hold.
+    #[tokio::test]
+    async fn authorize_refuses_an_unservable_snapshot() {
+        let compiled = Arc::new(RwLock::new(CompiledPolicies::new()));
+        let svc = PolicyServiceImpl::new(Arc::new(PolicyStore::new()), Arc::clone(&compiled));
+        let err = svc.authorize(ask()).await.unwrap_err();
+        assert_eq!(err.code(), Code::Unavailable);
+
+        compiled.write().await.fresh_until =
+            Some(std::time::Instant::now() + std::time::Duration::from_secs(60));
+        let decision = svc.authorize(ask()).await.unwrap().into_inner();
+        assert!(!decision.allowed);
+    }
+
+    /// Only an outage is UNAVAILABLE: callers retry that, never a permanent error.
+    #[test]
+    fn only_an_outage_is_unavailable() {
+        let r = || "x".to_string();
+        for outage in [
+            VaultError::Database { reason: r() },
+            VaultError::Storage { reason: r() },
+            VaultError::ServiceUnavailable { service: r() },
+        ] {
+            let shown = outage.to_string();
+            assert_eq!(store_status(outage).code(), Code::Unavailable, "{shown}");
+        }
+        assert_eq!(
+            store_status(VaultError::Internal { reason: r() }).code(),
+            Code::Internal
+        );
+        assert_eq!(
+            store_status(VaultError::ValidationError {
+                field: r(),
+                reason: r()
+            })
+            .code(),
+            Code::InvalidArgument
+        );
+    }
+
+    /// A read of an undecodable policy says so; a write never takes the flag.
+    #[test]
+    fn an_unreadable_policy_is_marked_on_reads_only() {
+        let doc = PolicyDocument {
+            name: "restrict".into(),
+            rules: vec![],
+            unreadable: true,
+        };
+        assert!(domain_to_proto_document(doc.clone()).unreadable);
+        let written = proto_to_domain_document(domain_to_proto_document(doc)).unwrap();
+        assert!(!written.unreadable);
     }
 }

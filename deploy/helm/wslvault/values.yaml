@@ -81,6 +81,16 @@ global:
   # -- Flannel host /31 of the pinned node (see the placement notes above)
   edgeHostCidrs: &wslvaultEdgeHostCidrs
     - 10.42.16.0/31  # cloud001
+  # -- Proxies whose X-Forwarded-For names the client in audit records
+  # (secret-engine and transit-engine, as VAULT_TRUSTED_PROXIES). Empty trusts
+  # none: every request is recorded as coming from its TCP peer.
+  # Set it to the edge host CIDRs (global.edgeHostCidrs) only once every proxy
+  # that can reach the pods from those addresses — traefik-edge AND wslproxy —
+  # is confirmed to append the address it got the request from to
+  # X-Forwarded-For. A proxy that passes the client's header through (plain
+  # nginx proxy_pass does) lets any client write any address into the audit
+  # log. wslproxy's config is not in this repo.
+  trustedProxyCidrs: []
 
 # -- Service account creation and RBAC configuration
 serviceAccount:
@@ -231,7 +241,6 @@ edgeIngress:
     - { path: /v1/tenants, component: identity-service, port: 8082 }
     - { path: /v1/api-keys, component: identity-service, port: 8082 }
     - { path: /v1/quotas, component: identity-service, port: 8082 }
-    - { path: /scim, component: identity-service, port: 8082 }
     - { path: /v1/secret, component: secret-engine, port: 8081 }
     # HashiCorp Vault KV v2 compatibility mount (services/secret-engine/src/kv2.rs).
     # This is what the External Secrets Operator talks to: `path: kv` in its
@@ -291,6 +300,9 @@ secrets:
   # reach them, including CryptoService.Decrypt. Optional so existing installs
   # keep working; set it. Generate with: openssl rand -hex 32
   internalToken: ""
+  # -- A second internal token that services accept but never send, for
+  # rotating internalToken without refusing calls; see internalAuth.
+  internalTokenSecondary: ""
   # -- SMTP password for tenant invitation emails. Optional: without it,
   # invitations are still created and the link is returned for the operator to
   # deliver by hand. For Gmail this must be an APP PASSWORD (2-Step
@@ -318,7 +330,24 @@ secrets:
     adminToken: admin-token
     # Optional: absent means internal gRPC stays unauthenticated.
     internalToken: internal-token
+    # Optional: present only while a rotation is under way.
+    internalTokenSecondary: internal-token-secondary
     smtpPassword: smtp-password
+
+# -- How services treat the internal gRPC token (secrets.internalToken, or the
+# internal-token key of secrets.existingSecret). Pods read it only when they
+# start, and a server that has it refuses a client that doesn't yet, so it is
+# switched on and rotated in steps, each a normal deploy that rolls every pod.
+# The steps are in deploy/gitops/README.md ("Internal service token").
+internalAuth:
+  # -- false: services send the token but still accept calls without it, and
+  # count them in wslvault_internal_calls_unverified_total. Use it to switch
+  # the token on: deploy with false, check the counter stays flat, then true.
+  enforce: true
+  # -- Bump (any new value) whenever the token keys in secrets.existingSecret
+  # change, so the deploy rolls every pod onto them. Chart-managed token values
+  # roll the pods by themselves.
+  revision: ""
 
 # -- crypto-service: AES-GCM and ChaCha20 encryption primitives
 cryptoService:
@@ -363,7 +392,6 @@ secretEngine:
     repository: bwalia/wslvault-secret-engine
     tag: ""
   httpPort: 8081
-  grpcPort: 50052
   resources:
     requests:
       cpu: "150m"
@@ -422,16 +450,11 @@ identityService:
     tag: ""
   httpPort: 8082
   grpcPort: 50054
-  # -- Policy a JWT must carry to manage API keys (tenants + api-keys admin
-  # endpoints the dashboard reads). Empty falls back to the service's compiled
-  # default, which is "wslvault:platform-admin" — but every key issued in this
-  # deployment carries the legacy {root, admin, default} set and none carry
-  # platform-admin, so an empty value makes the dashboard 401 with
-  # "admin credential required". Pin it to "admin", a policy the operator keys
-  # actually hold. The bootstrap token in secrets.adminToken bypasses this and
-  # is the only way to mint the first key.
   # -- Policy a JWT must carry to manage tenants and API keys. Empty uses the
-  # compiled default, `wslvault:platform-admin`, which is what you want.
+  # compiled default, `wslvault:platform-admin`, which is what you want. Set,
+  # it goes to every service that verifies tokens, as VAULT_ADMIN_POLICY: each
+  # refuses a shared-secret token carrying it, and some gate operator routes on
+  # it.
   #
   # This was pinned to "admin" because no key carried the namespaced policy and
   # an empty value 401'd the dashboard. The cost was severe: `admin` is the
@@ -481,11 +504,20 @@ identityService:
     # verbatim, so they use its snake_case field names:
     #   bound_service_account_namespaces / bound_service_account_names:
     #     exact names (or ["*"]) allowed to log in under this role
-    #   tenant_id: the tenant the issued token belongs to
+    #   tenant_id: the tenant the issued token belongs to: its id (a UUID),
+    #              not its slug
     #   policies:  policy names in that tenant granted to the token
-    #   audience:  optional; the SA token must be minted for this audience
-    #              (set the same value in the SecretStore's
-    #              serviceAccountRef.audiences)
+    #   audience:  optional, recommended; the SA token must be minted for
+    #              this audience (set the same value in the SecretStore's
+    #              serviceAccountRef.audiences). Without it the API server
+    #              checks the token against its own audiences, so a pod's
+    #              default mounted token for a bound SA logs in too.
+    #              Required if VAULT_K8S_CONFIG is overridden to use
+    #              validation_mode "jwks": a role without it refuses logins.
+    # A role is skipped if it lacks a required key (every key above but
+    # audience), has any other key, has a non-UUID tenant_id, or has a name
+    # other than letters, digits, '-', ':' and '.'. identity-service logs an
+    # error naming it; the other roles still work.
     # e.g.
     #   closeknitty-prod:
     #     bound_service_account_namespaces: [prod]
@@ -532,6 +564,11 @@ leaseManager:
     tag: ""
   httpPort: 8084
   grpcPort: 50055
+  # -- With networkPolicies.enabled, let the rotation sweep reach tenants'
+  # rotation webhooks: https (443) on public addresses only. Without it every
+  # rotation reminder fails at connect.
+  webhookEgress:
+    enabled: true
   resources:
     requests:
       cpu: "100m"
@@ -663,7 +700,7 @@ agentProxy:
     repository: bwalia/wslvault-agent-proxy
     tag: ""
   httpPort: 8094
-  # -- identity-service Kubernetes auth role (VAULT_K8S_ROLES) bound to the
+  # -- identity-service Kubernetes auth role (kubernetesAuth.roles) bound to the
   # agent-proxy ServiceAccount. Its policy must grant read on the brokered
   # secret paths; agent roles must NOT.
   k8sRole: agent-proxy
@@ -867,6 +904,13 @@ postgresql:
     # needed when re-pinning — the anchors resolve to the same single source.
     nodeSelector: *wslvaultNodeSelector
     tolerations: *wslvaultTolerations
+    # -- Off: templates/networkpolicies.yaml has its own wslvault-postgresql
+    # policy (port 5432 from this release's pods only). The subchart's has the
+    # same name and lets any source in, so the two overwrote each other on
+    # every deploy. Pods the subchart adds (metrics, backup, read replicas;
+    # all off) lack part-of: wslvault and need a lane there first.
+    networkPolicy:
+      enabled: false
     resources:
       requests:
         cpu: "250m"

@@ -141,7 +141,11 @@ impl McpClient {
         path: &str,
         version: Option<u32>,
     ) -> anyhow::Result<serde_json::Value> {
-        let mut url = format!("{}/v1/secret/data/{}", self.endpoint, path);
+        let mut url = format!(
+            "{}/v1/secret/data/{}",
+            self.endpoint,
+            crate::url_path(path)?
+        );
         if let Some(v) = version {
             url.push_str(&format!("?version={}", v));
         }
@@ -159,7 +163,11 @@ impl McpClient {
         data: serde_json::Value,
         cas: Option<u32>,
     ) -> anyhow::Result<serde_json::Value> {
-        let url = format!("{}/v1/secret/data/{}", self.endpoint, path);
+        let url = format!(
+            "{}/v1/secret/data/{}",
+            self.endpoint,
+            crate::url_path(path)?
+        );
         // The server takes `data` as base64 of the stored bytes, not as an object.
         let mut body = serde_json::json!({ "data": BASE64.encode(serde_json::to_vec(&data)?) });
         if let Some(cas_ver) = cas {
@@ -180,7 +188,11 @@ impl McpClient {
         path: &str,
         versions: &[u32],
     ) -> anyhow::Result<serde_json::Value> {
-        let url = format!("{}/v1/secret/delete/{}", self.endpoint, path);
+        let url = format!(
+            "{}/v1/secret/delete/{}",
+            self.endpoint,
+            crate::url_path(path)?
+        );
         let body = serde_json::json!({ "versions": versions });
         let resp = self
             .request(reqwest::Method::POST, &url)
@@ -196,7 +208,11 @@ impl McpClient {
         path: &str,
         versions: &[u32],
     ) -> anyhow::Result<serde_json::Value> {
-        let url = format!("{}/v1/secret/destroy/{}", self.endpoint, path);
+        let url = format!(
+            "{}/v1/secret/destroy/{}",
+            self.endpoint,
+            crate::url_path(path)?
+        );
         let body = serde_json::json!({ "versions": versions });
         let resp = self
             .request(reqwest::Method::POST, &url)
@@ -208,10 +224,61 @@ impl McpClient {
 
     /// List secrets via the REST API.
     pub async fn list_secrets(&self, prefix: &str) -> anyhow::Result<serde_json::Value> {
-        let url = format!("{}/v1/secret/list?prefix={}", self.endpoint, prefix);
-        debug!(url, "listing secrets");
-        let resp = self.request(reqwest::Method::GET, &url).send().await?;
+        let url = format!("{}/v1/secret/list", self.endpoint);
+        debug!(url, prefix, "listing secrets");
+        let resp = self
+            .request(reqwest::Method::GET, &url)
+            .query(&[("prefix", prefix)])
+            .send()
+            .await?;
         handle_response(resp).await
+    }
+
+    /// Read a secret's rotation schedule.
+    pub async fn get_rotation_schedule(&self, path: &str) -> anyhow::Result<serde_json::Value> {
+        self.rotation_schedule(reqwest::Method::GET, path, None)
+            .await
+    }
+
+    /// Make a secret due for rotation every `interval_seconds`, with a reminder
+    /// POSTed to `webhook_url` once it is due.
+    pub async fn set_rotation_schedule(
+        &self,
+        path: &str,
+        interval_seconds: u64,
+        webhook_url: &str,
+    ) -> anyhow::Result<serde_json::Value> {
+        let body = serde_json::json!({
+            "interval_seconds": interval_seconds,
+            "webhook_url": webhook_url,
+        });
+        self.rotation_schedule(reqwest::Method::PUT, path, Some(body))
+            .await
+    }
+
+    /// Remove a secret's rotation schedule.
+    pub async fn clear_rotation_schedule(&self, path: &str) -> anyhow::Result<serde_json::Value> {
+        self.rotation_schedule(reqwest::Method::DELETE, path, None)
+            .await
+    }
+
+    async fn rotation_schedule(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<serde_json::Value>,
+    ) -> anyhow::Result<serde_json::Value> {
+        let url = format!(
+            "{}/v1/secret/rotation-schedule/{}",
+            self.endpoint,
+            crate::url_path(path)?
+        );
+        debug!(url, %method, "rotation schedule");
+        let mut req = self.request(method, &url);
+        if let Some(body) = body {
+            req = req.json(&body);
+        }
+        handle_response(req.send().await?).await
     }
 
     // ── Transit REST API Methods ────────────────────────────────────────
@@ -221,7 +288,11 @@ impl McpClient {
         key_name: &str,
         plaintext: &str,
     ) -> anyhow::Result<serde_json::Value> {
-        let url = format!("{}/v1/transit/encrypt/{}", self.endpoint, key_name);
+        let url = format!(
+            "{}/v1/transit/encrypt/{}",
+            self.endpoint,
+            crate::url_segment(key_name)?
+        );
         let body = serde_json::json!({ "plaintext": plaintext });
         let resp = self
             .request(reqwest::Method::POST, &url)
@@ -236,7 +307,11 @@ impl McpClient {
         key_name: &str,
         ciphertext: &str,
     ) -> anyhow::Result<serde_json::Value> {
-        let url = format!("{}/v1/transit/decrypt/{}", self.endpoint, key_name);
+        let url = format!(
+            "{}/v1/transit/decrypt/{}",
+            self.endpoint,
+            crate::url_segment(key_name)?
+        );
         let body = serde_json::json!({ "ciphertext": ciphertext });
         let resp = self
             .request(reqwest::Method::POST, &url)
@@ -251,7 +326,11 @@ impl McpClient {
         key_name: &str,
         data: &str,
     ) -> anyhow::Result<serde_json::Value> {
-        let url = format!("{}/v1/transit/sign/{}", self.endpoint, key_name);
+        let url = format!(
+            "{}/v1/transit/sign/{}",
+            self.endpoint,
+            crate::url_segment(key_name)?
+        );
         let body = serde_json::json!({ "data": data });
         let resp = self
             .request(reqwest::Method::POST, &url)
@@ -267,7 +346,11 @@ impl McpClient {
         data: &str,
         signature: &str,
     ) -> anyhow::Result<serde_json::Value> {
-        let url = format!("{}/v1/transit/verify/{}", self.endpoint, key_name);
+        let url = format!(
+            "{}/v1/transit/verify/{}",
+            self.endpoint,
+            crate::url_segment(key_name)?
+        );
         let body = serde_json::json!({ "data": data, "signature": signature });
         let resp = self
             .request(reqwest::Method::POST, &url)
@@ -278,13 +361,21 @@ impl McpClient {
     }
 
     pub async fn transit_create_key(&self, key_name: &str) -> anyhow::Result<serde_json::Value> {
-        let url = format!("{}/v1/transit/keys/{}", self.endpoint, key_name);
+        let url = format!(
+            "{}/v1/transit/keys/{}",
+            self.endpoint,
+            crate::url_segment(key_name)?
+        );
         let resp = self.request(reqwest::Method::POST, &url).send().await?;
         handle_response(resp).await
     }
 
     pub async fn transit_rotate_key(&self, key_name: &str) -> anyhow::Result<serde_json::Value> {
-        let url = format!("{}/v1/transit/keys/{}/rotate", self.endpoint, key_name);
+        let url = format!(
+            "{}/v1/transit/keys/{}/rotate",
+            self.endpoint,
+            crate::url_segment(key_name)?
+        );
         let resp = self.request(reqwest::Method::POST, &url).send().await?;
         handle_response(resp).await
     }
@@ -329,5 +420,109 @@ mod tests {
 
         let mut bad = serde_json::json!({ "data": "not base64!" });
         assert!(decode_secret_data(&mut bad).is_err());
+    }
+
+    /// URL handling collapses "." and "..", so `delete_secret("../destroy/x")`
+    /// would reach another route. Every method that puts a path or key name in
+    /// the URL must refuse one before sending. Nothing listens on the endpoint,
+    /// so a method that sent anyway would fail with a connection error instead.
+    #[tokio::test]
+    async fn dot_and_empty_paths_are_refused_before_sending() {
+        let c = McpClient::new("http://127.0.0.1:1", None, None).unwrap();
+        let v = serde_json::Value::Null;
+        for bad in ["../x", "a/./b", "", "x\\.."] {
+            let results = [
+                c.get_secret(bad, None).await,
+                c.put_secret(bad, v.clone(), None).await,
+                c.delete_secret(bad, &[]).await,
+                c.destroy_secret(bad, &[1]).await,
+                c.transit_encrypt(bad, "cA==").await,
+                c.transit_decrypt(bad, "x").await,
+                c.transit_sign(bad, "cA==").await,
+                c.transit_verify(bad, "cA==", "s").await,
+                c.transit_create_key(bad).await,
+                c.transit_rotate_key(bad).await,
+                c.get_rotation_schedule(bad).await,
+                c.set_rotation_schedule(bad, 3600, "https://example.com")
+                    .await,
+                c.clear_rotation_schedule(bad).await,
+            ];
+            for (i, r) in results.into_iter().enumerate() {
+                let err = r.expect_err("must be refused").to_string();
+                assert!(
+                    err.contains("'.' or '..'") || err.contains("must not be empty"),
+                    "method {i} with {bad:?} was not refused: {err}"
+                );
+            }
+        }
+    }
+
+    /// Answers one HTTP request with `{}`; resolves to its request line and body.
+    async fn answer_once() -> (String, tokio::task::JoinHandle<(String, String)>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let (line, body) = loop {
+                let n = sock.read(&mut chunk).await.unwrap();
+                assert!(n > 0, "connection closed before the request was complete");
+                buf.extend_from_slice(&chunk[..n]);
+                let text = String::from_utf8_lossy(&buf).into_owned();
+                let Some((head, body)) = text.split_once("\r\n\r\n") else {
+                    continue;
+                };
+                let len = head
+                    .lines()
+                    .find_map(|l| {
+                        let l = l.to_ascii_lowercase();
+                        l.strip_prefix("content-length:")
+                            .map(|v| v.trim().parse::<usize>().unwrap())
+                    })
+                    .unwrap_or(0);
+                if body.len() >= len {
+                    break (head.lines().next().unwrap().to_string(), body.to_string());
+                }
+            };
+            sock.write_all(
+                b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
+                  content-length: 2\r\nconnection: close\r\n\r\n{}",
+            )
+            .await
+            .unwrap();
+            (line, body)
+        });
+        (endpoint, task)
+    }
+
+    #[tokio::test]
+    async fn rotation_schedule_calls_its_route() {
+        let route = "/v1/secret/rotation-schedule/app/db%3Fx HTTP/1.1";
+        for (call, want_line, want_body) in [
+            ("get", format!("GET {route}"), String::new()),
+            (
+                "set",
+                format!("PUT {route}"),
+                r#"{"interval_seconds":7776000,"webhook_url":"https://hooks.example.com/r"}"#
+                    .to_string(),
+            ),
+            ("clear", format!("DELETE {route}"), String::new()),
+        ] {
+            let (endpoint, server) = answer_once().await;
+            let c = McpClient::new(&endpoint, None, None).unwrap();
+            match call {
+                "get" => c.get_rotation_schedule("app/db?x").await,
+                "set" => {
+                    c.set_rotation_schedule("app/db?x", 7_776_000, "https://hooks.example.com/r")
+                        .await
+                }
+                _ => c.clear_rotation_schedule("app/db?x").await,
+            }
+            .unwrap();
+            let (line, body) = server.await.unwrap();
+            assert_eq!((line, body), (want_line, want_body), "{call}");
+        }
     }
 }

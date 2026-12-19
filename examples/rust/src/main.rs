@@ -188,7 +188,7 @@ async fn main() -> anyhow::Result<()> {
         .send()
         .await?
         .error_for_status()?;
-    println!("    Deleted (soft — data retained for undelete).");
+    println!("    Deleted (soft — no longer readable; kept until destroyed).");
 
     println!("\nDone! All WSLVault operations completed successfully.");
     Ok(())
