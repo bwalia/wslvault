@@ -344,8 +344,11 @@ Each verifying service caches the key set:
 | Key set trusted for | 300 seconds, then fetched again |
 | Minimum time between fetches | 10 seconds, also for a token whose `kid` is unknown |
 | Keys kept if a fetch fails | up to 1 hour, then verification fails closed |
+| Requests waiting for a fetch | at most 64 per process |
 
 A retired signing key therefore stops verifying within about five minutes.
+
+A token whose `kid` is not in the key set waits for the next fetch, and is refused only if that fetch doesn't bring its key: up to about 15 seconds (the 10-second minimum plus the 5-second fetch timeout). So a new tenant's first token is accepted even when a service fetched the key set just before the key was created. Requests waiting for the same fetch share it. Past 64 waiting requests, an unknown `kid` is refused at once and counted in `wslvault_jwks_waits_refused_total`. Releases up to v1.0.75 refuse an unknown `kid` at once within 10 seconds of the last fetch, so a new tenant's first request can fail with `401` (`token signed by an unknown key`) and work on a retry.
 
 Services still accept HS256 tokens under `VAULT_JWT_SECRET` when they have it, except tokens that claim `superuser` or carry the platform-administrator policy, which are always refused. See [Security model](/docs/security#known-limitations).
 

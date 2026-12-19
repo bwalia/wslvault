@@ -98,7 +98,7 @@ Every error has a JSON body, but its shape depends on the service:
 | transit-engine, pki-engine | `{"error": "..."}` |
 | policy-engine | `{"message": "..."}`, with a `code` on some errors |
 
-A request whose body is not valid JSON, lacks required fields or has no `Content-Type: application/json` header is rejected before it reaches the handler, with `400`, `422` or `415` and a plain-text message.
+A request whose body is not valid JSON, lacks required fields or has no `Content-Type: application/json` header is rejected before it reaches the handler, with `400`, `422` or `415` and a plain-text message. secret-engine, transit-engine, pki-engine, policy-engine and lease-manager check the token before they read the body, so a request without a valid token answers `401` whatever its body (transit-engine, pki-engine and policy-engine from v1.0.76).
 
 Clients should branch on the HTTP status first, and on `code` where one is given.
 

@@ -69,7 +69,7 @@ identityService:
 | `bound_service_account_names` | yes | Service account names that may use the role. `["*"]` allows any. |
 | `tenant_id` | yes | The tenant's ID (a UUID), not its slug. Every login response includes it as `tenant_id`. |
 | `policies` | yes | Policy names in that tenant to put in the token. |
-| `audience` | no | If set, the service account token must be issued for this audience. Set the same value in the `SecretStore`. |
+| `audience` | no (yes in `jwks` mode) | The service account token must be issued for this audience. Set the same value in the `SecretStore`. Without it, the API server checks the token against its own audiences, so a token valid for the API server, such as a pod's default mounted token, is accepted. Set it. |
 
 Role names may contain letters, digits, `-`, `:` and `.`. A role with a missing or unknown field, or a `tenant_id` that is not a UUID, is skipped and identity-service logs an error naming it; the other roles keep working. The chart refuses to render with `enabled: true` and no roles.
 
@@ -81,7 +81,7 @@ With this enabled, the chart:
 
 The chart sets up token review against the cluster WSLVault runs in, using identity-service's own service account. For workloads in another cluster, use [a token with a refresher](#use-a-token-with-a-refresher).
 
-identity-service reads these settings as JSON from `VAULT_K8S_CONFIG` (`{"kubernetes_host": "...", "roles": {...}}`), which the chart renders for you. Without it, `/v1/auth/kubernetes/login` answers `404`. The variable also accepts `reviewer_token` or `reviewer_token_path`, `ca_cert_path`, `tls_skip_verify`, `validation_mode` (`token_review` or `jwks`) and `issuer` (required for `jwks`) for other set-ups, which the chart does not expose.
+identity-service reads these settings as JSON from `VAULT_K8S_CONFIG` (`{"kubernetes_host": "...", "roles": {...}}`), which the chart renders for you. Without it, `/v1/auth/kubernetes/login` answers `404`. The variable also accepts `reviewer_token` or `reviewer_token_path`, `ca_cert_path`, `tls_skip_verify`, `validation_mode` (`token_review` or `jwks`) and `issuer` (required for `jwks`) for other set-ups, which the chart does not expose. In `jwks` mode every role also needs an `audience`: from v1.0.74, a `jwks` role without one (or with `""`) refuses every login with `403`, and identity-service logs an error naming it, at startup and at each refused login. Earlier releases accept such a role's tokens whatever audience they were issued for.
 
 ### 3. Create the service account and SecretStore
 
@@ -239,7 +239,7 @@ ESO checks the token with `lookup-self`, which reports its remaining lifetime. I
 
 | Symptom | Likely cause |
 |---|---|
-| Login answers `403` | The role does not exist, the service account or namespace is not bound to it, the audience does not match, or the token is invalid. The answer is the same for each on purpose; identity-service's log says which. |
+| Login answers `403` | The role does not exist, the service account or namespace is not bound to it, the audience does not match, the token is invalid, or (in `jwks` mode) the role has no `audience`. The answer is the same for each on purpose; identity-service's log says which. |
 | Login answers `502` (`token_review_failed`) | identity-service could not complete the `TokenReview`. Check `apiServer.cidrs` and `apiServer.ports`. |
 | Login answers `502` (`jwks_fetch_failed`) | In `jwks` mode, the cluster's OIDC keys could not be fetched. |
 | Login answers `400` (`invalid_role_name`) | The role name has characters other than letters, digits, `-`, `:` and `.`. |

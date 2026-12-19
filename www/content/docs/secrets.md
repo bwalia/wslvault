@@ -68,7 +68,7 @@ curl -sS "$VAULT_ADDR/v1/secret/data/myapp/database" \
 
 Decode the value with `jq -r .data | base64 -d`. A write's `environment` and `tags` are also stored in the version's `metadata`, with tags comma-joined.
 
-A plain read returns the newest version that is not deleted, destroyed or pending. Add `?version=N` to read a specific version. Reading a destroyed version answers `410 version_destroyed`; a path that does not exist answers `404 not_found`.
+A plain read returns the newest version that is not deleted, destroyed or pending. Add `?version=N` to read a specific version. Reading a destroyed version answers `410 version_destroyed`; a soft-deleted version, or a path that does not exist, answers `404 not_found`.
 
 ## Versions
 
@@ -168,7 +168,9 @@ curl -sS -X POST "$VAULT_ADDR/v1/secret/delete/myapp/database" \
 {"count": 1}
 ```
 
-With `versions` empty or omitted, the current version is deleted. After that, a plain read returns the newest remaining live version, not a 404. A soft-deleted version can still be read with `?version=N`, and there is no undelete endpoint.
+With `versions` empty or omitted, the current version is deleted. After that, a plain read returns the newest remaining live version, not a 404. Reading a soft-deleted version with `?version=N` answers `404 not_found`, and there is no undelete endpoint, so its value can't be read back through the API. It stays in the database until it is destroyed or pruned.
+
+Releases up to v1.0.72 still return a soft-deleted version's value when it is read by number.
 
 Destroy wipes the stored ciphertext of versions, so they can never be read again:
 
@@ -465,7 +467,7 @@ See the [API overview](/docs/api#errors) for the shapes other services use.
 
 ## Limitations
 
-- **No undelete.** A soft delete cannot be reversed through the API, and a rollback to a soft-deleted version is refused. The version stays readable by number until it is destroyed or pruned.
+- **No undelete.** A soft delete cannot be reversed through the API. A soft-deleted version can't be read by number, and a rollback to it is refused. Its value stays in the database until it is destroyed or pruned.
 - **`max_versions` is fixed at 10** and `cas_required` is reported but not enforced.
 - **The `webhook_url` field on `POST /v1/secret/rotate`** is validated and stored but nothing calls it. Use a rotation schedule for reminders.
 - **Rotation schedules are per region** and are not replicated. In a multi-region deployment each region reminds only from its own schedules; see [Multi-region replication](/docs/replication).

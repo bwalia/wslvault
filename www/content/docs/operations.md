@@ -22,7 +22,7 @@ You need:
 Replace the version with the newest release from the [release notes](/releases):
 
 ```bash
-export WSLVAULT_VERSION=v1.0.70
+export WSLVAULT_VERSION=v1.0.78
 git clone --depth 1 --branch "$WSLVAULT_VERSION" https://github.com/bwalia/wslvault.git
 cd wslvault
 ```
@@ -74,7 +74,7 @@ The chart's defaults describe the project's own deployment: its hostnames, node 
 
 ```yaml
 global:
-  imageTag: v1.0.70          # pin a release; the default, 0.1.0, moves with every build
+  imageTag: v1.0.78          # pin a release; the default, 0.1.0, moves with every build
   region:
     id: region-a
     displayName: Region A
@@ -451,6 +451,7 @@ The metrics worth watching:
 | `wslvault_audit_events_total` | `outcome` | Audit events written. |
 | `wslvault_audit_events_by_action` | `action`, `outcome`, `tenant_id` | Audit events by action. |
 | `wslvault_internal_calls_unverified_total` | | Internal calls accepted without the internal token. Must stay flat before you enforce the token. |
+| `wslvault_jwks_waits_refused_total` | | Tokens with an unknown signing key refused at once because 64 requests were already waiting for a key set fetch (v1.0.76 and later). Rises under a flood of forged tokens. |
 | `wslvault_vault_rotation_sweep_runs_total` | `result` | lease-manager's secret rotation sweep. |
 | `wslvault_vault_webhooks_dispatched_total` | `result` | Rotation reminder webhooks sent. |
 | `vault_replication_*` | | Replication health; see [Monitor replication](/docs/replication#monitor-replication). |

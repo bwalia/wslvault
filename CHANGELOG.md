@@ -10,6 +10,77 @@ How versions work:
 - Schema migrations ship inside the Helm chart and run automatically when you upgrade. They are forward-only: rolling back the images does not roll back the schema.
 - **Upgrading from v1.0.34 or earlier?** Before you upgrade, read the whole v1.0.60 entry, and the upgrade notes of every later entry up to the version you are installing.
 
+## v1.0.78 — 18 December 2026
+
+Deployment only: the project's own TEST, ACC and production environments now enforce the internal gRPC token. No change to the services, chart or migrations. If you have not enforced it yet, see `internalAuth.enforce` in [Operations](/docs/operations#hardening-checklist). ([#181](https://github.com/bwalia/wslvault/pull/181))
+
+## v1.0.77 — 18 December 2026
+
+Deployment only: the project's own INT environment enforces the internal gRPC token. No change to the services, chart or migrations; nothing to do. ([#180](https://github.com/bwalia/wslvault/pull/180))
+
+## v1.0.76 — 17 December 2026
+
+### Fixed
+
+- A token signed by a key created just after a service last fetched the key set was refused with `401` (`token signed by an unknown key`) for up to 10 seconds. It happened mostly to a new tenant's first token, and to the first superuser token. A retry a few seconds later worked. A service now waits for its next fetch before refusing an unknown key: up to about 15 seconds (the 10-second minimum between fetches, plus the 5-second fetch timeout). Many requests waiting for the same key share one fetch. ([#177](https://github.com/bwalia/wslvault/pull/177))
+- Requests that arrived while a fetch was running were refused at once, even when that fetch brought their key. This happened most right after a pod started. They are now answered by that fetch. ([#177](https://github.com/bwalia/wslvault/pull/177))
+
+### Changed
+
+- At most 64 requests per process wait for a key set fetch. Past that, a token with an unknown key is refused at once, as before, and counted in the new metric `wslvault_jwks_waits_refused_total`. ([#177](https://github.com/bwalia/wslvault/pull/177))
+- pki-engine, transit-engine and policy-engine now check the token before they read the request body. A request without a valid token answers `401`, even if its body is malformed; before, a malformed body answered `400` first. Every route of these services already required a token. ([#177](https://github.com/bwalia/wslvault/pull/177))
+- mcp-server now verifies the token itself before it forwards a request to the other services. Before, it only checked that a `Bearer` header was present. The other services still verify the token too, and check revocation, which mcp-server does not. ([#177](https://github.com/bwalia/wslvault/pull/177))
+
+### Upgrade notes
+
+- No migration and no configuration change. Pods can roll in any order. Each pod's key cache is in its own process, so old pods keep the old behaviour until they are replaced.
+- A request with a token signed by a key that is not published (forged, or retired) now waits up to about 15 seconds before its `401`, instead of failing at once.
+- Watch `wslvault_jwks_waits_refused_total`. It rises under a flood of forged tokens, or when more than 64 requests with new keys reach one pod at once.
+- mcp-server needs `VAULT_JWKS_URL`, which the chart sets. Without the chart, also give it `VAULT_JWT_SECRET` if identity-service signs with HS256 (it does when it has no database or no crypto-service).
+
+## v1.0.75 — 17 December 2026
+
+Deployment only: the project's release promotion now rolls each release through its INT, TEST, ACC and production environments in turn. No change to the services, chart or migrations; nothing to do. ([#179](https://github.com/bwalia/wslvault/pull/179))
+
+## v1.0.74 — 17 December 2026
+
+### Security
+
+- Kubernetes login in `jwks` mode accepted any service account token signed by the cluster, whatever audience it was issued for, when the role had no `audience`. A token issued to another service could be replayed against WSLVault. A `jwks` role must now have an `audience`. Without one, or with `"audience": ""`, its logins answer `403`, the same answer as an unknown role, and identity-service logs an error that names the role, at startup and at each refused login. Other roles keep working. ([#175](https://github.com/bwalia/wslvault/pull/175))
+- In `jwks` mode, a token without `aud`, `iss` or `exp`, or whose `aud` is neither a string nor a list of strings, passed a role that pins an audience. These are now refused. OIDC ID tokens (gRPC OIDC login and the device flow) whose `aud` can't be read are refused too. ([#175](https://github.com/bwalia/wslvault/pull/175))
+
+### Upgrade notes
+
+- No migration. Only identity-service changes.
+- **Roles the chart renders are unaffected.** The chart always uses TokenReview mode, where the Kubernetes API server checks the audience. `jwks` mode needs a hand-written `VAULT_K8S_CONFIG`.
+- **If you use `jwks` mode,** give every role an `audience`, in this order:
+  1. Switch the role's clients to tokens issued for that audience (the TokenRequest `audiences`, a projected volume's `audience`, or the External Secrets Operator's `serviceAccountRef.audiences`). Older releases accept any audience on such a role, so nothing breaks yet.
+  2. Then add `"audience": "<audience>"` to the role and restart identity-service, which reads `VAULT_K8S_CONFIG` only at startup.
+
+  If you set the audience first, clients still sending tokens without it are refused.
+- After upgrading, check identity-service's startup log for errors naming roles without an audience.
+- TokenReview roles without an `audience` still accept tokens valid for the API server itself. Set `audience` on them too; the chart's `values.yaml` now recommends it.
+
+## v1.0.73 — 17 December 2026
+
+### Fixed
+
+- Reading a soft-deleted version by number (`?version=N`) returned its value. It now answers `404`, as reading a soft-deleted current version already did: on `/v1/secret/data/*` with `{"code": "not_found", …}`, and on `/v1/kv/data/*` with `{"errors": [...]}`. This also applies to the MCP `read_secret` tool with a `version`. Destroyed versions still answer `410`. ([#176](https://github.com/bwalia/wslvault/pull/176))
+
+### Upgrade notes
+
+- No migration and no configuration change. Only secret-engine changes.
+- **There is no undelete.** Once this release is deployed, a soft-deleted version's value can't be read back through any API: not by number, and not by rollback (refused since v1.0.69). It stays in the database until it is destroyed or pruned. If you need such a value back, read it by number before you upgrade.
+- Until every secret-engine pod is replaced, old pods still return a soft-deleted version when it is read by number.
+
+## v1.0.72 — 17 December 2026
+
+Deployment only: the DNS records and edge configuration of the project's own public hosts are now kept in Git. No change to the services, chart or migrations; nothing to do. ([#178](https://github.com/bwalia/wslvault/pull/178))
+
+## v1.0.71 — 17 December 2026
+
+Deployment only: adds the project's own INT environment. No change to the services, chart or migrations; nothing to do. ([#174](https://github.com/bwalia/wslvault/pull/174))
+
 ## v1.0.70 — 17 December 2026
 
 ### Security
