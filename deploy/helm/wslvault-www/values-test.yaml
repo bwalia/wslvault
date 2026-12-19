@@ -7,3 +7,9 @@ ingress:
   hosts: [test-www.wslvault.org]
 opsapi:
   url: https://opsapi.workstation.co.uk
+# On the edge node vps003, like WSLVault's own INT, TEST and ACC: the edge proxy sends this
+# ring's host to vps003's traefik-edge (${ORIGIN_VPS003} in .github/wslproxy/data/rules/prod/),
+# and the whole ring lives on that node.
+tolerations:
+  - { key: node-role.kubernetes.io/edge, operator: Exists, effect: NoSchedule }
+nodes: [vps003]

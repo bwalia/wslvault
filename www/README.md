@@ -58,21 +58,32 @@ and `/api/health` (`{"status":"ok","version":"<tag>","environment":"<ring>"}`).
 
 | ring | host | namespace |
 |---|---|---|
-| int | int-www.wslvault.org | wslvault-www-int |
-| test | test-www.wslvault.org | wslvault-www-test |
-| acc | acc-www.wslvault.org | wslvault-www-acc |
+| int | int-www.wslvault.org (on vps003) | wslvault-www-int |
+| test | test-www.wslvault.org (on vps003) | wslvault-www-test |
+| acc | acc-www.wslvault.org (on vps003) | wslvault-www-acc |
 | prod | www.wslvault.org (edge → `prod-edge.wslvault.org` on vps005/cloud003) | wslvault-www |
 
 One-time setup: apply `deploy/helm/wslvault-www/rings-rbac.yaml`, put the
 `wslvault-www/deployer` kubeconfig in the repo secret `KUBE_CONFIG_DATA_K3S`,
 install an ARC runner set for this repo (label `k3s-linux`, namespace
 `arc-r-wslvault`), add `deploy/ring-promoter/wslvault-www.yaml` to Ring
-Promoter, add wslproxy edge hosts/rules for each host, and in each namespace:
+Promoter, and in each namespace:
 
 ```bash
 kubectl -n <ns> create secret generic wslvault-www \
   --from-literal=REVALIDATE_SECRET="$(openssl rand -hex 32)"
 ```
+
+The int, test and acc hosts are declared in Git, like WSLVault's own INT, TEST
+and ACC: a vhost in `.github/wslproxy/data/servers/prod/` and a rule in
+`.github/wslproxy/data/rules/prod/` each, which send the host to vps003's
+traefik-edge (`${ORIGIN_VPS003}`). `.github/workflows/edge.yml` creates their
+Cloudflare CNAMEs (to `edge.pop0.uk`) and edge vhosts on the next merge to
+`main` that changes those files, and before every Ring Promoter seed, so its
+`CLOUDFLARE_API_TOKEN` must be able to edit the `wslvault.org` zone. Moving
+`www.wslvault.org` itself (and `prod-edge.wslvault.org`, and the apex redirect)
+is a separate change, once the prod ring is verified on the cluster: until
+then it stays on GitHub Pages.
 
 Copy `.env.example` to `.env.local` (dev) or set the same variables on the server:
 
