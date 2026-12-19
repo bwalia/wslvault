@@ -435,10 +435,14 @@ identity-service's gRPC `Authenticate` call also accepts an OIDC ID token, a sig
 | Method | Variables |
 |---|---|
 | OIDC ID token | `VAULT_OIDC_PROVIDERS` |
-| AWS IAM | `VAULT_AWS_IAM_ENABLED`, `VAULT_AWS_STS_ENDPOINT`, `VAULT_AWS_IAM_DEFAULT_POLICIES`, `VAULT_AWS_IAM_BOUND_ROLE_ARNS`, `VAULT_AWS_ACCOUNT_TENANT_MAP` |
+| AWS IAM | `VAULT_AWS_IAM_ENABLED`, `VAULT_AWS_STS_ENDPOINT`, `VAULT_AWS_IAM_DEFAULT_POLICIES`, `VAULT_AWS_IAM_BOUND_ROLE_ARNS`, `VAULT_AWS_ACCOUNT_TENANT_MAP`, `VAULT_AWS_IAM_SERVER_ID_HEADER_VALUE` |
 | Azure Workload Identity | `VAULT_AZURE_WORKLOAD_ENABLED`, `VAULT_AZURE_EXPECTED_AUDIENCE`, `VAULT_AZURE_DEFAULT_POLICIES`, `VAULT_AZURE_BOUND_SUBSCRIPTION_IDS`, `VAULT_AZURE_TENANT_MAP` |
 
-A tenant map (`VAULT_AWS_ACCOUNT_TENANT_MAP`, `VAULT_AZURE_TENANT_MAP`) that is not valid JSON is ignored, so check it when you set it.
+A tenant map (`VAULT_AWS_ACCOUNT_TENANT_MAP`, `VAULT_AZURE_TENANT_MAP`) maps 12-digit AWS account ids, or Azure AD tenant GUIDs, to tenant UUIDs. From v1.0.79, a map that is unset, malformed or empty leaves its method off, and an invalid entry is dropped; identity-service logs an error naming either. Earlier releases ignore a malformed map silently. With `VAULT_AWS_IAM_BOUND_ROLE_ARNS` or `VAULT_AZURE_BOUND_SUBSCRIPTION_IDS` empty, every identity in a mapped account or Azure AD tenant can log in.
+
+An AWS login must forward a signed `GetCallerIdentity` request exactly as an AWS SDK builds it: a POST to the STS endpoint root, with `Content-Type` among the headers. Set `VAULT_AWS_IAM_SERVER_ID_HEADER_VALUE` to bind requests to this server: each must then carry `X-Vault-AWS-IAM-Server-ID` with that value, included in its signature, so a request signed for another server can't be replayed here.
+
+From v1.0.79, a refused login answers `UNAUTHENTICATED` with only "AWS IAM authentication failed", "Azure Workload Identity authentication failed" or "OIDC authentication failed", and identity-service's log says why. An AWS STS outage answers `UNAVAILABLE`, and a method that is not configured answers `FAILED_PRECONDITION`.
 
 There is no client-certificate (mTLS) login. From v1.0.67, `Authenticate` refuses its `mtls` method with `UNIMPLEMENTED`: a certificate sent as data in the request does not prove that the caller holds its private key, and identity-service's gRPC port does not run TLS, so it cannot check one in a handshake either. The `VAULT_MTLS_*` variables are ignored; identity-service logs a warning at startup if `VAULT_MTLS_ENABLED` is set. No HTTP route takes a certificate.
 

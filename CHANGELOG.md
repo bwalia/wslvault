@@ -10,6 +10,34 @@ How versions work:
 - Schema migrations ship inside the Helm chart and run automatically when you upgrade. They are forward-only: rolling back the images does not roll back the schema.
 - **Upgrading from v1.0.34 or earlier?** Before you upgrade, read the whole v1.0.60 entry, and the upgrade notes of every later entry up to the version you are installing.
 
+## v1.0.79 — 19 December 2026
+
+### Security
+
+These are identity-service's gRPC-only login methods: AWS IAM, Azure Workload Identity and OIDC ID tokens, served on its internal gRPC port. The OIDC device flow is also affected.
+
+- An Azure login fetched the claimed Azure AD tenant's discovery document and key set before checking that the tenant was mapped. So any caller could make identity-service fetch, and cache keys, for any tenant id, without limit. An unmapped tenant is now refused before anything is fetched. ([#145](https://github.com/bwalia/wslvault/pull/145))
+- An AWS IAM login forwarded the signed request to STS as given, so a request signed for another STS action ran with its signer's signature. The request must now be exactly a `GetCallerIdentity` call: a POST to the STS endpoint root, with `Content-Type: application/x-www-form-urlencoded` and the body `Action=GetCallerIdentity&Version=2011-06-15`. Framing headers that don't match the body, such as a wrong `Content-Length` or any `Transfer-Encoding`, are refused. ([#145](https://github.com/bwalia/wslvault/pull/145))
+- A `GetCallerIdentity` request signed for another service could be replayed for its ~15-minute life. New, optional `VAULT_AWS_IAM_SERVER_ID_HEADER_VALUE` (HashiCorp Vault's `iam_server_id_header_value`): when set, the request must carry `X-Vault-AWS-IAM-Server-ID` with that value, named in its SigV4 `SignedHeaders`. Unset, nothing changes, and identity-service warns at startup. ([#145](https://github.com/bwalia/wslvault/pull/145))
+- A refused login said which check failed. That revealed which AWS accounts and Azure AD tenants are mapped and which OIDC providers are configured, and passed back STS's error body and the providers' URLs. AWS, Azure and OIDC refusals now answer `UNAUTHENTICATED` with a fixed message: "AWS IAM authentication failed", "Azure Workload Identity authentication failed" or "OIDC authentication failed". The reason is in identity-service's log. Device flow errors keep their HTTP status and `code`, with a fixed `message`. ([#145](https://github.com/bwalia/wslvault/pull/145))
+
+### Changed
+
+- An AWS STS outage (unreachable, timed out, 5xx or throttled) answers `UNAVAILABLE` "AWS STS unavailable", which clients may retry. An Azure AD or OIDC provider out of reach is still refused like any other failure, so that the answer does not reveal which tenants or providers are configured. ([#145](https://github.com/bwalia/wslvault/pull/145))
+- An AWS, Azure or OIDC method that is not configured answers `FAILED_PRECONDITION`. For OIDC this was `UNAVAILABLE`. ([#145](https://github.com/bwalia/wslvault/pull/145))
+- A tenant map (`VAULT_AWS_ACCOUNT_TENANT_MAP`, `VAULT_AZURE_TENANT_MAP`) that is unset, not a JSON object of strings, or empty now leaves its method off, and identity-service logs an error naming the variable. Before, a malformed map was ignored silently, and every login was refused. Each entry is checked: AWS keys must be 12-digit account ids, Azure keys GUIDs, and values tenant UUIDs. A bad entry is dropped with an error, and the rest are kept. ([#145](https://github.com/bwalia/wslvault/pull/145))
+- For AWS and Azure, the client's `tenant_id` is compared with the mapped tenant as a UUID, so any spelling of it (upper case, braces, `urn:`) logs in. The token and response carry the canonical, lowercase id. ([#145](https://github.com/bwalia/wslvault/pull/145))
+- identity-service warns at startup when `VAULT_AWS_IAM_BOUND_ROLE_ARNS` or `VAULT_AZURE_BOUND_SUBSCRIPTION_IDS` is empty, because every identity in a mapped account or Azure AD tenant can then log in. ([#145](https://github.com/bwalia/wslvault/pull/145))
+
+### Upgrade notes
+
+- No migration. Only identity-service changes. The Helm chart sets none of these methods' variables, so an installation that hasn't enabled them through `extraEnv` sees no change.
+- **AWS clients** must forward exactly what an AWS SDK signs for `GetCallerIdentity`, with `Content-Type` among the forwarded headers, posted to the endpoint root (`https://sts.amazonaws.com/`). A client that drops `Content-Type`, or posts to a URL with a path or query, is now refused.
+- **Server ID:** roll it out to the clients first. Each must add `X-Vault-AWS-IAM-Server-ID: <value>` before signing, and forward the standard `Authorization` header unchanged. Then set `VAULT_AWS_IAM_SERVER_ID_HEADER_VALUE`.
+- Anything that matched on the old, detailed refusal messages needs updating. A client that retried OIDC on `UNAVAILABLE` gets `FAILED_PRECONDITION` when OIDC is off.
+- After upgrading, check identity-service's startup log for a disabled method or a dropped map entry.
+- Azure accepts only v2.0 tokens (unchanged). Set `VAULT_AZURE_EXPECTED_AUDIENCE` to the app registration's client id, since the default, `api://wslvault`, matches no real token, and set `"requestedAccessTokenVersion": 2` in the app manifest.
+
 ## v1.0.78 — 18 December 2026
 
 Deployment only: the project's own TEST, ACC and production environments now enforce the internal gRPC token. No change to the services, chart or migrations. If you have not enforced it yet, see `internalAuth.enforce` in [Operations](/docs/operations#hardening-checklist). ([#181](https://github.com/bwalia/wslvault/pull/181))
