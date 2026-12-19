@@ -1,37 +1,22 @@
 import Link from "next/link";
 
-import { Suspense } from "react";
-
-import { getAllArticles, relatedTo, type ArticleDetail } from "@/lib/articles";
+import type { ArticleDetail } from "@/lib/articles";
+import { slugifyHeadings, type TocItem } from "@/lib/blog-archive";
 import { isoDay } from "@/lib/format";
 import { ArticleBody } from "./ArticleBody";
+import { ArticleSidebar, PAGE_IDS } from "./ArticleSidebar";
 import { AuthorBadge } from "./AuthorBadge";
-import { BlogSidebar } from "./BlogSidebar";
 import { CtaBand } from "./CtaBand";
-import { PostCard } from "./PostCard";
-import { RelatedSkeleton, SidebarSkeleton } from "./Skeletons";
-
-/** Streamed after the article itself: they need every post in the namespace. */
-async function AsyncSidebar() {
-  const { articles } = await getAllArticles();
-  return <BlogSidebar articles={articles} />;
-}
-
-async function RelatedPosts({ article }: { article: ArticleDetail }) {
-  const { articles } = await getAllArticles();
-  const related = relatedTo(article, articles);
-  if (!related.length) return null;
-  return (
-    <section className="related" aria-labelledby="related">
-      <h2 id="related" className="related-title">Related posts</h2>
-      <div className="post-list">
-        {related.map((a) => <PostCard key={a.slug} article={a} />)}
-      </div>
-    </section>
-  );
-}
+import { TableOfContents } from "./TableOfContents";
 
 export function ArticleView({ article }: { article: ArticleDetail }) {
+  // Heading ids are added here, on the server, so TOC links work without JS.
+  const { html, toc: bodyToc } = slugifyHeadings(article.content, PAGE_IDS);
+  const toc: TocItem[] = [
+    ...bodyToc,
+    ...(article.faq.length ? [{ id: "faq", text: "Frequently asked questions", level: 2 as const }] : []),
+    ...(article.sources.length ? [{ id: "sources", text: "Sources", level: 2 as const }] : []),
+  ];
   return (
     <>
       <section className="blog-hero article-hero">
@@ -64,13 +49,19 @@ export function ArticleView({ article }: { article: ArticleDetail }) {
       </section>
 
       <div className="blog-body">
-        <div className="wrap blog-grid">
+        <div className="wrap blog-grid blog-grid-side">
           <article className="blog-main article-main">
             {article.coverImage ? (
               // eslint-disable-next-line @next/next/no-img-element
               <img className="article-cover" src={article.coverImage} alt={article.title} />
             ) : null}
-            <ArticleBody html={article.content} embeds={article.embeds} />
+            {toc.length >= 2 ? (
+              <details className="toc-inline">
+                <summary>On this page</summary>
+                <TableOfContents items={toc} label="Table of contents" />
+              </details>
+            ) : null}
+            <ArticleBody html={html} embeds={article.embeds} />
 
             {article.faq.length ? (
               <section className="article-faq" aria-labelledby="faq">
@@ -98,14 +89,8 @@ export function ArticleView({ article }: { article: ArticleDetail }) {
                 </ol>
               </section>
             ) : null}
-
-            <Suspense fallback={<RelatedSkeleton />}>
-              <RelatedPosts article={article} />
-            </Suspense>
           </article>
-          <Suspense fallback={<SidebarSkeleton />}>
-            <AsyncSidebar />
-          </Suspense>
+          <ArticleSidebar article={article} toc={toc} />
         </div>
       </div>
       <CtaBand heading="Questions about this post?" text="Talk to the team behind WSLVault about your setup." />

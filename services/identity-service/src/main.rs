@@ -5,7 +5,12 @@
 //! run concurrently inside the same tokio runtime and honour the same
 //! graceful-shutdown signal (SIGTERM or Ctrl-C).
 
-use std::{net::SocketAddr, str::FromStr, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    net::SocketAddr,
+    str::FromStr,
+    sync::Arc,
+};
 
 use axum::Router;
 use tokio::{signal, sync::oneshot};
@@ -220,8 +225,19 @@ async fn main() -> Result<(), anyhow::Error> {
                 .as_str(),
             "true" | "1" | "yes"
         );
-        if enabled {
-            let mut config = aws_iam::AwsIamConfig::default();
+        let map_var = "VAULT_AWS_ACCOUNT_TENANT_MAP";
+        if !enabled {
+            warn!("AWS IAM authentication disabled (set VAULT_AWS_IAM_ENABLED=true to enable)");
+            None
+        } else if let Some(account_tenant_map) = tenant_map(
+            map_var,
+            std::env::var(map_var).ok().as_deref(),
+            aws_account_id,
+        ) {
+            let mut config = aws_iam::AwsIamConfig {
+                account_tenant_map,
+                ..aws_iam::AwsIamConfig::default()
+            };
             if let Ok(endpoint) = std::env::var("VAULT_AWS_STS_ENDPOINT") {
                 config.sts_endpoint = endpoint;
             }
@@ -239,11 +255,21 @@ async fn main() -> Result<(), anyhow::Error> {
                     .filter(|s| !s.is_empty())
                     .collect();
             }
-            // Parse account→tenant mapping from JSON: {"123456789012":"tenant-uuid",...}
-            if let Ok(mapping_json) = std::env::var("VAULT_AWS_ACCOUNT_TENANT_MAP") {
-                if let Ok(map) = serde_json::from_str(&mapping_json) {
-                    config.account_tenant_map = map;
-                }
+            if config.bound_iam_role_arns.is_empty() {
+                warn!(
+                    accounts = ?config.account_tenant_map.keys().collect::<Vec<_>>(),
+                    "VAULT_AWS_IAM_BOUND_ROLE_ARNS is empty: every IAM principal in these \
+                     AWS accounts can log in"
+                );
+            }
+            config.server_id_header_value = std::env::var("VAULT_AWS_IAM_SERVER_ID_HEADER_VALUE")
+                .ok()
+                .filter(|v| !v.is_empty());
+            if config.server_id_header_value.is_none() {
+                warn!(
+                    "VAULT_AWS_IAM_SERVER_ID_HEADER_VALUE is not set: a login request signed \
+                     for another server is accepted here"
+                );
             }
             info!("AWS IAM authentication enabled");
             Some(Arc::new(aws_iam::AwsIamManager::new(config).map_err(
@@ -253,7 +279,6 @@ async fn main() -> Result<(), anyhow::Error> {
                 },
             )?))
         } else {
-            warn!("AWS IAM authentication disabled (set VAULT_AWS_IAM_ENABLED=true to enable)");
             None
         }
     };
@@ -267,8 +292,19 @@ async fn main() -> Result<(), anyhow::Error> {
                 .as_str(),
             "true" | "1" | "yes"
         );
-        if enabled {
-            let mut config = azure_workload::AzureWorkloadConfig::default();
+        let map_var = "VAULT_AZURE_TENANT_MAP";
+        if !enabled {
+            warn!("Azure Workload Identity disabled (set VAULT_AZURE_WORKLOAD_ENABLED=true to enable)");
+            None
+        } else if let Some(azure_tenant_map) = tenant_map(
+            map_var,
+            std::env::var(map_var).ok().as_deref(),
+            azure_tenant_id,
+        ) {
+            let mut config = azure_workload::AzureWorkloadConfig {
+                azure_tenant_map,
+                ..azure_workload::AzureWorkloadConfig::default()
+            };
             if let Ok(audience) = std::env::var("VAULT_AZURE_EXPECTED_AUDIENCE") {
                 config.expected_audience = audience;
             }
@@ -286,11 +322,12 @@ async fn main() -> Result<(), anyhow::Error> {
                     .filter(|s| !s.is_empty())
                     .collect();
             }
-            // Parse Azure tenant→wslvault tenant mapping from JSON
-            if let Ok(mapping_json) = std::env::var("VAULT_AZURE_TENANT_MAP") {
-                if let Ok(map) = serde_json::from_str(&mapping_json) {
-                    config.azure_tenant_map = map;
-                }
+            if config.bound_subscription_ids.is_empty() {
+                warn!(
+                    azure_tenants = ?config.azure_tenant_map.keys().collect::<Vec<_>>(),
+                    "VAULT_AZURE_BOUND_SUBSCRIPTION_IDS is empty: every identity in these \
+                     Azure AD tenants with a token for the audience can log in"
+                );
             }
             info!("Azure Workload Identity authentication enabled");
             Some(Arc::new(
@@ -300,7 +337,6 @@ async fn main() -> Result<(), anyhow::Error> {
                 })?,
             ))
         } else {
-            warn!("Azure Workload Identity disabled (set VAULT_AZURE_WORKLOAD_ENABLED=true to enable)");
             None
         }
     };
@@ -793,6 +829,83 @@ async fn main() -> Result<(), anyhow::Error> {
     Ok(())
 }
 
+/// The `{"<AWS account or Azure AD tenant id>": "<wslvault tenant id>"}` map
+/// in `var`, which a login method takes every tenant from. `canonical_id`
+/// gives an id's one spelling, or `None` when it is not an id that method
+/// uses.
+///
+/// `None`, logged as an error, when it is unset, is not a JSON object of
+/// strings, or maps nothing: the caller then leaves the method off. A bad map
+/// used to be dropped without a word, leaving the method on and refusing
+/// every login. Not fatal: this service also serves every other login.
+///
+/// Ids and tenant ids are kept in their canonical spelling, the one clients
+/// and tokens use: any other never matched, refusing every login. An entry
+/// with an invalid id or tenant id is dropped with an error, and so is an id
+/// mapped to two tenants under different spellings: which one won would
+/// depend on hash order. (A key repeated verbatim is not seen: the JSON
+/// parser keeps the last.)
+fn tenant_map(
+    var: &str,
+    json: Option<&str>,
+    canonical_id: fn(&str) -> Option<String>,
+) -> Option<HashMap<String, String>> {
+    let Some(json) = json else {
+        error!(variable = var, "not set; this login method stays disabled");
+        return None;
+    };
+    let raw: HashMap<String, String> = match serde_json::from_str(json) {
+        Ok(raw) => raw,
+        Err(e) => {
+            error!(
+                variable = var,
+                error = %e,
+                "not a JSON object of strings; this login method stays disabled"
+            );
+            return None;
+        }
+    };
+    let (mut map, mut ambiguous) = (HashMap::new(), HashSet::new());
+    for (id, tenant) in raw {
+        let Some(key) = canonical_id(&id) else {
+            error!(variable = var, %id, "not an id this login method uses; entry ignored");
+            continue;
+        };
+        let Ok(tenant) = uuid::Uuid::parse_str(&tenant).map(|t| t.to_string()) else {
+            error!(variable = var, %id, %tenant, "tenant id is not a UUID; entry ignored");
+            continue;
+        };
+        if map
+            .insert(key.clone(), tenant.clone())
+            .is_some_and(|other| other != tenant)
+        {
+            ambiguous.insert(key);
+        }
+    }
+    for id in ambiguous {
+        error!(variable = var, %id, "mapped to two tenants; entry ignored");
+        map.remove(&id);
+    }
+    if map.is_empty() {
+        error!(
+            variable = var,
+            "maps nothing to a tenant; this login method stays disabled"
+        );
+        return None;
+    }
+    Some(map)
+}
+
+/// An AWS account id: twelve digits.
+fn aws_account_id(id: &str) -> Option<String> {
+    (id.len() == 12 && id.bytes().all(|b| b.is_ascii_digit())).then(|| id.to_string())
+}
+
+/// An Azure AD tenant id: a GUID, spelled as tokens spell `tid`.
+fn azure_tenant_id(id: &str) -> Option<String> {
+    uuid::Uuid::parse_str(id).ok().map(|id| id.to_string())
+}
+
 /// Waits for SIGTERM (Unix) or Ctrl-C (all platforms), whichever arrives first.
 async fn wait_for_shutdown_signal() {
     let ctrl_c = async {
@@ -815,5 +928,78 @@ async fn wait_for_shutdown_signal() {
     tokio::select! {
         _ = ctrl_c => {},
         _ = sigterm => {},
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{aws_account_id, azure_tenant_id, tenant_map};
+
+    const TENANT: &str = "01a1d5fc-3bf9-7d73-a62d-b56cf842bf48";
+    const AZURE_TID: &str = "5d9a3c1e-2b4f-4e6a-9c8d-7f1e0a2b3c4d";
+
+    #[test]
+    fn a_bad_tenant_map_disables_the_method() {
+        for json in [
+            None,
+            Some(""),
+            Some("{\"123456789012\": "),
+            Some("[\"123456789012\"]"),
+            Some("{\"123456789012\": 7}"),
+            Some("{}"),
+            Some("{\"123456789012\": \"acme\"}"),
+            Some(&format!(r#"{{"12345": "{TENANT}"}}"#)),
+        ] {
+            assert_eq!(tenant_map("VAR", json, aws_account_id), None, "{json:?}");
+        }
+    }
+
+    #[test]
+    fn an_invalid_entry_is_dropped_alone() {
+        let json = format!(
+            r#"{{"123456789012": "{TENANT}", "210987654321": "acme",
+                "1234567890123": "{TENANT}", "12345678901a": "{TENANT}"}}"#
+        );
+        let map = tenant_map("VAR", Some(&json), aws_account_id).unwrap();
+        assert_eq!(map.len(), 1);
+        assert_eq!(map["123456789012"], TENANT);
+
+        let json = format!(r#"{{"{AZURE_TID}": "{TENANT}", "contoso": "{TENANT}"}}"#);
+        let map = tenant_map("VAR", Some(&json), azure_tenant_id).unwrap();
+        assert_eq!(map.len(), 1);
+    }
+
+    /// Clients send, and tokens carry, the lowercase hyphenated form; an id
+    /// kept in any other never matched.
+    #[test]
+    fn ids_are_kept_in_their_canonical_spelling() {
+        let simple: String = TENANT.split('-').collect();
+        for tenant in [
+            TENANT.to_uppercase(),
+            format!("{{{TENANT}}}"),
+            format!("urn:uuid:{TENANT}"),
+            simple,
+        ] {
+            let json = format!(r#"{{"{}": "{tenant}"}}"#, AZURE_TID.to_uppercase());
+            let map = tenant_map("VAR", Some(&json), azure_tenant_id).unwrap();
+            assert_eq!(
+                map.get(AZURE_TID).map(String::as_str),
+                Some(TENANT),
+                "{tenant}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_id_mapped_to_two_tenants_is_dropped() {
+        let other = "0b6f2e1d-9a8c-4b7e-8d6f-5e4d3c2b1a09";
+        let upper = AZURE_TID.to_uppercase();
+        let json = format!(r#"{{"{AZURE_TID}": "{TENANT}", "{upper}": "{other}"}}"#);
+        assert_eq!(tenant_map("VAR", Some(&json), azure_tenant_id), None);
+
+        // Two spellings of the same mapping are one mapping.
+        let json = format!(r#"{{"{AZURE_TID}": "{TENANT}", "{upper}": "{TENANT}"}}"#);
+        let map = tenant_map("VAR", Some(&json), azure_tenant_id).unwrap();
+        assert_eq!(map.len(), 1);
     }
 }

@@ -56,7 +56,7 @@ use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::sync::RwLock;
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 use crate::{oidc::OidcManager, token::TokenManager};
 
@@ -125,6 +125,48 @@ impl DeviceFlowError {
             DeviceFlowError::TokenIssuance(e) => e.code(),
         }
     }
+
+    /// The message a caller is given. `Display` carries the detail, for the
+    /// log only: as for the gRPC OIDC login (`grpc.rs`), it gave back the
+    /// IdP's endpoint URLs and its own error text, the issuer and JWKS URLs,
+    /// the kid and the claim that carries the tenant. The status and `code`
+    /// still say which step failed.
+    fn public_message(&self) -> String {
+        match self {
+            DeviceFlowError::ProviderNotFound(_) => {
+                "the device flow's OIDC provider is not configured".into()
+            }
+            DeviceFlowError::DeviceAuthFailed(_) => {
+                "the OIDC provider did not start a device authorization".into()
+            }
+            DeviceFlowError::TokenExchangeFailed(_) => {
+                "the token exchange with the OIDC provider failed".into()
+            }
+            DeviceFlowError::IdTokenValidation(_) => "OIDC authentication failed".into(),
+            // Fixed text already, and the detail of TokenIssuance is logged
+            // where it is raised.
+            DeviceFlowError::DeviceCodeExpired
+            | DeviceFlowError::AuthorizationPending
+            | DeviceFlowError::SlowDown { .. }
+            | DeviceFlowError::TokenIssuance(_) => self.to_string(),
+        }
+    }
+
+    /// Logs a failed start or poll: at `error` when the fault is the IdP's or
+    /// the configuration's, at `warn` when the caller's login was refused.
+    fn log(&self, step: &str) {
+        let detail = self.to_string();
+        let detail = crate::grpc::clip(&detail);
+        match self {
+            DeviceFlowError::AuthorizationPending => {}
+            DeviceFlowError::ProviderNotFound(_)
+            | DeviceFlowError::DeviceAuthFailed(_)
+            | DeviceFlowError::TokenExchangeFailed(_) => {
+                error!(step, error = ?detail, "device flow failed")
+            }
+            _ => warn!(step, error = ?detail, "device flow failed"),
+        }
+    }
 }
 
 impl IntoResponse for DeviceFlowError {
@@ -132,12 +174,12 @@ impl IntoResponse for DeviceFlowError {
         let body = match &self {
             DeviceFlowError::SlowDown { interval_hint_secs } => serde_json::json!({
                 "code": self.error_code(),
-                "message": self.to_string(),
+                "message": self.public_message(),
                 "interval_hint_secs": interval_hint_secs,
             }),
             _ => serde_json::json!({
                 "code": self.error_code(),
-                "message": self.to_string(),
+                "message": self.public_message(),
             }),
         };
         (self.status_code(), Json(body)).into_response()
@@ -620,7 +662,7 @@ pub async fn handle_device_start(
     match state.manager.start().await {
         Ok(response) => (StatusCode::OK, Json(response)).into_response(),
         Err(err) => {
-            warn!(error = %err, "device flow start failed");
+            err.log("start");
             err.into_response()
         }
     }
@@ -642,12 +684,9 @@ pub async fn handle_device_poll(
     {
         Ok(response) => (StatusCode::OK, Json(response)).into_response(),
         Err(err) => {
-            // AuthorizationPending is not a user-visible error; log at debug only.
-            if matches!(err, DeviceFlowError::AuthorizationPending) {
-                // Still return 202 to the client.
-            } else {
-                warn!(error = %err, "device flow poll failed");
-            }
+            // AuthorizationPending is the normal answer until the user acts;
+            // `log` skips it, and the client still gets 202.
+            err.log("poll");
             err.into_response()
         }
     }
@@ -800,6 +839,170 @@ mod tests {
         assert_eq!(
             DeviceFlowError::DeviceCodeExpired.status_code(),
             StatusCode::GONE
+        );
+    }
+
+    /// A failed start or poll keeps its status and code, but its message is
+    /// fixed: the detail (the IdP's URLs and error text, the ID token's
+    /// problem) is for the log.
+    #[tokio::test]
+    async fn a_failure_answers_without_its_detail() {
+        let detail = "DETAIL https://idp.internal:8443/jwks kid 'k9' claim 'tenant_id'";
+        for (err, status, code, message) in [
+            (
+                DeviceFlowError::ProviderNotFound(detail.into()),
+                StatusCode::NOT_FOUND,
+                "provider_not_found",
+                "the device flow's OIDC provider is not configured",
+            ),
+            (
+                DeviceFlowError::DeviceAuthFailed(detail.into()),
+                StatusCode::BAD_GATEWAY,
+                "device_auth_failed",
+                "the OIDC provider did not start a device authorization",
+            ),
+            (
+                DeviceFlowError::TokenExchangeFailed(detail.into()),
+                StatusCode::BAD_GATEWAY,
+                "token_exchange_failed",
+                "the token exchange with the OIDC provider failed",
+            ),
+            (
+                DeviceFlowError::IdTokenValidation(detail.into()),
+                StatusCode::UNAUTHORIZED,
+                "id_token_validation_failed",
+                "OIDC authentication failed",
+            ),
+        ] {
+            assert!(err.to_string().contains(detail), "the log keeps it: {err}");
+            let response = err.into_response();
+            assert_eq!(response.status(), status, "{code}");
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(
+                body,
+                serde_json::json!({ "code": code, "message": message }),
+                "{code}"
+            );
+        }
+    }
+
+    /// An ID token the provider issued but that does not validate here (here,
+    /// for another audience) is refused with the fixed message, through the
+    /// whole poll.
+    #[tokio::test]
+    async fn an_invalid_id_token_is_refused_without_its_detail() {
+        use axum::routing::get;
+        use base64::Engine as _;
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+        use serde_json::json;
+
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).unwrap();
+        let public = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let x = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(public.public_key());
+        let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::EdDSA);
+        header.kid = Some("k1".into());
+        let now = chrono::Utc::now().timestamp();
+        let id_token = jsonwebtoken::encode(
+            &header,
+            &json!({
+                "iss": "https://idp.test", "aud": "another-client", "sub": "u1",
+                "iat": now, "exp": now + 300, "tenant_id": "t1",
+            }),
+            &jsonwebtoken::EncodingKey::from_ed_der(pkcs8.as_ref()),
+        )
+        .unwrap();
+        let jwks = json!({"keys": [{
+            "kty": "OKP", "crv": "Ed25519", "x": x, "kid": "k1", "alg": "EdDSA",
+        }]});
+        let idp = Router::new()
+            .route(
+                "/device",
+                post(|| async {
+                    Json(json!({
+                        "device_code": "dc", "user_code": "U",
+                        "verification_uri": "https://idp.test/device", "expires_in": 600,
+                    }))
+                }),
+            )
+            .route(
+                "/token",
+                post(move || {
+                    let id_token = id_token.clone();
+                    async move { Json(json!({ "id_token": id_token })) }
+                }),
+            )
+            .route(
+                "/jwks",
+                get(move || {
+                    let jwks = jwks.clone();
+                    async move { Json(jwks) }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, idp).await });
+
+        let provider = crate::oidc::OidcProviderConfig {
+            issuer: "https://idp.test".into(),
+            client_id: "wslvault".into(),
+            client_secret: None,
+            jwks_uri: Some(format!("{base}/jwks")),
+            claims_mapping: crate::oidc::ClaimsMapping {
+                tenant_id_claim: None,
+                policies_claim: None,
+                default_policies: None,
+            },
+        };
+        let flow = DeviceFlowManager::new(
+            DeviceOidcConfig {
+                provider_name: "corp".into(),
+                client_id: "wslvault".into(),
+                client_secret: None,
+                scopes: None,
+                device_authorization_endpoint: Some(format!("{base}/device")),
+                token_endpoint: Some(format!("{base}/token")),
+            },
+            Arc::new(OidcManager::new(HashMap::from([(
+                "corp".to_string(),
+                provider,
+            )]))),
+        );
+        let state = DeviceFlowState {
+            manager: Arc::new(flow),
+            token_manager: TokenManager::new(b"device-flow-test-secret-at-least-32-bytes"),
+            signing_keys: None,
+        };
+
+        let started = state.manager.start().await.unwrap();
+        let err = state
+            .manager
+            .poll(&started.device_code, &state.token_manager, None)
+            .await
+            .expect_err("an ID token for another audience is refused");
+        assert!(
+            matches!(err, DeviceFlowError::IdTokenValidation(_)),
+            "{err}"
+        );
+
+        let response = handle_device_poll(
+            State(state),
+            Json(DevicePollRequest {
+                device_code: started.device_code,
+            }),
+        )
+        .await
+        .into_response();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            body,
+            json!({ "code": "id_token_validation_failed", "message": "OIDC authentication failed" })
         );
     }
 
