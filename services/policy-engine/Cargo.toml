@@ -2,6 +2,7 @@
 name = "policy-engine"
 version = "0.1.0"
 edition = "2021"
+rust-version.workspace = true
 description = "RBAC policy evaluation engine with compiled in-memory lookup"
 license = "Apache-2.0"
 

@@ -10,15 +10,19 @@
 //! - Unified error hierarchy
 
 pub mod auth;
+pub mod client_ip;
 pub mod config;
 pub mod crypto;
 pub mod error;
+pub mod grpc_auth;
 pub mod grpc_channel;
 pub mod metrics;
 pub mod middleware;
 pub mod seal;
 pub mod traits;
 pub mod types;
+pub mod url_path;
+pub mod webhook;
 
 // Re-export the most commonly used types at crate root for ergonomics.
 pub use error::VaultError;

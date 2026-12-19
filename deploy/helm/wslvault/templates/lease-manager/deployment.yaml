@@ -45,6 +45,7 @@ spec:
       {{- end }}
       serviceAccountName: {{ include "wslvault.serviceAccountName" . }}
       {{- include "wslvault.podSecurityContext" . | nindent 6 }}
+      {{- include "wslvault.waitForMigrations" . | nindent 6 }}
       containers:
         - name: lease-manager
           image: {{ include "wslvault.image" (dict "image" .Values.leaseManager.image "context" $) }}
@@ -58,6 +59,9 @@ spec:
               containerPort: {{ .Values.leaseManager.grpcPort }}
               protocol: TCP
           env:
+            # Shared token on internal gRPC calls. Optional: while the key is
+            # absent the gRPC ports stay unauthenticated (the services log it).
+            {{- include "wslvault.internalTokenEnv" . | nindent 12 }}
             - name: HTTP_PORT
               value: {{ .Values.leaseManager.httpPort | quote }}
             - name: GRPC_PORT
@@ -68,6 +72,10 @@ spec:
                   name: {{ include "wslvault.dbCredentialsSecretName" . }}
                   key: {{ include "wslvault.dbAppPasswordSecretKey" . }}
                   optional: false
+            # Origin region of any replication event this service's writes
+            # emit; unset, they say 'default' or 'unknown'.
+            - name: REGION_ID
+              value: {{ include "wslvault.regionId" $ | quote }}
             - name: DATABASE_URL
               value: {{ printf "postgresql://%s:$(DB_PASSWORD)@%s:%s/%s"
                           (include "wslvault.dbAppUser" .)
@@ -82,6 +90,10 @@ spec:
                   optional: false
             - name: VAULT_JWKS_URL
               value: "http://{{ include "wslvault.componentFullname" (dict "component" "identity-service" "context" $) }}:8082/v1/identity/.well-known/jwks.json"
+            {{- with $.Values.identityService.adminPolicy }}
+            - name: VAULT_ADMIN_POLICY
+              value: {{ . | quote }}
+            {{- end }}
             - name: IDENTITY_SERVICE_GRPC
               value: {{ printf "http://%s:%s"
                           (include "wslvault.componentFullname" (dict "component" "identity-service" "context" $))

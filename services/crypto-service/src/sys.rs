@@ -122,6 +122,35 @@ async fn init(State(state): State<Arc<SysState>>, body: Option<Json<InitRequest>
         );
     };
 
+    // The in-memory seal only knows about this process. A vault that ran on
+    // VAULT_ROOT_KEY and restarted without it looks uninitialized here, while
+    // every KEK in the database is still wrapped under that key.
+    let existing = match pool
+        .begin_cross_tenant("sys/init: a wrapped key in any tenant blocks a second root key")
+        .await
+    {
+        Ok(mut scope) => wslvault_storage::seal_store::any_wrapped_key(scope.conn()).await,
+        Err(e) => Err(e),
+    };
+    match existing {
+        Ok(false) => {}
+        Ok(true) => {
+            return err(
+                StatusCode::CONFLICT,
+                "keys already exist under a root key this vault does not hold \
+                 (VAULT_ROOT_KEY?); initialising would mint a second root key and \
+                 orphan every one of them",
+            )
+        }
+        Err(e) => {
+            error!(error = %e, "could not check for existing keys before init");
+            return err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("could not check for existing keys, vault is NOT initialized: {e}"),
+            );
+        }
+    }
+
     let (result, material) = match state
         .seal
         .init(req.secret_shares, req.secret_threshold)
@@ -135,7 +164,13 @@ async fn init(State(state): State<Arc<SysState>>, body: Option<Json<InitRequest>
     // be handed shares for a root key that was never stored.
     if let Err(e) = wslvault_storage::seal_store::save_initial(pool, &material).await {
         error!(error = %e, "failed to persist seal configuration");
-        state.seal.seal().await;
+        // Another replica may have initialized first: adopt what is stored.
+        // Otherwise forget ours, so this process is not "initialized" with
+        // shares nobody was given.
+        match wslvault_storage::seal_store::load(pool).await {
+            Ok(Some(stored)) => state.seal.load(stored).await,
+            _ => state.seal.abandon_init().await,
+        }
         return err(
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("seal configuration could not be stored, vault is NOT initialized: {e}"),
@@ -177,23 +212,17 @@ async fn unseal(State(state): State<Arc<SysState>>, Json(req): Json<UnsealReques
     if was_sealed && !status.sealed {
         info!("vault unsealed; warm-loading keys");
         if let Err(e) = state.kek_store.load_from_db().await {
-            error!(error = %e, "failed to warm-load keys after unseal");
-            // Not fatal: lazy hydration fetches keys on demand. Say so rather
-            // than reporting a clean unseal and degrading silently.
-            return (
-                StatusCode::OK,
-                Json(serde_json::json!({
-                    "sealed": status.sealed,
-                    "initialized": status.initialized,
-                    "threshold": status.threshold,
-                    "shares": status.shares,
-                    "progress": status.progress,
-                    "warning": format!(
-                        "unsealed, but key warm-load failed ({e}); keys will be loaded on demand"
-                    ),
-                })),
-            )
-                .into_response();
+            // Fail closed: a root key under which no stored KEK unwraps is the
+            // wrong key, and serving would mint KEKs under it. Drop whatever
+            // the partial load cached, as a seal does. This used to answer 200
+            // with a warning.
+            error!(error = %e, "failed to warm-load keys after unseal — re-sealing");
+            state.seal.seal().await;
+            state.kek_store.forget_keys().await;
+            return err(
+                StatusCode::SERVICE_UNAVAILABLE,
+                format!("key warm-load failed ({e}); vault re-sealed, retry the unseal"),
+            );
         }
     }
 
@@ -217,6 +246,7 @@ async fn seal(State(state): State<Arc<SysState>>, headers: HeaderMap) -> Respons
     }
 
     state.seal.seal().await;
+    state.kek_store.forget_keys().await;
     warn!("vault SEALED by operator request; crypto operations will fail until unsealed");
     (StatusCode::OK, Json(state.seal.status().await)).into_response()
 }

@@ -33,6 +33,20 @@ type SecretDeleteRequest struct {
 	Versions []int `json:"versions"`
 }
 
+// RotationSchedule is a secret's rotation schedule, as every
+// /v1/secret/rotation-schedule call answers it. IntervalSeconds, WebhookURL and
+// NextRotationAt are nil while no schedule is set.
+type RotationSchedule struct {
+	Path string `json:"path"`
+	// SecretType is ROTATION_REQUIRED while a schedule is set.
+	SecretType      string  `json:"secret_type"`
+	IntervalSeconds *int64  `json:"interval_seconds"`
+	WebhookURL      *string `json:"webhook_url"`
+	// NextRotationAt is the RFC-3339 time the reminder is due.
+	NextRotationAt *string `json:"next_rotation_at"`
+	LastRotatedAt  *string `json:"last_rotated_at"`
+}
+
 // ---------------------------------------------------------------------------
 // Policy types
 // ---------------------------------------------------------------------------
@@ -85,17 +99,21 @@ type AuditQueryFilters struct {
 	Offset int
 }
 
-// AuditEvent is a single immutable audit log record.
+// AuditEvent is a single immutable audit log record, as audit-service
+// returns it from GET /v1/audit/events.
 type AuditEvent struct {
-	ID            string `json:"id"`
-	TenantID      string `json:"tenant_id"`
-	PrincipalID   string `json:"principal_id"`
-	Action        string `json:"action"`
-	Resource      string `json:"resource"`
-	Outcome       string `json:"outcome"`
-	OutcomeDetail string `json:"outcome_detail,omitempty"`
-	ClientIP      string `json:"client_ip,omitempty"`
-	Timestamp     string `json:"timestamp"`
+	EventID       string      `json:"event_id"`
+	Principal     string      `json:"principal"`
+	Action        string      `json:"action"`
+	Resource      string      `json:"resource"`
+	Outcome       string      `json:"outcome"`
+	OutcomeDetail string      `json:"outcome_detail,omitempty"`
+	IPAddress     string      `json:"ip_address,omitempty"`
+	Metadata      interface{} `json:"metadata,omitempty"`
+	// Verified reports whether the record's signature checked out when it was
+	// read back. Nil when the server did not check.
+	Verified  *bool  `json:"verified,omitempty"`
+	Timestamp string `json:"timestamp"`
 }
 
 // AuditQueryResponse is the paginated response from an audit event query.
@@ -160,11 +178,6 @@ type TransitSignResponse struct {
 // TransitVerifyResponse is the response from a transit verify call.
 type TransitVerifyResponse struct {
 	Valid bool `json:"valid"`
-}
-
-// TransitHashResponse is the response from a transit hash call.
-type TransitHashResponse struct {
-	Hash string `json:"hash"`
 }
 
 // TransitHmacResponse is the response from a transit HMAC call.

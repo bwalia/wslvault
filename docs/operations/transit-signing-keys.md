@@ -25,7 +25,7 @@ rejected; it never falls back to AES.
 ```bash
 curl -sX POST "$VAULT_ADDR/v1/transit/sign/agent-idp" \
   -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
-  -d "{\"data\":\"$(printf %s "$SIGNING_INPUT" | base64)\"}"
+  -d "{\"data\":\"$(printf %s "$SIGNING_INPUT" | base64 | tr -d '\n')\"}"
 # → {"signature":"vault:v1:n7P3…p4Ag","key_version":1,"kid":"agent-idp:v1","algorithm":"EdDSA"}
 ```
 
@@ -67,7 +67,7 @@ signed under the old version, then retire it.
 ```bash
 curl -sX POST "$VAULT_ADDR/v1/transit/hmac/agent-secret" \
   -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
-  -d "{\"data\":\"$(printf %s "$SECRET" | base64)\"}"
+  -d "{\"data\":\"$(printf %s "$SECRET" | base64 | tr -d '\n')\"}"
 # → {"hmac":"vault:v1:17c9…a6d7","key_version":1}
 ```
 

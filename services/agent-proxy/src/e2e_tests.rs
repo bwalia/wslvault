@@ -163,8 +163,9 @@ async fn harness() -> Harness {
     }
 }
 
+/// The form identity-service issues; the route's pattern predates the prefix.
 fn agent() -> String {
-    mint("agents:claude-coder", TENANT, &["agent-claude"], 3600)
+    mint("k8s:agents:claude-coder", TENANT, &["agent-claude"], 3600)
 }
 
 #[tokio::test]
@@ -238,7 +239,7 @@ async fn bindings_are_enforced() {
             "tenant_mismatch",
         ),
         (
-            mint("agents:rogue", TENANT, &["agent-claude"], 3600),
+            mint("k8s:agents:rogue", TENANT, &["agent-claude"], 3600),
             403,
             "principal_denied",
         ),

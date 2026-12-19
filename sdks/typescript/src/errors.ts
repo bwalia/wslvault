@@ -74,3 +74,38 @@ export class VaultConnectionError extends VaultError {
     super(message);
   }
 }
+
+/**
+ * A path or name contains a "." or ".." segment; nothing was sent.
+ */
+export class VaultInvalidPathError extends VaultError {
+  constructor(public readonly path: string) {
+    super(`${JSON.stringify(path)} must not contain empty, '.' or '..' segments`);
+  }
+}
+
+/**
+ * The API key requires MFA: the server sent a challenge instead of a token.
+ *
+ * Finish the login with `WslVaultClient.loginWithMfa`, passing
+ * {@link challenge} and a code from the key's authenticator app within
+ * {@link expiresInSeconds}.
+ */
+export class VaultMfaRequiredError extends VaultError {
+  /**
+   * Identifies the pending login. Single-use. Not enumerable, so
+   * `console.log` and `JSON.stringify` of the error leave it out.
+   */
+  declare readonly challenge: string;
+
+  constructor(
+    challenge: string,
+    /** How long the challenge stays valid. */
+    public readonly expiresInSeconds: number,
+  ) {
+    super(
+      `this API key requires MFA; complete the login with an authenticator code within ${expiresInSeconds} s`,
+    );
+    Object.defineProperty(this, "challenge", { value: challenge, enumerable: false });
+  }
+}

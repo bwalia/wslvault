@@ -22,6 +22,28 @@ use crate::proto::{
     PutPolicyResponse,
 };
 use crate::store::PolicyStoreBackend;
+use wslvault_core::error::VaultError;
+
+/// A store failure as a gRPC status. Never "not found": a missing row is
+/// `Ok(None)`. UNAVAILABLE (retry) only for an outage; anything else is a bug
+/// or bad data a retry cannot fix, so INTERNAL.
+fn store_status(err: VaultError) -> Status {
+    match err {
+        VaultError::ValidationError { field, reason } => {
+            Status::invalid_argument(format!("{field}: {reason}"))
+        }
+        outage @ (VaultError::Database { .. }
+        | VaultError::Storage { .. }
+        | VaultError::ServiceUnavailable { .. }) => {
+            tracing::error!(error = %outage, "policy store error");
+            Status::unavailable("policy store unavailable")
+        }
+        other => {
+            tracing::error!(error = %other, "policy store error");
+            Status::internal("policy store error")
+        }
+    }
+}
 
 /// The concrete gRPC handler struct. Holds shared references to the mutable
 /// policy store backend and the most-recently-compiled evaluation snapshot.
@@ -74,6 +96,7 @@ fn proto_to_domain_document(proto: ProtoPolicyDocument) -> Result<PolicyDocument
     Ok(PolicyDocument {
         name: proto.name,
         rules,
+        unreadable: false,
     })
 }
 
@@ -131,6 +154,7 @@ fn domain_to_proto_document(doc: PolicyDocument) -> ProtoPolicyDocument {
     ProtoPolicyDocument {
         name: doc.name,
         rules,
+        unreadable: doc.unreadable,
     }
 }
 
@@ -167,6 +191,12 @@ impl PolicyService for PolicyServiceImpl {
         }
 
         let compiled_guard = self.compiled.read().await;
+        // A NotReady pod still answers on connections callers already hold,
+        // so refuse here too; every caller fails closed on UNAVAILABLE.
+        if !compiled_guard.is_fresh() {
+            warn!("policy snapshot is stale; refusing to authorize");
+            return Err(Status::unavailable("policy snapshot is stale"));
+        }
         // req.tenant_id was previously validated as non-empty and then never
         // used, which is what let policy names collide across tenants.
         let decision = evaluator::evaluate(
@@ -227,7 +257,8 @@ impl PolicyService for PolicyServiceImpl {
 
         self.store
             .put_policy(&req.tenant_id, domain_doc.clone())
-            .await;
+            .await
+            .map_err(store_status)?;
 
         // Eagerly update compiled snapshot — no need to wait for the background
         // compilation cycle (which may be skipped when not the leader).
@@ -261,19 +292,13 @@ impl PolicyService for PolicyServiceImpl {
             return Err(Status::invalid_argument("policy name must not be empty"));
         }
 
-        // Check existence first so that NOT_FOUND is returned correctly
-        // regardless of the backing store.  The in-memory store returns the
-        // deleted document from `delete_policy`, but the Postgres backend
-        // always returns `None` (the upsert path does not cheaply recover the
-        // old row).  A pre-delete `get_policy` call normalises the behaviour
-        // across both backends.
-        let exists = self
+        let removed = self
             .store
-            .get_policy(&req.tenant_id, &req.name)
+            .delete_policy(&req.tenant_id, &req.name)
             .await
-            .is_some();
+            .map_err(store_status)?;
 
-        if !exists {
+        if !removed {
             warn!(
                 tenant_id = %req.tenant_id,
                 name       = %req.name,
@@ -284,8 +309,6 @@ impl PolicyService for PolicyServiceImpl {
                 req.name, req.tenant_id
             )));
         }
-
-        self.store.delete_policy(&req.tenant_id, &req.name).await;
 
         // Evict eagerly, mirroring the eager upsert above. Without this a
         // deleted policy keeps granting access until the next background
@@ -310,7 +333,11 @@ impl PolicyService for PolicyServiceImpl {
             return Err(Status::invalid_argument("tenant_id must not be empty"));
         }
 
-        let names = self.store.list_policies(&req.tenant_id).await;
+        let names = self
+            .store
+            .list_policies(&req.tenant_id)
+            .await
+            .map_err(store_status)?;
         Ok(Response::new(ListPoliciesResponse { names }))
     }
 
@@ -336,6 +363,7 @@ impl PolicyService for PolicyServiceImpl {
             .store
             .get_policy(&req.tenant_id, &req.name)
             .await
+            .map_err(store_status)?
             .ok_or_else(|| {
                 Status::not_found(format!(
                     "policy '{}' not found for tenant '{}'",
@@ -346,5 +374,76 @@ impl PolicyService for PolicyServiceImpl {
         Ok(Response::new(GetPolicyResponse {
             policy: Some(domain_to_proto_document(doc)),
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::PolicyStore;
+    use tonic::Code;
+
+    fn ask() -> Request<AuthorizeRequest> {
+        Request::new(AuthorizeRequest {
+            tenant_id: "t".into(),
+            principal_id: "p".into(),
+            policies: vec!["default".into()],
+            action: "read".into(),
+            resource: "secret/a".into(),
+        })
+    }
+
+    /// A snapshot that was never compiled (or went stale) is refused over gRPC
+    /// too: a NotReady pod still answers on connections callers already hold.
+    #[tokio::test]
+    async fn authorize_refuses_an_unservable_snapshot() {
+        let compiled = Arc::new(RwLock::new(CompiledPolicies::new()));
+        let svc = PolicyServiceImpl::new(Arc::new(PolicyStore::new()), Arc::clone(&compiled));
+        let err = svc.authorize(ask()).await.unwrap_err();
+        assert_eq!(err.code(), Code::Unavailable);
+
+        compiled.write().await.fresh_until =
+            Some(std::time::Instant::now() + std::time::Duration::from_secs(60));
+        let decision = svc.authorize(ask()).await.unwrap().into_inner();
+        assert!(!decision.allowed);
+    }
+
+    /// Only an outage is UNAVAILABLE: callers retry that, never a permanent error.
+    #[test]
+    fn only_an_outage_is_unavailable() {
+        let r = || "x".to_string();
+        for outage in [
+            VaultError::Database { reason: r() },
+            VaultError::Storage { reason: r() },
+            VaultError::ServiceUnavailable { service: r() },
+        ] {
+            let shown = outage.to_string();
+            assert_eq!(store_status(outage).code(), Code::Unavailable, "{shown}");
+        }
+        assert_eq!(
+            store_status(VaultError::Internal { reason: r() }).code(),
+            Code::Internal
+        );
+        assert_eq!(
+            store_status(VaultError::ValidationError {
+                field: r(),
+                reason: r()
+            })
+            .code(),
+            Code::InvalidArgument
+        );
+    }
+
+    /// A read of an undecodable policy says so; a write never takes the flag.
+    #[test]
+    fn an_unreadable_policy_is_marked_on_reads_only() {
+        let doc = PolicyDocument {
+            name: "restrict".into(),
+            rules: vec![],
+            unreadable: true,
+        };
+        assert!(domain_to_proto_document(doc.clone()).unreadable);
+        let written = proto_to_domain_document(domain_to_proto_document(doc)).unwrap();
+        assert!(!written.unreadable);
     }
 }

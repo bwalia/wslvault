@@ -2,6 +2,7 @@
 name = "wslvault-cluster"
 version = "0.1.0"
 edition = "2021"
+rust-version.workspace = true
 description = "HA clustering primitives: leader election, node tracking, and cluster coordination"
 license = "Apache-2.0"
 

@@ -145,7 +145,9 @@ async fn run_service() -> Result<(), anyhow::Error> {
                     warn!(
                         "starting UNSEALED from VAULT_ROOT_KEY. The root key is in this \
                          process's environment, so anyone who can read it owns every secret \
-                         in the vault. Run POST /v1/sys/init to adopt Shamir-split custody."
+                         in the vault. POST /v1/sys/init is refused on this path: it would mint a \
+                         second root key and orphan every existing KEK. Moving an env-keyed \
+                         vault to Shamir custody needs a re-wrap migration, not built yet."
                     );
                     seal.unseal_with_root_key(root_kek).await;
                 }
@@ -181,6 +183,18 @@ async fn run_service() -> Result<(), anyhow::Error> {
                     .await
                     .map_err(|err| anyhow::anyhow!("Failed to load keys from database: {}", err))?;
             }
+
+            // An erased tenant's keys leave every pod's cache within 10 s.
+            let erasing = store.clone();
+            tokio::spawn(async move {
+                let mut every = tokio::time::interval(std::time::Duration::from_secs(10));
+                loop {
+                    every.tick().await;
+                    if let Err(e) = erasing.forget_erased_tenants().await {
+                        warn!(error = %e, "could not drop erased tenants' cached keys; retrying");
+                    }
+                }
+            });
 
             store
         }

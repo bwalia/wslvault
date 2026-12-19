@@ -2,6 +2,7 @@
 name = "agent-proxy"
 version = "0.1.0"
 edition = "2021"
+rust-version.workspace = true
 description = "Credential-brokering egress proxy for AI agents: agents hold a session token, never the upstream credential"
 license = "Apache-2.0"
 

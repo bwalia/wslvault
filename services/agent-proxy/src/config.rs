@@ -27,6 +27,10 @@ use std::collections::HashMap;
 use axum::http::{HeaderName, Method};
 use serde::Deserialize;
 
+/// The prefixes identity-service puts on a principal to name its login
+/// method. A pattern starting with one names that method's principals only.
+const METHOD_PREFIXES: [&str; 5] = ["k8s:", "aws:", "azure:", "mtls:", "oidc:"];
+
 /// Placeholder substituted with the secret value in [`Route::inject_format`].
 pub const SECRET_PLACEHOLDER: &str = "{secret}";
 
@@ -87,12 +91,27 @@ impl Route {
         if self.allowed_principals.is_empty() {
             return true;
         }
-        self.allowed_principals
-            .iter()
-            .any(|p| match p.strip_suffix('*') {
-                Some(prefix) => principal.starts_with(prefix),
-                None => p == principal,
-            })
+        // Kubernetes principals were `ns:sa` before they took the `k8s:`
+        // prefix. A pattern written that way (no method prefix) is matched
+        // against a Kubernetes login's `ns:sa` only, never its full principal.
+        // A method-prefixed pattern is matched against the full principal
+        // only, so `azure:*` never matches a namespace named `azure`.
+        // Requiring a `:` in the remainder leaves an old pod's `k8s:<sa>`
+        // (namespace `k8s`) to the full comparison, as before.
+        let k8s_login = principal
+            .strip_prefix("k8s:")
+            .filter(|rest| rest.contains(':'));
+        let matches = |p: &str, principal: &str| match p.strip_suffix('*') {
+            Some(prefix) => principal.starts_with(prefix),
+            None => p == principal,
+        };
+        self.allowed_principals.iter().any(|p| {
+            let method_prefixed = METHOD_PREFIXES.iter().any(|m| p.starts_with(m));
+            match k8s_login {
+                Some(ns_sa) if !method_prefixed => matches(p, ns_sa),
+                _ => matches(p, principal),
+            }
+        })
     }
 
     pub fn policy_allowed(&self, policies: &[String]) -> bool {
@@ -331,9 +350,61 @@ mod tests {
         let r = routes.get("anthropic").unwrap();
         assert!(r.principal_allowed("agents:claude-coder"));
         assert!(!r.principal_allowed("agents:other"));
+        // A pattern from before the `k8s:` prefix matches either form.
+        assert!(r.principal_allowed("k8s:agents:claude-coder"));
+        assert!(!r.principal_allowed("k8s:agents:other"));
+        assert!(!r.principal_allowed("azure:agents:claude-coder"));
         assert!(r.policy_allowed(&["x".into(), "agent-claude".into()]));
         assert!(!r.policy_allowed(&["x".into()]));
         assert!(!r.policy_allowed(&[]));
+    }
+
+    fn allowed(pattern: &str, principal: &str) -> bool {
+        let raw = GOOD.replace("agents:claude-*", pattern);
+        let routes = Routes::parse(&raw, false).unwrap();
+        routes
+            .get("anthropic")
+            .unwrap()
+            .principal_allowed(principal)
+    }
+
+    /// A method-prefixed pattern names that method's principals only: a
+    /// Kubernetes namespace named after another method is not that method.
+    #[test]
+    fn a_method_prefixed_pattern_matches_the_full_principal_only() {
+        let oid = "3f2b8c1e-7d4a-4e2b-9c1f-0a5b6c7d8e9f";
+        assert!(allowed(&format!("azure:{oid}"), &format!("azure:{oid}")));
+        assert!(!allowed(
+            &format!("azure:{oid}"),
+            &format!("k8s:azure:{oid}")
+        ));
+        assert!(!allowed("mtls:*", "k8s:mtls:x"));
+        assert!(!allowed("aws:*", "k8s:aws:x"));
+        assert!(!allowed("oidc:*", "k8s:oidc:x"));
+        assert!(allowed("k8s:azure:*", &format!("k8s:azure:{oid}")));
+        assert!(!allowed("k8s:azure:*", &format!("azure:{oid}")));
+        // `k8s:` is every Kubernetes login now, not namespace `k8s`.
+        assert!(allowed("k8s:*", "k8s:prod:deployer"));
+    }
+
+    /// A pattern without a method prefix is matched against a Kubernetes
+    /// login's `ns:sa` only, so it neither widens nor names another method.
+    #[test]
+    fn a_legacy_pattern_matches_a_kubernetes_logins_ns_sa_only() {
+        assert!(allowed("agents:*", "k8s:agents:coder"));
+        assert!(allowed("agents:*", "agents:coder"), "an old pod's token");
+        assert!(!allowed("agents:*", "k8s:agents-evil:x"));
+        assert!(!allowed("k*", "k8s:prod:x"), "no wider than on main");
+        // A method prefix includes its colon: `azure-prod` is a namespace.
+        for m in ["k8s", "aws", "azure", "mtls", "oidc"] {
+            assert!(allowed(&format!("{m}-prod:*"), &format!("k8s:{m}-prod:x")));
+        }
+        // An old identity pod's `k8s:<sa>` (namespace `k8s`) is compared in
+        // full, so it is not an API key's id.
+        let key = "0193f5a2-1111-7222-8333-444455556666";
+        assert!(allowed(key, key));
+        assert!(!allowed(key, &format!("k8s:{key}")));
+        assert!(!allowed(key, &format!("k8s:k8s:{key}")));
     }
 
     #[test]

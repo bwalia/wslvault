@@ -45,6 +45,7 @@ spec:
       {{- end }}
       serviceAccountName: {{ include "wslvault.serviceAccountName" . }}
       {{- include "wslvault.podSecurityContext" . | nindent 6 }}
+      {{- include "wslvault.waitForMigrations" . | nindent 6 }}
       containers:
         - name: replication-agent
           image: {{ include "wslvault.image" (dict "image" .Values.replicationAgent.image "context" $) }}

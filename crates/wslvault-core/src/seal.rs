@@ -113,6 +113,9 @@ struct SealInner {
     root_key: Option<Zeroizing<[u8; 32]>>,
     /// Shares supplied so far in the current unseal attempt.
     pending: Vec<Vec<u8>>,
+    /// The root key came from `VAULT_ROOT_KEY`. Survives `seal()`: sealing
+    /// drops the key from memory, not the KEKs already wrapped under it.
+    env_keyed: bool,
 }
 
 impl Default for Seal {
@@ -137,6 +140,7 @@ impl Seal {
                 material: None,
                 root_key: None,
                 pending: Vec::new(),
+                env_keyed: false,
             })),
         }
     }
@@ -162,6 +166,7 @@ impl Seal {
         let mut inner = self.inner.write().await;
         inner.root_key = Some(root_key);
         inner.pending.clear();
+        inner.env_keyed = true;
     }
 
     /// Generate a root key, split a fresh unseal key, and return the shares.
@@ -190,13 +195,27 @@ impl Seal {
             });
         }
 
+        // One write lock from check to set: two concurrent inits must not both
+        // pass the check and leave the loser's material in memory.
+        let mut inner = self.inner.write().await;
         {
-            let inner = self.inner.read().await;
             if inner.material.is_some() {
                 return Err(VaultError::ValidationError {
                     field: "seal".into(),
                     reason: "vault is already initialized; re-initialising would \
                              orphan every key encrypted under the current root key"
+                        .into(),
+                });
+            }
+            // A vault unsealed from VAULT_ROOT_KEY has a root key but no seal
+            // material. Initialising it would mint a second root key, and after
+            // the next restart every KEK wrapped under the first would fail to
+            // unwrap. Sealing it first changes nothing: the KEKs are still there.
+            if inner.env_keyed {
+                return Err(VaultError::ValidationError {
+                    field: "seal".into(),
+                    reason: "vault already holds a root key (VAULT_ROOT_KEY); initialising \
+                             would orphan every key encrypted under it"
                         .into(),
                 });
             }
@@ -224,7 +243,6 @@ impl Seal {
         };
 
         {
-            let mut inner = self.inner.write().await;
             inner.material = Some(material.clone());
             // Deliberately still sealed. An operator must prove they can unseal
             // with the shares they were handed, while the vault is still empty
@@ -341,6 +359,16 @@ impl Seal {
         inner.pending.clear();
 
         Ok(status_of(&inner, Some(&material)))
+    }
+
+    /// Forget the material of an `init` that could not be persisted. Its shares
+    /// were never handed out, so keeping it reports "initialized" with a root
+    /// key nobody can unseal, and refuses the retry.
+    pub async fn abandon_init(&self) {
+        let mut inner = self.inner.write().await;
+        inner.material = None;
+        inner.root_key = None;
+        inner.pending.clear();
     }
 
     /// Drop the root key from memory. The vault stops serving until unsealed.
@@ -556,6 +584,32 @@ mod tests {
         restarted.unseal(&init.shares[2]).await.unwrap();
         restarted.unseal(&init.shares[3]).await.unwrap();
         assert_eq!(*restarted.root_key().await.unwrap(), *expected);
+    }
+
+    #[tokio::test]
+    async fn init_is_refused_when_unsealed_from_an_env_root_key() {
+        let seal = Seal::new();
+        seal.unseal_with_root_key(Zeroizing::new([7u8; 32])).await;
+        assert!(seal.init(1, 1).await.is_err());
+        assert!(!seal.status().await.initialized);
+    }
+
+    #[tokio::test]
+    async fn an_abandoned_init_can_be_retried() {
+        let seal = Seal::new();
+        seal.init(3, 2).await.unwrap();
+        seal.abandon_init().await;
+        assert!(!seal.status().await.initialized);
+        assert!(seal.init(3, 2).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn sealing_an_env_keyed_vault_does_not_allow_init() {
+        let seal = Seal::new();
+        seal.unseal_with_root_key(Zeroizing::new([7u8; 32])).await;
+        seal.seal().await;
+        assert!(seal.init(1, 1).await.is_err());
+        assert!(!seal.status().await.initialized);
     }
 
     #[tokio::test]

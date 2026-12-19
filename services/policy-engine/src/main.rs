@@ -13,6 +13,7 @@
 //! | `DATABASE_URL`           | *(unset)*         | PostgreSQL connection URL; enables the PG backend   |
 //! | `RUST_LOG`               | `info`            | `tracing-subscriber` filter directive               |
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -38,34 +39,11 @@ pub mod proto {
 
 use evaluator::CompiledPolicies;
 use grpc::PolicyServiceImpl;
+use model::PolicyDocument;
 use pg_store::PgPolicyBackend;
 use proto::policy_service_server::PolicyServiceServer;
 use store::{PolicyStore, PolicyStoreBackend};
 use wslvault_core::config::DatabaseConfig;
-use wslvault_core::middleware::{GatewayAuth, GATEWAY_AUTH_HEADER};
-
-/// Verifies the shared gateway secret in gRPC request metadata.
-///
-/// When enforcement is disabled (`VAULT_GATEWAY_SECRET` unset) this is a no-op.
-/// Otherwise the request must carry a matching `x-gateway-auth` metadata entry,
-/// compared in constant time to avoid leaking the secret via timing.
-fn gateway_auth_interceptor(
-    req: tonic::Request<()>,
-    auth: &GatewayAuth,
-) -> Result<tonic::Request<()>, tonic::Status> {
-    let provided = req
-        .metadata()
-        .get(GATEWAY_AUTH_HEADER)
-        .map(|v| v.as_encoded_bytes());
-
-    if auth.is_authorized_bytes(provided) {
-        Ok(req)
-    } else {
-        Err(tonic::Status::unauthenticated(
-            "request must originate from the WSLVault gateway",
-        ))
-    }
-}
 use wslvault_storage::pool::DbPool;
 
 // ---------------------------------------------------------------------------
@@ -141,12 +119,17 @@ async fn run_compilation_task(
     loop {
         ticker.tick().await;
 
-        let all_docs = store.get_all().await;
-        let mut new_snapshot = CompiledPolicies::new();
-
-        for (tenant_id, doc) in all_docs {
-            new_snapshot.upsert(tenant_id, doc.name.clone(), doc.rules);
-        }
+        // A failed read keeps the snapshot already serving, until it goes
+        // stale (see `max_snapshot_age`). Rebuilding it from an empty result
+        // (what this once did) silently dropped every grant.
+        let all_docs = match read_all(&*store, interval).await {
+            Ok(docs) => docs,
+            Err(e) => {
+                warn!(error = %e, "policy store unreadable; keeping the previous snapshot until it goes stale");
+                continue;
+            }
+        };
+        let new_snapshot = compile(all_docs, max_snapshot_age(interval));
 
         {
             let mut guard = compiled.write().await;
@@ -155,6 +138,57 @@ async fn run_compilation_task(
 
         info!("policy compilation snapshot refreshed");
     }
+}
+
+/// One read of every stored policy, bounded to two compile intervals. Only
+/// acquiring a connection is time-limited, so a query hung on a dead database
+/// connection stalled compilation for good: the snapshot went stale with
+/// nothing left to retry. A read that times out counts as a failed one, and
+/// the next tick retries.
+async fn read_all(
+    store: &dyn PolicyStoreBackend,
+    interval: Duration,
+) -> Result<Vec<(String, PolicyDocument)>, String> {
+    let limit = interval * 2;
+    match tokio::time::timeout(limit, store.get_all()).await {
+        Ok(result) => result.map_err(|e| e.to_string()),
+        Err(_) => Err(format!("read timed out after {limit:?}")),
+    }
+}
+
+/// Clears its flag when dropped: when the compile task ends, which, as it
+/// loops forever, means it panicked. Liveness then fails and the pod is
+/// restarted, instead of answering 503 from a snapshot nothing refreshes.
+struct ClearOnDrop(Arc<AtomicBool>);
+
+impl Drop for ClearOnDrop {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+/// How long a gRPC connection lives before policy-engine closes it (gracefully:
+/// requests in flight finish). Callers hold one channel through the Service,
+/// so without this a caller stayed on one pod even after that pod went not
+/// ready, and failed closed on every request while the other replica idled.
+/// On reconnect the Service routes to a ready pod.
+const MAX_CONNECTION_AGE: Duration = Duration::from_secs(300);
+
+/// How long a snapshot may be served without a successful re-read of the
+/// store. After that, Authorize answers UNAVAILABLE and `/ready` 503, so
+/// callers fail closed and the Service stops routing here.
+fn max_snapshot_age(interval: Duration) -> Duration {
+    interval * 6
+}
+
+/// A snapshot of every stored policy, servable for `max_age` from now.
+fn compile(docs: Vec<(String, PolicyDocument)>, max_age: Duration) -> CompiledPolicies {
+    let mut snapshot = CompiledPolicies::new();
+    for (tenant_id, doc) in docs {
+        snapshot.upsert(tenant_id, doc.name, doc.rules);
+    }
+    snapshot.fresh_until = Some(std::time::Instant::now() + max_age);
+    snapshot
 }
 
 // ---------------------------------------------------------------------------
@@ -226,24 +260,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         };
 
-    let compiled = Arc::new(RwLock::new(CompiledPolicies::new()));
-
     // Perform an initial synchronous compilation so the first request is not
-    // served against an empty snapshot.
-    {
-        let all_docs = store.get_all().await;
-        let mut snapshot = compiled.write().await;
-        for (tenant_id, doc) in all_docs {
-            snapshot.upsert(tenant_id, doc.name.clone(), doc.rules);
+    // served against an empty snapshot. If the store can't be read, the
+    // snapshot stays unservable (not ready) until a compile succeeds.
+    let interval = Duration::from_secs(config.compile_interval_secs);
+    let initial = match read_all(&*store, interval).await {
+        Ok(all_docs) => compile(all_docs, max_snapshot_age(interval)),
+        Err(e) => {
+            error!(error = %e, "policy store unreadable at startup; not ready until the next compile");
+            CompiledPolicies::new()
         }
-    }
+    };
+    let compiled = Arc::new(RwLock::new(initial));
 
     // --- Spawn background compilation task ---
+    let compiler_alive = Arc::new(AtomicBool::new(true));
     {
         let store_clone = Arc::clone(&store);
         let compiled_clone = Arc::clone(&compiled);
-        let interval = Duration::from_secs(config.compile_interval_secs);
+        let alive = ClearOnDrop(Arc::clone(&compiler_alive));
         tokio::spawn(async move {
+            let _alive = alive;
             run_compilation_task(store_clone, compiled_clone, interval).await;
         });
     }
@@ -252,14 +289,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let grpc_addr = config.grpc_listen_addr.parse()?;
     let policy_service = PolicyServiceImpl::new(Arc::clone(&store), Arc::clone(&compiled));
 
-    // Gateway-origin authentication for gRPC: the same shared secret verified
-    // on the HTTP side is expected in the `x-gateway-auth` request metadata.
-    // `GatewayAuth::from_env` logs a warning when the secret is unset (no-op).
-    let grpc_gateway_auth = GatewayAuth::from_env();
+    // Only other wslvault services may call the gRPC surface: Put/Delete take
+    // the tenant from the request body. This used the gateway secret, which no
+    // gRPC client sent and Helm never set, so it checked nothing.
+    wslvault_core::grpc_auth::warn_if_unconfigured("policy-engine");
     let grpc_server = Server::builder()
+        .max_connection_age(MAX_CONNECTION_AGE)
         .add_service(PolicyServiceServer::with_interceptor(
             policy_service,
-            move |req: tonic::Request<()>| gateway_auth_interceptor(req, &grpc_gateway_auth),
+            wslvault_core::grpc_auth::check,
         ))
         .serve_with_shutdown(grpc_addr, shutdown_signal());
 
@@ -269,6 +307,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let http_state = http::AppState {
         store: Arc::clone(&store),
         compiled: Arc::clone(&compiled),
+        compiler_alive,
     };
     let health_app = http::api_router(http_state);
     let health_server =
@@ -320,5 +359,65 @@ async fn shutdown_signal() {
     tokio::select! {
         _ = ctrl_c    => info!("received CTRL-C, shutting down"),
         _ = terminate => info!("received SIGTERM, shutting down"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A compile stamps its snapshot servable: without it the first compile
+    /// after startup, and every one after, would leave the pod refusing every
+    /// request.
+    #[test]
+    fn a_compiled_snapshot_is_servable() {
+        assert!(compile(vec![], Duration::from_secs(30)).is_fresh());
+    }
+
+    /// A compile task that dies clears the liveness flag.
+    #[tokio::test]
+    async fn a_dead_compile_task_clears_liveness() {
+        let alive = Arc::new(AtomicBool::new(true));
+        let guard = ClearOnDrop(Arc::clone(&alive));
+        let task = tokio::spawn(async move {
+            let _alive = guard;
+            panic!("compile task died");
+        });
+        assert!(task.await.is_err());
+        assert!(!alive.load(Ordering::SeqCst));
+    }
+
+    /// A read that hangs counts as a failed one instead of stalling the loop.
+    #[tokio::test]
+    async fn a_hung_read_times_out() {
+        use wslvault_core::error::VaultError;
+        #[derive(Debug)]
+        struct Hangs;
+        #[async_trait::async_trait]
+        impl PolicyStoreBackend for Hangs {
+            async fn put_policy(&self, _: &str, _: PolicyDocument) -> Result<(), VaultError> {
+                unreachable!()
+            }
+            async fn get_policy(
+                &self,
+                _: &str,
+                _: &str,
+            ) -> Result<Option<PolicyDocument>, VaultError> {
+                unreachable!()
+            }
+            async fn delete_policy(&self, _: &str, _: &str) -> Result<bool, VaultError> {
+                unreachable!()
+            }
+            async fn list_policies(&self, _: &str) -> Result<Vec<String>, VaultError> {
+                unreachable!()
+            }
+            async fn get_all_for_tenant(&self, _: &str) -> Result<Vec<PolicyDocument>, VaultError> {
+                unreachable!()
+            }
+            async fn get_all(&self) -> Result<Vec<(String, PolicyDocument)>, VaultError> {
+                std::future::pending().await
+            }
+        }
+        assert!(read_all(&Hangs, Duration::from_millis(50)).await.is_err());
     }
 }

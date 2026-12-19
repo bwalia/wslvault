@@ -2,6 +2,7 @@
 name = "region-health"
 version = "0.1.0"
 edition = "2021"
+rust-version.workspace = true
 description = "Multi-region health monitoring, failover detection, and region status API"
 license = "Apache-2.0"
 
@@ -29,3 +30,8 @@ thiserror = { workspace = true }
 anyhow = { workspace = true }
 async-trait = { workspace = true }
 prometheus = { workspace = true }
+tonic = { workspace = true }
+prost = { workspace = true }
+
+[build-dependencies]
+tonic-build = { workspace = true }

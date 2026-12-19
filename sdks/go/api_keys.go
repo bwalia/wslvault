@@ -2,7 +2,7 @@ package wslvault
 
 import (
 	"context"
-	"fmt"
+	"net/url"
 )
 
 // APIKeysClient provides methods for API key lifecycle management.
@@ -35,14 +35,14 @@ func (a *APIKeysClient) List(ctx context.Context) ([]ApiKeyMetadata, error) {
 // Revoke immediately revokes an API key by its UUID. Revoked keys cannot be
 // used for authentication.
 func (a *APIKeysClient) Revoke(ctx context.Context, keyID string) error {
-	return a.c.do(ctx, "DELETE", fmt.Sprintf("/v1/api-keys/%s", keyID), requestOptions{expectBody: false}, nil)
+	return a.c.do(ctx, "DELETE", "/v1/api-keys/"+url.PathEscape(keyID), requestOptions{expectBody: false}, nil)
 }
 
 // Rotate revokes the existing API key identified by keyID and returns a new
 // replacement key with the same configuration. Store the new key immediately.
 func (a *APIKeysClient) Rotate(ctx context.Context, keyID string) (*ApiKeyCreateResponse, error) {
 	var out ApiKeyCreateResponse
-	if err := a.c.do(ctx, "POST", fmt.Sprintf("/v1/api-keys/%s/rotate", keyID), requestOptions{body: map[string]interface{}{}, expectBody: true}, &out); err != nil {
+	if err := a.c.do(ctx, "POST", "/v1/api-keys/"+url.PathEscape(keyID)+"/rotate", requestOptions{body: map[string]interface{}{}, expectBody: true}, &out); err != nil {
 		return nil, err
 	}
 	return &out, nil
@@ -51,11 +51,22 @@ func (a *APIKeysClient) Rotate(ctx context.Context, keyID string) (*ApiKeyCreate
 // Authenticate exchanges a raw API key (wslv_...) for a short-lived JWT. The
 // returned token can be passed to [Client.SetToken] or used with
 // [Client.LoginWithAPIKey] to authenticate subsequent requests.
+//
+// A key that requires MFA gets a challenge instead of a token, returned as a
+// [*VaultMFARequiredError]; finish the login with [Client.LoginWithMFA].
 func (a *APIKeysClient) Authenticate(ctx context.Context, apiKey string) (*ApiKeyAuthResponse, error) {
 	body := map[string]string{"api_key": apiKey}
-	var out ApiKeyAuthResponse
+	var out struct {
+		ApiKeyAuthResponse
+		MFARequired      bool   `json:"mfa_required"`
+		Challenge        string `json:"challenge"`
+		ExpiresInSeconds int    `json:"expires_in_seconds"`
+	}
 	if err := a.c.do(ctx, "POST", "/v1/auth/api-key", requestOptions{body: body, expectBody: true}, &out); err != nil {
 		return nil, err
 	}
-	return &out, nil
+	if out.MFARequired {
+		return nil, &VaultMFARequiredError{Challenge: out.Challenge, ExpiresInSeconds: out.ExpiresInSeconds}
+	}
+	return &out.ApiKeyAuthResponse, nil
 }

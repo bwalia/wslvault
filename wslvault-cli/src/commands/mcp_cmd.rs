@@ -68,7 +68,6 @@ pub async fn execute(args: McpArgs, ctx: &CommandContext) -> anyhow::Result<()> 
                     "read_secret",
                     serde_json::json!({
                         "path": path,
-                        "tenant_id": ctx.tenant_id.as_deref().unwrap_or("default"),
                     }),
                 )
                 .await?;
@@ -80,7 +79,6 @@ pub async fn execute(args: McpArgs, ctx: &CommandContext) -> anyhow::Result<()> 
                     "list_secrets",
                     serde_json::json!({
                         "prefix": prefix,
-                        "tenant_id": ctx.tenant_id.as_deref().unwrap_or("default"),
                     }),
                 )
                 .await?;
@@ -96,7 +94,6 @@ pub async fn execute(args: McpArgs, ctx: &CommandContext) -> anyhow::Result<()> 
                     serde_json::json!({
                         "key_name": key_name,
                         "plaintext": plaintext,
-                        "tenant_id": ctx.tenant_id.as_deref().unwrap_or("default"),
                     }),
                 )
                 .await?;
@@ -112,7 +109,6 @@ pub async fn execute(args: McpArgs, ctx: &CommandContext) -> anyhow::Result<()> 
                     serde_json::json!({
                         "key_name": key_name,
                         "ciphertext": ciphertext,
-                        "tenant_id": ctx.tenant_id.as_deref().unwrap_or("default"),
                     }),
                 )
                 .await?;

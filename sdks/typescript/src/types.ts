@@ -28,6 +28,22 @@ export interface ListResponse {
   paths: string[];
 }
 
+/**
+ * A secret's rotation schedule; every rotation-schedule call answers it.
+ * `interval_seconds`, `webhook_url` and `next_rotation_at` are null while no
+ * schedule is set.
+ */
+export interface RotationSchedule {
+  path: string;
+  /** ROTATION_REQUIRED while a schedule is set. */
+  secret_type: string;
+  interval_seconds: number | null;
+  webhook_url: string | null;
+  /** RFC-3339 time the reminder is due. */
+  next_rotation_at: string | null;
+  last_rotated_at: string | null;
+}
+
 // ---------------------------------------------------------------------------
 // Policy types
 // ---------------------------------------------------------------------------
@@ -75,14 +91,16 @@ export interface AuditQueryFilters {
 
 /** A single immutable audit event record. */
 export interface AuditEvent {
-  id: string;
-  tenant_id: string;
-  principal_id: string;
+  event_id: string;
+  principal: string;
   action: string;
   resource: string;
   outcome: string;
   outcome_detail?: string;
-  client_ip?: string;
+  ip_address?: string;
+  metadata?: unknown;
+  /** Whether the record's signature checked out when it was read back. */
+  verified?: boolean;
   timestamp: string;
 }
 
@@ -143,10 +161,6 @@ export interface TransitSignResponse {
 
 export interface TransitVerifyResponse {
   valid: boolean;
-}
-
-export interface TransitHashResponse {
-  hash: string;
 }
 
 export interface TransitHmacResponse {

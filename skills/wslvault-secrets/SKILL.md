@@ -245,7 +245,8 @@ Finish with `$W logout "$RUN_ID"` to remove the local session tokens.
 Rollback undoes one run's changes in reverse order:
 
 - secrets the run **updated** go back to their previous content, as a new version;
-- secrets the run **created** are soft-deleted (recoverable). `--destroy`
+- secrets the run **created** are soft-deleted: no longer readable (there is
+  no undelete yet), but kept until destroyed. `--destroy`
   destroys them irreversibly. Use it only if the operator asks, and confirm
   first;
 - tenants the run **created** are soft-deleted, but only if every secret

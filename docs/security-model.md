@@ -18,7 +18,7 @@ WSLVault is designed to protect against the following threats:
 
 ### Network Eavesdropping
 - All external traffic via TLS 1.2+ through the gateway
-- Inter-service communication uses gRPC with optional mTLS
+- Inter-service gRPC is plaintext: no service runs TLS on its gRPC port. Calls carry the shared `VAULT_INTERNAL_TOKEN`, which is not checked while it is unset or while `VAULT_INTERNAL_TOKEN_ENFORCE=false`
 - Secrets never appear in logs (custom Debug impls redact sensitive fields)
 
 ### Unauthorized Access
@@ -148,6 +148,7 @@ a single block via YAML anchors — re-pinning the stack is a one-block edit.
 
 - Every operation produces an `AuditEvent` with:
   - Timestamp, principal, tenant, action, resource, outcome, client IP
+- The client IP (secret-engine, transit-engine) is the TCP peer, or, from a peer listed in `VAULT_TRUSTED_PROXIES`, the right-most `X-Forwarded-For` entry not itself listed; a caller's `X-Client-Ip` is discarded. Helm sets the list from `global.trustedProxyCidrs`, empty by default: set it only to proxies confirmed to append the address they got the request from to `X-Forwarded-For`, or callers can write any address into the audit log.
 - Events are HMAC-SHA256 signed before storage (tamper-evident)
 - Audit logs are append-only; no UPDATE or DELETE operations permitted
 - Monthly partitioning for efficient archival and retention management

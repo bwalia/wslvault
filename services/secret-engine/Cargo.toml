@@ -2,6 +2,7 @@
 name = "secret-engine"
 version = "0.1.0"
 edition = "2021"
+rust-version.workspace = true
 description = "KV and dynamic secret engine service"
 license = "Apache-2.0"
 
@@ -39,3 +40,7 @@ utoipa-swagger-ui = { workspace = true }
 
 [build-dependencies]
 tonic-build = { workspace = true }
+
+[dev-dependencies]
+# Signs the EdDSA superuser token the act-as test presents.
+ring = { workspace = true }

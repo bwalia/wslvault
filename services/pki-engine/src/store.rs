@@ -54,7 +54,8 @@ pub trait PkiStore: Send + Sync {
 
     // -- Certificate tracking ------------------------------------------------
 
-    /// Record a newly issued certificate.
+    /// Record a newly issued certificate. Fails if the tenant already has a
+    /// certificate with this serial, rather than leaving one unrecorded.
     async fn record_cert(&self, cert: IssuedCert) -> Result<(), PkiError>;
 
     /// Mark a certificate as revoked.  Returns `PkiError::AlreadyRevoked` if
@@ -162,8 +163,17 @@ impl PkiStore for InMemoryPkiStore {
 
     async fn record_cert(&self, cert: IssuedCert) -> Result<(), PkiError> {
         let mut guard = self.inner.certs.write().await;
-        guard.insert((cert.tenant_id.clone(), cert.serial.clone()), cert);
-        Ok(())
+        match guard.entry((cert.tenant_id.clone(), cert.serial.clone())) {
+            std::collections::hash_map::Entry::Occupied(_) => {
+                Err(PkiError::Vault(wslvault_core::VaultError::Internal {
+                    reason: format!("serial {} is already recorded", cert.serial),
+                }))
+            }
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(cert);
+                Ok(())
+            }
+        }
     }
 
     async fn revoke_cert(&self, tenant_id: &str, serial: &str) -> Result<(), PkiError> {
@@ -200,5 +210,36 @@ impl PkiStore for InMemoryPkiStore {
             .map(|(_, c)| c.clone())
             .collect();
         Ok(certs)
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    /// A freshly issued certificate record.
+    pub(crate) fn issued(tenant_id: &str, serial: &str) -> IssuedCert {
+        IssuedCert {
+            id: uuid::Uuid::now_v7().to_string(),
+            tenant_id: tenant_id.into(),
+            role_name: "web".into(),
+            serial: serial.into(),
+            common_name: "api.example.com".into(),
+            not_after: chrono::Utc::now() + chrono::Duration::hours(1),
+            revoked_at: None,
+            created_at: chrono::Utc::now(),
+        }
+    }
+
+    /// Recording a serial the tenant already has fails, and does not
+    /// overwrite the first record (here, undoing its revocation).
+    #[tokio::test]
+    async fn a_duplicate_serial_is_refused() {
+        let store = InMemoryPkiStore::new();
+        store.record_cert(issued("acme", "00aa")).await.unwrap();
+        store.revoke_cert("acme", "00aa").await.unwrap();
+
+        assert!(store.record_cert(issued("acme", "00aa")).await.is_err());
+        assert_eq!(store.list_revoked_certs("acme").await.unwrap().len(), 1);
     }
 }
