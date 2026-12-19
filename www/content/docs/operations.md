@@ -22,7 +22,7 @@ You need:
 Replace the version with the newest release from the [release notes](/releases):
 
 ```bash
-export WSLVAULT_VERSION=v1.0.78
+export WSLVAULT_VERSION=v1.0.79
 git clone --depth 1 --branch "$WSLVAULT_VERSION" https://github.com/bwalia/wslvault.git
 cd wslvault
 ```
@@ -74,7 +74,7 @@ The chart's defaults describe the project's own deployment: its hostnames, node 
 
 ```yaml
 global:
-  imageTag: v1.0.78          # pin a release; the default, 0.1.0, moves with every build
+  imageTag: v1.0.79          # pin a release; the default, 0.1.0, moves with every build
   region:
     id: region-a
     displayName: Region A
