@@ -1,12 +1,12 @@
-# INT: the integration environment, where a release is meant to run before
-# either production region. It is not Ring Promoter's `int` ring, which deploys
-# production region-a. INT is a single region with its own PostgreSQL, its own
-# keys, and no peers: nothing replicates between INT and production, and INT's
-# keys cannot decrypt production data.
+# INT: the integration environment, Ring Promoter's `int` ring, where every
+# release runs first; it goes on to TEST, ACC and then production. INT is a
+# single region with its own PostgreSQL, its own keys, and no peers: nothing
+# replicates between INT and production, and INT's keys cannot decrypt
+# production data.
 #
 # Namespace: wslvault-int on k3s1
-# Host: https://int-vault.workstation.co.uk, once its edge proxy route and DNS
-# record exist (pending).
+# Host: https://int-vault.workstation.co.uk. Its DNS record and edge vhost are
+# kept by .github/workflows/edge.yml, from .github/wslproxy/data/.
 #
 # Kept outside regions/ on purpose: everything there is a member of the
 # production mesh, and scripts/validate-gitops.sh checks those files share one
@@ -117,7 +117,12 @@ replicationAgent:
 secrets:
   existingSecret: wslvault-mesh-keys
 
-# Same as production while it rolls out the internal token. Switch to true once
-# wslvault_internal_calls_unverified_total stays flat.
+# Internal gRPC calls must carry the internal token (the internal-token key of
+# wslvault-mesh-keys). Switched on 2026-12-18, after
+# wslvault_internal_calls_unverified_total stayed flat on every gRPC server.
+# If calls are refused, run
+#   scripts/wslvault-mesh-keys.sh internal-token wslvault-int stop-enforcing
+# then set this back to false. Rotating the token: deploy/gitops/README.md,
+# "Internal service token".
 internalAuth:
-  enforce: false
+  enforce: true

@@ -507,9 +507,13 @@ identityService:
     #   tenant_id: the tenant the issued token belongs to: its id (a UUID),
     #              not its slug
     #   policies:  policy names in that tenant granted to the token
-    #   audience:  optional; the SA token must be minted for this audience
-    #              (set the same value in the SecretStore's
-    #              serviceAccountRef.audiences)
+    #   audience:  optional, recommended; the SA token must be minted for
+    #              this audience (set the same value in the SecretStore's
+    #              serviceAccountRef.audiences). Without it the API server
+    #              checks the token against its own audiences, so a pod's
+    #              default mounted token for a bound SA logs in too.
+    #              Required if VAULT_K8S_CONFIG is overridden to use
+    #              validation_mode "jwks": a role without it refuses logins.
     # A role is skipped if it lacks a required key (every key above but
     # audience), has any other key, has a non-UUID tenant_id, or has a name
     # other than letters, digits, '-', ':' and '.'. identity-service logs an

@@ -112,7 +112,7 @@ async function main() {
     body: JSON.stringify({ versions: [version] }),
   });
   await assertOk(delResp, 'delete secret');
-  console.log('    Deleted (soft — data retained for undelete).');
+  console.log('    Deleted (soft — no longer readable; kept until destroyed).');
 
   console.log('\nDone! All WSLVault operations completed successfully.');
 }

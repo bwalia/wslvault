@@ -212,6 +212,10 @@ fn router(state: AppState, ready: Arc<AtomicBool>) -> Router {
             get(public_keys_handler),
         )
         .with_state(state)
+        // Every route needs a caller; check the token before a body is parsed.
+        .layer(axum::middleware::from_fn(
+            wslvault_core::auth::require_identity,
+        ))
         // Audit records' client address: the peer, or what a trusted proxy
         // forwarded, never a header the caller chose.
         .layer(axum::middleware::from_fn_with_state(
@@ -361,5 +365,27 @@ mod tests {
             let res = app.oneshot(req).await.unwrap();
             assert_eq!(res.status().as_u16(), status, "ready = {ready}");
         }
+    }
+
+    /// The caller is checked before the body is read: a request with no
+    /// credential and a body that doesn't parse is a 401, not the extractor's
+    /// 400. An unknown-key token waits for the key set without its body.
+    #[tokio::test]
+    async fn a_request_without_a_caller_is_refused_before_its_body_is_read() {
+        use tower::ServiceExt as _;
+        let app = router(
+            AppState {
+                key_store: Arc::new(InMemoryTransitKeyStore::new()),
+                policy_client: PolicyClient::new("http://127.0.0.1:1".into()),
+                audit_client: AuditClient::new("http://127.0.0.1:1".into()),
+            },
+            Arc::new(AtomicBool::new(true)),
+        );
+        let req = axum::http::Request::post("/v1/transit/encrypt/k")
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from("{"))
+            .unwrap();
+        let res = app.oneshot(req).await.unwrap();
+        assert_eq!(res.status().as_u16(), 401);
     }
 }

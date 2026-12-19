@@ -166,7 +166,7 @@ try {
         ['versions' => [$version]],
         $token
     );
-    echo "    Deleted (soft — data retained for undelete).\n";
+    echo "    Deleted (soft — no longer readable; kept until destroyed).\n";
 
     echo "\nDone! All WSLVault operations completed successfully.\n";
 
