@@ -1,34 +1,70 @@
 # deploy/gitops: region configuration for the wslvault mesh
 
-This directory holds the **per-region Helm values** for the two production
-regions, plus validation for them. The regions are deployed by
-**Ring Promoter**, not by Argo CD. See
+This directory holds the **Helm values** for the two production regions and
+for the INT, TEST and ACC environments, plus validation for them. All of them
+are deployed by **Ring Promoter**, not by Argo CD. See
 [`deploy/ring-promoter/README.md`](../ring-promoter/README.md) for the release
 pipeline.
 
 ```
 deploy/gitops/
 ├── regions/
-│   ├── region-a.values.yaml  k3s1 / ns wslvault    (Ring Promoter ring int)
-│   └── region-b.values.yaml  k3s1 / ns wslvault-b  (Ring Promoter ring test)
+│   ├── region-a.values.yaml  k3s1 / ns wslvault      (ring prod, first)
+│   └── region-b.values.yaml  k3s1 / ns wslvault-b    (ring prod, second)
+├── environments/
+│   ├── int.values.yaml       k3s1 / ns wslvault-int  (ring int, see below)
+│   ├── test.values.yaml      k3s1 / ns wslvault-test (ring test)
+│   └── acc.values.yaml       k3s1 / ns wslvault-acc  (ring acc)
 ├── applicationset.yaml       Argo CD manifests: NOT applied, see below
 ├── appproject.yaml           〃
 └── bootstrap/root-app.yaml   〃
 ```
 
-## How a region is actually deployed
+## How a release is deployed
 
-Both regions are plain Helm releases named `wslvault`. Ring Promoter rolls them
-out:
+Every environment is a plain Helm release named `wslvault`. Ring Promoter rolls
+a release through four rings, like every other app on k3s1:
+
+| Ring | Deploys | Next step |
+|---|---|---|
+| `int` | INT (`wslvault-int`) | promotes itself to `test` once healthy |
+| `test` | TEST (`wslvault-test`) | promotes itself to `acc` once healthy |
+| `acc` | ACC (`wslvault-acc`) | promoted to `prod` by hand, with Ring Promoter's production password |
+| `prod` | region-a (`wslvault`), then region-b (`wslvault-b`) | |
 
 1. A release tag `vX.Y.Z` is seeded into the `int` ring. The CI `auto-tag` job
    does this, or you can seed manually, as `deploy/ring-promoter/README.md`
    shows.
-2. A Ring Promoter Job clones `bwalia/wslvault` **at that tag** and runs
-   `helm upgrade --install` against `deploy/helm/wslvault` with
-   `-f deploy/gitops/regions/<region>.values.yaml`. It overrides every image
-   tag with the release version.
-3. `int` deploys region-a and auto-promotes to `test`, which deploys region-b.
+2. A Ring Promoter Job clones `bwalia/wslvault` **at that tag**. It runs the
+   release's migrations Job and waits for it, then runs
+   `helm upgrade --install` against `deploy/helm/wslvault` with that ring's
+   values file, every image tag overridden with the release version. Then it
+   checks that every WSLVault image in the namespace runs that version.
+3. For `prod` the Job does this for region-a, and only then for region-b. A
+   release that fails in region-a never reaches region-b.
+4. Each ring is healthy once `/api/version` on its host reports the tag just
+   deployed, so every card in Ring Promoter shows the tag it runs.
+
+The Job refuses:
+
+- anything but a `vX.Y.Z` tag;
+- any release older than v1.0.60, the oldest any environment runs (a
+  replication-agent older than v1.0.40 breaks replication once migration 040
+  is applied);
+- any release that lacks a migration the namespace has applied, a rollback
+  included. Code older than its database is never deployed: roll forward
+  instead. The Job reads this from the namespace's `wslvault-migrations-*`
+  ConfigMaps, which list every migration of the releases that ran there, or
+  tried to (below). In `prod` both regions are checked before either is
+  touched.
+
+**Rollback.** Ring Promoter's Rollback, manual or automatic, redeploys the
+ring's previous version **without** asking for the production password; in
+`prod` it redeploys both regions. Across a release that added a migration the
+Job refuses it, as above. If a `prod` deploy fails part-way (region-a upgraded
+and region-b not, or region-a's upgrade failed), **do not press Rollback**:
+fix the cause and promote the same tag from `acc` again. The Job can be re-run:
+it reuses a migrations Job that already exists and upgrades each region again.
 
 Consequences worth knowing:
 
@@ -40,16 +76,24 @@ Consequences worth knowing:
   Promoter deploy overwrites it.
 - **Image tags in the values files are overridden** by the release version at
   deploy time. Bumping them by hand does not pin anything.
-- **New pods start only once the migrations Job has applied every migration
-  in the chart.** Until then they wait in the `wait-for-migrations` init
-  container, and the old pods keep serving. So:
-  - A migration that runs longer than the deploy's 15-minute `--wait` fails
-    the deploy and stops promotion to region-b, although the rollout still
-    finishes in the cluster.
-  - A failed Job (6 retries) holds the rollout, and redeploying the same tag
+- **Migrations run before the upgrade.** The deploy creates the release's
+  migrations Job (the chart's own, which `helm upgrade` then adopts) and waits
+  up to 10 minutes for it before any pod is replaced. Running it first keeps
+  the new pods from taking the CPU the Job's pod needs on a full node. New pods
+  also wait for every migration in their `wait-for-migrations` init container,
+  and the old pods keep serving meanwhile. So:
+  - A migration that runs longer than 10 minutes fails the deploy before
+    anything is upgraded. The Job keeps running in the cluster, and
+    redeploying the same tag waits for it again.
+  - A failed Job (6 retries) fails the deploy, and redeploying the same tag
     does not re-run it: the Job keeps its name until its SQL or the region
     roster changes. Fix the cause, delete the Job, then redeploy:
     `kubectl -n <namespace> delete job -l app.kubernetes.io/name=migrations,app.kubernetes.io/instance=wslvault`.
+  - A release whose migrations Job failed leaves its ConfigMap behind, so
+    every release lacking one of its migrations is refused, the one still
+    running included. To give that release up instead, check that none of its
+    new migrations is in `system.schema_migrations`, then delete both:
+    `kubectl -n <namespace> delete job,configmap wslvault-migrations-<hash>`.
   - After restoring the database to a point before the newest migration, a
     pod that restarts waits in the same way: delete the Job and redeploy.
   - `kubectl -n <namespace> logs <pod> -c wait-for-migrations` says what it
@@ -61,6 +105,7 @@ Check what is running:
 export KUBECONFIG=~/.kube/k3s1.yaml
 helm -n wslvault   list
 helm -n wslvault-b list
+helm -n wslvault-int list
 kubectl -n wslvault get deploy \
   -o 'custom-columns=NAME:.metadata.name,IMAGE:.spec.template.spec.containers[0].image'
 ```
@@ -96,10 +141,56 @@ The script checks the invariants that fail silently when broken:
 - the chart's vendored SQL still matches `storage/postgres/init/`
 - no region renders placeholder key material
 - every region renders and lints, and pins the same images
+- every workload with a database carries its region's `REGION_ID`
 
-`.github/workflows/gitops-validate.yml` runs the same script on PRs, but GitHub
-Actions is currently disabled on this repository. Run it locally until the
-workflows are re-enabled.
+`.github/workflows/gitops-validate.yml` runs the same script on PRs, but that
+workflow is disabled on GitHub (since 2026-10-25; CI itself runs). Run it
+locally until it is re-enabled.
+
+## INT, TEST and ACC
+
+INT, TEST and ACC (`environments/<env>.values.yaml`, namespace
+`wslvault-<env>`) are where a release runs before production, served at
+https://int-vault.workstation.co.uk, https://test-vault.workstation.co.uk and
+https://acc-vault.workstation.co.uk. Their DNS records and edge vhosts come
+from `.github/wslproxy/data/`, applied by `.github/workflows/edge.yml`.
+
+Each is a single region on the edge node vps003, with its own PostgreSQL, its
+own keys and no peers: nothing replicates between them or with production, and
+their keys cannot decrypt production data. That is why they live outside
+`regions/`: the roster, shared-Secret and image checks apply to the production
+mesh only. Every check on rendered manifests covers them.
+
+Their Secrets (`wslvault-mesh-keys`, `wslvault-db-auth`) are created by hand in
+each namespace, never in Git; the values files list their keys. Generate fresh
+ones for each environment and never copy another's.
+
+To add one:
+
+1. Create the namespace and its two Secrets.
+2. Add its RoleBinding to `deploy/ring-promoter/rbac.yaml` and apply it.
+3. Add its values file, its vhost and rules under `.github/wslproxy/data/`, and
+   its ring in `deploy/ring-promoter/wslvault.yaml` (and in Ring Promoter's
+   ConfigMap, `bwalia/ring-promoter` `deploy/k8s/configmap.yaml`).
+4. Install it once by hand, the way the Ring Promoter Job does. Ring
+   Promoter upgrades it from then on, but only with a release that contains
+   its values file: the Job refuses the others. To install a release from
+   before the file existed, check out that release and pass the file from
+   `main` instead, e.g. `-f /tmp/$env.values.yaml`.
+
+```bash
+export KUBECONFIG=~/.kube/k3s1.yaml
+env=test ver=v1.0.N
+helm upgrade --install wslvault ./deploy/helm/wslvault -n wslvault-$env \
+  -f deploy/gitops/environments/$env.values.yaml \
+  --set global.imageTag=$ver --set ui.image.tag=$ver \
+  --set identityService.image.tag=$ver --set regionHealth.image.tag=$ver \
+  --set secretEngine.image.tag=$ver --set policyEngine.image.tag=$ver \
+  --set transitEngine.image.tag=$ver --set auditService.image.tag=$ver \
+  --set pkiEngine.image.tag=$ver --set mcpServer.image.tag=$ver \
+  --set cryptoService.image.tag=$ver --set replicationAgent.image.tag=$ver \
+  --wait --timeout 15m
+```
 
 ## Adding a region
 
@@ -109,8 +200,10 @@ need:
 - a new values file,
 - a matching element in `applicationset.yaml` (for the validation roster),
 - the new peer appended to the roster in **every** region's values file,
-- a new `case` branch and namespace in `deploy/ring-promoter/wslvault.yaml`,
-- a ring for the region in Ring Promoter.
+- the region added to the `prod` branch of the Job in
+  `deploy/ring-promoter/wslvault.yaml` (and in Ring Promoter's ConfigMap),
+  in the order it should be upgraded,
+- a RoleBinding for its namespace in `deploy/ring-promoter/rbac.yaml`.
 
 ## About the Argo CD manifests
 

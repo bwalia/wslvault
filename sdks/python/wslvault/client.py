@@ -30,14 +30,14 @@ cannot apply it twice:
 
 * GET and DELETE: on connection errors, timeouts and 408, 429, 500, 502, 503,
   504.
-* POST: only when it was never sent (the connection could not be made), or
+* POST and PUT: only when it was never sent (the connection could not be made), or
   when it was answered 429.
 
-A POST that timed out or got a 5xx is not retried: the server may have applied
-it, and a second secret write adds a second version. Retries use exponential
-backoff starting at 100 ms, doubling each attempt and capped at 10 s. A 429's
-``Retry-After`` (in seconds) replaces the backoff; one longer than 10 s is not
-waited out, and the 429 is raised.
+A POST or PUT that timed out or got a 5xx is not retried: the server may have
+applied it, and a second secret write adds a second version. Retries use
+exponential backoff starting at 100 ms, doubling each attempt and capped at
+10 s. A 429's ``Retry-After`` (in seconds) replaces the backoff; one longer
+than 10 s is not waited out, and the 429 is raised.
 """
 
 from __future__ import annotations
@@ -48,7 +48,7 @@ import json as _json
 import logging
 import re
 from typing import Any, Optional, Type, TypeVar
-from urllib.parse import quote, unquote
+from urllib.parse import quote, unquote, urlsplit
 
 import httpx
 
@@ -75,6 +75,7 @@ from .models import (
     PolicyCreateRequest,
     PolicyListResponse,
     PolicyResponse,
+    RotationSchedule,
     SecretData,
     TenantCreateRequest,
     TenantResponse,
@@ -187,6 +188,43 @@ class _SecretsSection(_BaseSection):
             json={"versions": versions or []},
             expect_body=False,
         )
+
+    async def get_rotation_schedule(self, path: str) -> RotationSchedule:
+        """Read the rotation schedule of the secret at *path*.
+
+        A schedule belongs to the region it was set in: another region shows none.
+        """
+        data = await self._get(f"/v1/secret/rotation-schedule/{_path(path)}")
+        return RotationSchedule.model_validate(data)
+
+    async def set_rotation_schedule(
+        self, path: str, interval_seconds: int, webhook_url: str
+    ) -> RotationSchedule:
+        """Make the secret at *path* due for rotation every *interval_seconds*.
+
+        The interval is 1 hour to 10 years. Once the secret is due, the vault
+        POSTs a reminder to *webhook_url*, which must be https to a public
+        host on port 443. A shorter interval brings a pending reminder forward;
+        a longer one takes effect from the next confirmed rotation. The
+        schedule belongs to the region it is set in: only that region reminds,
+        and it is not replicated.
+
+        Raises ValueError, without a request, for a webhook on another port.
+        """
+        port = urlsplit(webhook_url).port  # itself a ValueError if not a port
+        if port is not None and port != 443:
+            raise ValueError(f"webhook_url names port {port}: webhooks are sent to 443 only")
+        data = await self._client._request(
+            "PUT",
+            f"/v1/secret/rotation-schedule/{_path(path)}",
+            json={"interval_seconds": interval_seconds, "webhook_url": webhook_url},
+        )
+        return RotationSchedule.model_validate(data)
+
+    async def clear_rotation_schedule(self, path: str) -> RotationSchedule:
+        """Remove the rotation schedule of the secret at *path*; a no-op if it has none."""
+        data = await self._client._request("DELETE", f"/v1/secret/rotation-schedule/{_path(path)}")
+        return RotationSchedule.model_validate(data)
 
     async def list(self, prefix: str) -> ListResponse:
         """List secret paths under *prefix*."""

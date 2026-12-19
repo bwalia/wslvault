@@ -34,13 +34,11 @@ apps:
       # Ring order is fixed as int → test → acc → prod — cannot skip to prod.
       int:
         target_env: www
-        display_name: "www.wslvault.org · int"
         health_url: "https://www.wslvault.org/version.json"
         health_version_field: version
         auto_promote: true
       test:
         target_env: www
-        display_name: "www.wslvault.org"
         health_url: "https://www.wslvault.org/version.json"
         health_version_field: version
         auto_promote: false

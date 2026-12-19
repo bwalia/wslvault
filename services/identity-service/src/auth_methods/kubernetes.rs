@@ -19,7 +19,8 @@
 //!    `{issuer}/.well-known/openid-configuration`.
 //! 2. Caches the JWKS keys (shared TTL = 1 h, same as the OIDC module).
 //! 3. Validates the JWT's signature and standard claims locally using
-//!    `jsonwebtoken`.
+//!    `jsonwebtoken`. `exp`, `iss` and `aud` must be present, and `aud` must
+//!    hold the role's `audience`: a role without one refuses every login.
 //!
 //! The JWKS path is useful when the API server is not reachable from the
 //! identity-service (e.g. a cross-cluster setup) but the cluster exposes a
@@ -97,6 +98,14 @@ pub enum KubernetesError {
     #[error("JWT validation failed: {0}")]
     JwtValidation(String),
 
+    /// JWKS mode checks the token's `aud` against the role's; without one, a
+    /// token the cluster minted for any other consumer would be accepted.
+    #[error(
+        "role '{0}' has no audience, which JWKS validation requires: \
+         set `audience` on the role; its logins are refused until then"
+    )]
+    MissingAudience(String),
+
     #[error("JWKS fetch failed: {0}")]
     JwksFetch(String),
 
@@ -125,7 +134,8 @@ impl IntoResponse for KubernetesError {
             ),
             KubernetesError::RoleNotFound(_)
             | KubernetesError::UnboundServiceAccount { .. }
-            | KubernetesError::JwtValidation(_) => (
+            | KubernetesError::JwtValidation(_)
+            | KubernetesError::MissingAudience(_) => (
                 StatusCode::FORBIDDEN,
                 "permission_denied",
                 "permission denied".to_string(),
@@ -271,8 +281,13 @@ pub struct KubernetesRoleConfig {
     /// Audience the service-account JWT must carry (HashiCorp Vault's role
     /// `audience`). When set, TokenReview is asked to validate against it and
     /// JWKS mode checks `aud`, so a token minted for the API server — or for
-    /// any other consumer — is not accepted here. Unset keeps the previous
-    /// behaviour: the API server's default audiences.
+    /// any other consumer — is not accepted here.
+    ///
+    /// Required in JWKS mode: a role without it, or with an empty one, refuses
+    /// every login there.
+    /// TokenReview mode may leave it unset; the API server then checks the
+    /// token against its own audiences, so any token valid for the API server
+    /// (such as a pod's default mounted token) is accepted.
     #[serde(default)]
     pub audience: Option<String>,
 }
@@ -372,12 +387,23 @@ impl KubernetesManager {
     pub fn new(config: KubernetesConfig) -> Result<Self, KubernetesError> {
         // Without it every login under a known role would answer 502, unlike
         // an unknown role's 403.
-        if matches!(config.validation_mode, Some(ValidationMode::Jwks))
-            && config.issuer.as_deref().is_none_or(str::is_empty)
-        {
+        let jwks = matches!(config.validation_mode, Some(ValidationMode::Jwks));
+        if jwks && config.issuer.as_deref().is_none_or(str::is_empty) {
             return Err(KubernetesError::Config(
                 "issuer is required for JWKS validation mode".to_string(),
             ));
+        }
+        if jwks {
+            // Refused at login (see `authenticate`); said at startup too, so a
+            // deploy shows it before the first login does. The other roles
+            // keep working.
+            for (name, _) in config
+                .roles
+                .iter()
+                .filter(|(_, r)| r.audience.as_deref().is_none_or(str::is_empty))
+            {
+                error!(role = %name, "{}", KubernetesError::MissingAudience(name.clone()));
+            }
         }
         let client_builder = reqwest::Client::builder();
         let client_builder = if config.tls_skip_verify {
@@ -449,8 +475,12 @@ impl KubernetesManager {
                     .await?
             }
             ValidationMode::Jwks => {
-                self.validate_via_jwks(sa_jwt, role.audience.as_deref())
-                    .await?
+                let audience = role
+                    .audience
+                    .as_deref()
+                    .filter(|a| !a.is_empty())
+                    .ok_or_else(|| KubernetesError::MissingAudience(role_name.to_string()))?;
+                self.validate_via_jwks(sa_jwt, audience).await?
             }
         };
 
@@ -576,7 +606,7 @@ impl KubernetesManager {
     async fn validate_via_jwks(
         &self,
         sa_jwt: &str,
-        audience: Option<&str>,
+        audience: &str,
     ) -> Result<ServiceAccountIdentity, KubernetesError> {
         let issuer = self.config.issuer.as_deref().ok_or_else(|| {
             KubernetesError::JwksFetch("issuer is required for JWKS validation mode".to_string())
@@ -613,12 +643,9 @@ impl KubernetesManager {
         validation.set_issuer(&[issuer]);
         validation.validate_exp = true;
         validation.leeway = 0;
-        match audience {
-            // The role pins an audience: the token must carry it.
-            Some(aud) => validation.set_audience(&[aud]),
-            // SA tokens may not carry an audience — allow missing aud.
-            None => validation.validate_aud = false,
-        }
+        validation.set_audience(&[audience]);
+        // jsonwebtoken checks `iss` and `aud` only when the token carries them.
+        validation.set_required_spec_claims(&["exp", "iss", "aud"]);
 
         let token_data = decode::<SaJwtClaims>(sa_jwt, &decoding_key, &validation)
             .map_err(|e| KubernetesError::JwtValidation(format!("validate token: {e}")))?;
@@ -755,6 +782,9 @@ fn resolve_ca_path(configured: Option<&str>) -> Option<String> {
 
 /// When a role pins an audience, the TokenReview must report it back in
 /// `status.audiences`; otherwise the token was not validated against it.
+/// Unpinned, the review named no audience, so the API server checked the
+/// token against its own (`--api-audiences`) and refused one minted for
+/// another consumer; an empty `status.audiences` means exactly that.
 fn check_review_audience(
     requested: Option<&str>,
     returned: &[String],
@@ -933,7 +963,10 @@ pub async fn handle_kubernetes_login(
         .await
     {
         Ok(result) => {
-            let subject = format!("{}:{}", result.namespace, result.service_account_name);
+            // Prefixed like every other method's (`aws:`, `azure:`, `mtls:`,
+            // `oidc:`): a bare `ns:sa` from a namespace named `azure` was
+            // another method's principal.
+            let subject = format!("k8s:{}:{}", result.namespace, result.service_account_name);
             match issue_k8s_token(&state, &subject, &result.tenant_id, result.policies.clone())
                 .await
             {
@@ -1383,6 +1416,7 @@ mod tests {
                 name: "sa".into(),
                 role: "prod-db".into(),
             },
+            KubernetesError::MissingAudience("prod-db".into()),
         ] {
             assert_eq!(rendered(err).await, denied);
         }
@@ -1492,6 +1526,29 @@ mod tests {
         assert_eq!(login(&state, "slug").await.0, StatusCode::FORBIDDEN);
     }
 
+    /// A service account in a namespace named after another login method gets
+    /// a principal of its own, not that method's (`azure:<object id>`).
+    #[tokio::test]
+    async fn the_principal_names_the_login_method() {
+        let oid = "3f2b8c1e-7d4a-4e2b-9c1f-0a5b6c7d8e9f";
+        let roles = format!(
+            r#"{{"r":{{"bound_service_account_namespaces":["azure"],
+                "bound_service_account_names":["{oid}"],
+                "tenant_id":"{GOOD_TENANT}","policies":["p"]}}}}"#
+        );
+        let review = serde_json::json!({"status": {"authenticated": true,
+            "user": {"username": format!("system:serviceaccount:azure:{oid}")}}});
+        let state = state_with_review(review, &roles).await;
+        let (status, _, body) = login(&state, "r").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let claims = state
+            .token_manager
+            .validate_token(body["token"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(claims.sub, format!("k8s:azure:{oid}"));
+    }
+
     /// A role no login could use, or one carrying a field this service does
     /// not know, is skipped too. A misspelled `audiences` would otherwise be
     /// dropped and the role would accept tokens for any default audience.
@@ -1562,6 +1619,126 @@ mod tests {
         assert!(KubernetesManager::new(cfg.clone()).is_err());
         cfg.issuer = Some("https://issuer.example".into());
         assert!(KubernetesManager::new(cfg).is_ok());
+    }
+
+    /// A JWKS-mode manager for `roles` (a JSON object), against a stand-in
+    /// issuer serving discovery and one Ed25519 key; and a minter of that
+    /// issuer's tokens for ns/sa, for audience `wslvault`, with `overrides`
+    /// set over those claims (a `null` removes the claim).
+    async fn jwks_manager(
+        roles: &str,
+    ) -> (KubernetesManager, impl Fn(serde_json::Value) -> String) {
+        use axum::routing::get;
+        use base64::Engine as _;
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+        use serde_json::json;
+
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).unwrap();
+        let public = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let x = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(public.public_key());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let issuer = format!("http://{}", listener.local_addr().unwrap());
+        let discovery = json!({ "jwks_uri": format!("{issuer}/jwks") });
+        let jwks = json!({"keys": [{
+            "kty": "OKP", "crv": "Ed25519", "x": x, "kid": "k1", "alg": "EdDSA",
+        }]});
+        let idp = Router::new()
+            .route(
+                "/.well-known/openid-configuration",
+                get(move || {
+                    let discovery = discovery.clone();
+                    async move { Json(discovery) }
+                }),
+            )
+            .route(
+                "/jwks",
+                get(move || {
+                    let jwks = jwks.clone();
+                    async move { Json(jwks) }
+                }),
+            );
+        tokio::spawn(async move { axum::serve(listener, idp).await });
+
+        let config: KubernetesConfig = serde_json::from_str(&format!(
+            r#"{{"kubernetes_host":"https://k8s","validation_mode":"jwks",
+                "issuer":"{issuer}","roles":{roles}}}"#
+        ))
+        .unwrap();
+        let mint = move |overrides: serde_json::Value| {
+            let now = chrono::Utc::now().timestamp();
+            let mut claims = json!({
+                "iss": issuer, "aud": ["wslvault"], "sub": "system:serviceaccount:ns:sa",
+                "iat": now, "exp": now + 300,
+            });
+            for (k, v) in overrides.as_object().unwrap() {
+                match v {
+                    serde_json::Value::Null => claims.as_object_mut().unwrap().remove(k),
+                    v => claims.as_object_mut().unwrap().insert(k.clone(), v.clone()),
+                };
+            }
+            let mut header = jsonwebtoken::Header::new(Algorithm::EdDSA);
+            header.kid = Some("k1".into());
+            let key = jsonwebtoken::EncodingKey::from_ed_der(pkcs8.as_ref());
+            jsonwebtoken::encode(&header, &claims, &key).unwrap()
+        };
+        (KubernetesManager::new(config).unwrap(), mint)
+    }
+
+    /// JWKS mode: the token must carry `exp`, `iss` and `aud`, its `iss` must
+    /// be the issuer and its `aud` must hold the role's audience, so a token
+    /// the cluster minted for another service cannot be replayed here. A role
+    /// without an audience, or with an empty one, loads without taking the
+    /// other roles down, and refuses every login with an error telling the
+    /// operator to set it.
+    #[tokio::test]
+    async fn jwks_login_requires_the_role_audience() {
+        use serde_json::json;
+
+        let roles = format!(
+            r#"{{"pinned":{},"bare":{},"empty":{}}}"#,
+            role_json(GOOD_TENANT, r#","audience":"wslvault""#),
+            role_json(GOOD_TENANT, ""),
+            role_json(GOOD_TENANT, r#","audience":"""#),
+        );
+        let (mgr, mint) = jwks_manager(&roles).await;
+
+        let ok = mgr.authenticate(&mint(json!({})), "pinned").await.unwrap();
+        assert_eq!(
+            (ok.namespace.as_str(), ok.tenant_id.as_str()),
+            ("ns", GOOD_TENANT)
+        );
+        let both = mint(json!({ "aud": ["another-service", "wslvault"] }));
+        assert!(mgr.authenticate(&both, "pinned").await.is_ok());
+
+        for overrides in [
+            json!({ "aud": ["another-service"] }),
+            json!({ "aud": "another-service" }),
+            json!({ "aud": null }),
+            json!({ "iss": null }),
+            json!({ "aud": 123 }),
+            json!({ "iss": "https://other" }),
+            json!({ "exp": null }),
+        ] {
+            let err = mgr
+                .authenticate(&mint(overrides.clone()), "pinned")
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, KubernetesError::JwtValidation(_)),
+                "{overrides}: {err}"
+            );
+        }
+
+        for (role, overrides) in [
+            ("bare", json!({ "aud": ["another-service"] })),
+            ("bare", json!({})),
+            ("empty", json!({ "aud": [""] })),
+            ("empty", json!({})),
+        ] {
+            let err = mgr.authenticate(&mint(overrides), role).await.unwrap_err();
+            assert!(matches!(err, KubernetesError::MissingAudience(_)), "{err}");
+            assert!(err.to_string().contains("set `audience`"), "{err}");
+        }
     }
 
     #[tokio::test]

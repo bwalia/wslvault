@@ -200,7 +200,7 @@ impl PolicyClient {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::policy_proto::policy_service_server::{PolicyService, PolicyServiceServer};
     use super::policy_proto::*;
     use super::*;
@@ -209,25 +209,32 @@ mod tests {
     use tonic::{Request, Response, Status};
 
     #[derive(Clone, Copy)]
-    enum Answer {
+    pub(crate) enum Answer {
         Allow,
+        /// Allows the actions named, as a policy granting only them would.
+        Grant(&'static [&'static str]),
         Deny,
         Unauthenticated,
         Hang,
     }
 
-    /// A policy-engine that gives one answer and counts the calls it gets.
-    struct Scripted(Answer, Arc<std::sync::atomic::AtomicUsize>);
+    /// The Authorize requests a scripted policy-engine got.
+    pub(crate) type Calls = Arc<std::sync::Mutex<Vec<AuthorizeRequest>>>;
+
+    /// A policy-engine that gives one answer and records the calls it gets.
+    struct Scripted(Answer, Calls);
 
     #[tonic::async_trait]
     impl PolicyService for Scripted {
         async fn authorize(
             &self,
-            _: Request<AuthorizeRequest>,
+            request: Request<AuthorizeRequest>,
         ) -> Result<Response<AuthorizeResponse>, Status> {
-            self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let request = request.into_inner();
+            self.1.lock().unwrap().push(request.clone());
             let allowed = match self.0 {
                 Answer::Allow => true,
+                Answer::Grant(actions) => actions.contains(&request.action.as_str()),
                 Answer::Deny => false,
                 Answer::Unauthenticated => return Err(Status::unauthenticated("bad token")),
                 Answer::Hang => std::future::pending().await,
@@ -263,12 +270,9 @@ mod tests {
         }
     }
 
-    /// Serve `answer` on a fresh port; returns the endpoint and a call counter.
-    async fn serve(
-        answer: Answer,
-        age: Option<Duration>,
-    ) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
-        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    /// Serve `answer` on a fresh port; returns the endpoint and its calls.
+    pub(crate) async fn serve(answer: Answer, age: Option<Duration>) -> (String, Calls) {
+        let calls = Calls::default();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let incoming =
@@ -290,7 +294,6 @@ mod tests {
     /// once after its deadline, then denied.
     #[tokio::test]
     async fn only_transport_failures_are_retried() {
-        use std::sync::atomic::Ordering::SeqCst;
         let authorize =
             |c: PolicyClient| async move { c.authorize("t", "p", &[], "read", "secret/x").await };
 
@@ -300,7 +303,7 @@ mod tests {
             matches!(r, Err(VaultError::PermissionDenied { .. })),
             "{r:?}"
         );
-        assert_eq!(calls.load(SeqCst), 1, "a deny must not be retried");
+        assert_eq!(calls.lock().unwrap().len(), 1, "a deny must not be retried");
 
         let (url, calls) = serve(Answer::Unauthenticated, None).await;
         let r = authorize(PolicyClient::new(url)).await;
@@ -308,7 +311,11 @@ mod tests {
             matches!(r, Err(VaultError::ServiceUnavailable { .. })),
             "{r:?}"
         );
-        assert_eq!(calls.load(SeqCst), 1, "an auth failure must not be retried");
+        assert_eq!(
+            calls.lock().unwrap().len(),
+            1,
+            "an auth failure must not be retried"
+        );
 
         let (url, calls) = serve(Answer::Hang, None).await;
         let mut client = PolicyClient::new(url);
@@ -320,7 +327,11 @@ mod tests {
             matches!(r, Err(VaultError::ServiceUnavailable { .. })),
             "{r:?}"
         );
-        assert_eq!(calls.load(SeqCst), 2, "a timed-out call is retried once");
+        assert_eq!(
+            calls.lock().unwrap().len(),
+            2,
+            "a timed-out call is retried once"
+        );
     }
 
     #[tokio::test]

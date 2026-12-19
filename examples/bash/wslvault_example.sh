@@ -85,7 +85,7 @@ curl -s -f -X POST "${VAULT_ADDR}/v1/secret/delete/${SECRET_PATH}" \
   "${vault_headers[@]}" \
   -d "{\"versions\": [${VERSION}]}"
 echo ""
-echo "    Deleted (soft — data retained for undelete)."
+echo "    Deleted (soft — no longer readable; kept until destroyed)."
 
 echo ""
 echo "Done! All WSLVault operations completed successfully."

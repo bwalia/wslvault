@@ -57,6 +57,9 @@ export const api = {
     versions: (path: string) => `/api/secret/v1/secret/versions/${encodeSecretPath(path)}`,
     /** GET — path metadata (no plaintext). */
     metadata: (path: string) => `/api/secret/v1/secret/metadata/${encodeSecretPath(path)}`,
+    /** GET / PUT `{interval_seconds, webhook_url}` / DELETE a secret's rotation schedule. */
+    rotationSchedule: (path: string) =>
+      `/api/secret/v1/secret/rotation-schedule/${encodeSecretPath(path)}`,
   },
   identity: {
     tenants: () => '/api/identity/v1/tenants',

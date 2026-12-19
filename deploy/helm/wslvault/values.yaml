@@ -81,6 +81,16 @@ global:
   # -- Flannel host /31 of the pinned node (see the placement notes above)
   edgeHostCidrs: &wslvaultEdgeHostCidrs
     - 10.42.16.0/31  # cloud001
+  # -- Proxies whose X-Forwarded-For names the client in audit records
+  # (secret-engine and transit-engine, as VAULT_TRUSTED_PROXIES). Empty trusts
+  # none: every request is recorded as coming from its TCP peer.
+  # Set it to the edge host CIDRs (global.edgeHostCidrs) only once every proxy
+  # that can reach the pods from those addresses — traefik-edge AND wslproxy —
+  # is confirmed to append the address it got the request from to
+  # X-Forwarded-For. A proxy that passes the client's header through (plain
+  # nginx proxy_pass does) lets any client write any address into the audit
+  # log. wslproxy's config is not in this repo.
+  trustedProxyCidrs: []
 
 # -- Service account creation and RBAC configuration
 serviceAccount:
@@ -440,16 +450,11 @@ identityService:
     tag: ""
   httpPort: 8082
   grpcPort: 50054
-  # -- Policy a JWT must carry to manage API keys (tenants + api-keys admin
-  # endpoints the dashboard reads). Empty falls back to the service's compiled
-  # default, which is "wslvault:platform-admin" — but every key issued in this
-  # deployment carries the legacy {root, admin, default} set and none carry
-  # platform-admin, so an empty value makes the dashboard 401 with
-  # "admin credential required". Pin it to "admin", a policy the operator keys
-  # actually hold. The bootstrap token in secrets.adminToken bypasses this and
-  # is the only way to mint the first key.
   # -- Policy a JWT must carry to manage tenants and API keys. Empty uses the
-  # compiled default, `wslvault:platform-admin`, which is what you want.
+  # compiled default, `wslvault:platform-admin`, which is what you want. Set,
+  # it goes to every service that verifies tokens, as VAULT_ADMIN_POLICY: each
+  # refuses a shared-secret token carrying it, and some gate operator routes on
+  # it.
   #
   # This was pinned to "admin" because no key carried the namespaced policy and
   # an empty value 401'd the dashboard. The cost was severe: `admin` is the
@@ -502,9 +507,13 @@ identityService:
     #   tenant_id: the tenant the issued token belongs to: its id (a UUID),
     #              not its slug
     #   policies:  policy names in that tenant granted to the token
-    #   audience:  optional; the SA token must be minted for this audience
-    #              (set the same value in the SecretStore's
-    #              serviceAccountRef.audiences)
+    #   audience:  optional, recommended; the SA token must be minted for
+    #              this audience (set the same value in the SecretStore's
+    #              serviceAccountRef.audiences). Without it the API server
+    #              checks the token against its own audiences, so a pod's
+    #              default mounted token for a bound SA logs in too.
+    #              Required if VAULT_K8S_CONFIG is overridden to use
+    #              validation_mode "jwks": a role without it refuses logins.
     # A role is skipped if it lacks a required key (every key above but
     # audience), has any other key, has a non-UUID tenant_id, or has a name
     # other than letters, digits, '-', ':' and '.'. identity-service logs an
@@ -579,6 +588,11 @@ leaseManager:
     tag: ""
   httpPort: 8084
   grpcPort: 50055
+  # -- With networkPolicies.enabled, let the rotation sweep reach tenants'
+  # rotation webhooks: https (443) on public addresses only. Without it every
+  # rotation reminder fails at connect.
+  webhookEgress:
+    enabled: true
   resources:
     requests:
       cpu: "100m"

@@ -62,8 +62,10 @@ impl<'p> ScopedTx<'p> {
         })
     }
 
-    /// Roll back explicitly. Dropping does the same thing; this is for the
-    /// cases where saying so reads better than relying on the drop.
+    /// Roll back now. Dropping rolls back too, but the ROLLBACK is only sent
+    /// later, by the task that returns the connection to the pool, which may
+    /// run after the caller's next statement: until then the transaction's
+    /// locks are held. Use this when what follows needs them gone.
     pub async fn rollback(self) -> Result<(), VaultError> {
         self.tx.rollback().await.map_err(|e| VaultError::Database {
             reason: format!("rollback failed: {e}"),

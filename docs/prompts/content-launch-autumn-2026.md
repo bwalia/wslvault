@@ -79,11 +79,11 @@ percentages. When a sentence needs a number, take it from this list.
 - `wslvault init` now asks for an optional token and checks it the same way.
 - If you point the CLI at the web console instead of the API host, the error tells you so.
 
-### 2.3 Merge-to-production in two regions, hands-off (Ring Promoter)
+### 2.3 Merge to production through INT, TEST and ACC (Ring Promoter)
 *(PR #79, `.github/workflows/ci.yml`, `deploy/ring-promoter/`)*
 
-- When a pull request is merged to `main`, CI builds 13 service images, tags a release (`vX.Y.Z`) and **seeds Ring Promoter**. Ring Promoter deploys region-a (Manchester), checks it is healthy, then **auto-promotes** to region-b (London) and checks again.
-- Observed on v1.0.27 and v1.0.28: about **5–6 minutes** from seed to both regions healthy. v1.0.28 to v1.0.30 deployed with no manual step (v1.0.27 was seeded by hand, before the PR #79 fix). All 13 deployments were ready in both regions.
+- When a pull request is merged to `main`, CI builds 13 service images, tags a release (`vX.Y.Z`) and **seeds Ring Promoter**. Ring Promoter deploys it to INT, then **auto-promotes** it to TEST and ACC, each once the one before reports the new version. Production is promoted from ACC by hand, behind Ring Promoter's production password: one step upgrades region-a (Manchester), checks it, then region-b (London). (Since PR #179; before it, a merge went straight to region-a and auto-promoted to region-b.)
+- Observed on v1.0.27 and v1.0.28, under the earlier layout: about **5–6 minutes** from seed to both regions healthy. v1.0.28 to v1.0.30 deployed with no manual step (v1.0.27 was seeded by hand, before the PR #79 fix). All 13 deployments were ready in both regions.
 - PR #79 fixed a race. Two workflows competed to create the release tag, and when the other one won, the deploy was skipped. CI now releases whichever version tag points at the merged commit.
 - Rollback is simply the previous ring version. Ring Promoter records `previous_version`.
 
@@ -121,7 +121,7 @@ https://github.com/bwalia/wslvault
   - Keep around 80% of the body shared and rewrite the intro, conclusion and call to action for each site.
 
 ### B. Long technical article
-- **Headline direction:** "Environment-aware secrets, token-derived tenancy, and hands-off multi-region rollout in WSLVault".
+- **Headline direction:** "Environment-aware secrets, token-derived tenancy, and a gated multi-region rollout in WSLVault".
 - **Sections:**
   1. Threat model: why lower-environment and production secrets must not share a trust boundary.
   2. Data model: `environment` and `tags` columns, tenant `kind` and `allowed_environments`, migration 035, and where enforcement happens. Include an API example with `curl` and a JSON response.
@@ -187,19 +187,22 @@ sequenceDiagram
   API->>API: tenant from signed token claim, not headers
 ```
 
-**D3 — Merge to two regions (used in A, B, C3)**
+**D3 — Merge to production through four rings (used in A, B, C3)**
 ```mermaid
 flowchart LR
   M[PR merged to main] --> CI[CI: lint, test, cargo audit]
   CI --> B[Build 13 images]
   B --> T["Tag vX.Y.Z (reuse the tag if it already points at this commit)"]
   T --> S[Seed Ring Promoter]
-  S --> A["Deploy region-a, Manchester"]
+  S --> I[INT]
+  I -->|auto-promote| TE[TEST]
+  TE -->|auto-promote| AC[ACC]
+  AC -->|"by hand, production password"| A["Deploy region-a, Manchester"]
   A --> H1{healthy?}
-  H1 -->|yes| AB["Auto-promote: region-b, London"]
-  H1 -->|no| RB[Stop: previous version stays live]
+  H1 -->|yes| AB["Deploy region-b, London"]
+  H1 -->|no| RB[Stop: region-b untouched]
   AB --> H2{healthy?}
-  H2 -->|yes| DONE["Both regions live, ~5–6 min"]
+  H2 -->|yes| DONE[Both regions live]
 ```
 
 **D4 — Tag race, before and after (B only)**: a two-lane sequence diagram. Auto Tag creates `vX.Y.Z` while CI is building.

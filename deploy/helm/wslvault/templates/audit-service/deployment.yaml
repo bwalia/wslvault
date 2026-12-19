@@ -73,6 +73,10 @@ spec:
             # 401s, and the UI logs the user straight back out.
             - name: VAULT_JWKS_URL
               value: "http://{{ include "wslvault.componentFullname" (dict "component" "identity-service" "context" $) }}:8082/v1/identity/.well-known/jwks.json"
+            {{- with $.Values.identityService.adminPolicy }}
+            - name: VAULT_ADMIN_POLICY
+              value: {{ . | quote }}
+            {{- end }}
             # Master key for the per-tenant audit signing chain. Byte-identical
             # across regions, like the rest of the mesh material: a record
             # replicated from a peer verifies with the receiving region's key.
@@ -88,6 +92,10 @@ spec:
                   name: {{ include "wslvault.dbCredentialsSecretName" . }}
                   key: {{ include "wslvault.dbAppPasswordSecretKey" . }}
                   optional: false
+            # Origin region of any replication event this service's writes
+            # emit; unset, they say 'default' or 'unknown'.
+            - name: REGION_ID
+              value: {{ include "wslvault.regionId" $ | quote }}
             - name: DATABASE_URL
               value: {{ printf "postgresql://%s:$(DB_PASSWORD)@%s:%s/%s"
                           (include "wslvault.dbAppUser" .)

@@ -61,6 +61,7 @@ export type {
   PolicyListResponse,
   PolicyResponse,
   PolicyRule,
+  RotationSchedule,
   SecretData,
   TenantCreateRequest,
   TenantResponse,

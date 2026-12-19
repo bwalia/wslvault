@@ -187,6 +187,20 @@ async fn caller_tenant(headers: &HeaderMap) -> Result<String, axum::response::Re
         })
 }
 
+/// Refuse a request with no valid caller before any extractor reads its body.
+/// Every policy route needs one. A token whose key is not yet known waits for
+/// the key set, and must wait holding only its headers, not a parsed body (a
+/// 2 MiB policy document parses to about 24 MiB).
+async fn require_caller(
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    match caller_tenant(request.headers()).await {
+        Ok(_) => next.run(request).await,
+        Err(refused) => refused,
+    }
+}
+
 /// Policy names that make a caller an administrator of its **own** tenant.
 ///
 /// Every policy route acts only on the caller's tenant, so a tenant's `admin`
@@ -517,6 +531,7 @@ pub fn api_router(state: AppState) -> Router {
             get(get_policy).put(upsert_policy).delete(delete_policy),
         )
         .route("/v1/policies/authorize", post(authorize))
+        .layer(axum::middleware::from_fn(require_caller))
         .layer(axum::middleware::from_fn_with_state(
             GatewayAuth::from_env(),
             require_gateway_auth,
@@ -606,6 +621,25 @@ mod tests {
             .await
             .expect("route")
             .status()
+    }
+
+    /// The caller is checked before the body is read: no credential and a
+    /// body that doesn't parse is a 401 in this service's shape, not the
+    /// extractor's 400.
+    #[tokio::test]
+    async fn a_request_without_a_caller_is_refused_before_its_body_is_read() {
+        env();
+        let req = Request::post("/v1/policies")
+            .header("content-type", "application/json")
+            .body(Body::from("{"))
+            .unwrap();
+        let res = api_router(state()).oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+        let body = axum::body::to_bytes(res.into_body(), 1 << 16)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(body["message"].is_string(), "{body}");
     }
 
     fn everything(name: &str) -> serde_json::Value {

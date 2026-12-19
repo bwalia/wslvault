@@ -156,6 +156,11 @@ pub async fn get_secret_metadata(
     })
 }
 
+/// The versions a read that names none may serve: neither soft-deleted,
+/// destroyed nor pending. One condition for [`latest_live_version`] and
+/// [`get_secret_version`], so they cannot disagree.
+const LIVE: &str = "deleted_at IS NULL AND destroyed = false AND status <> 'pending'";
+
 /// Highest version of a secret that is neither soft-deleted, destroyed nor
 /// pending. Returns 0 when no live version remains.
 ///
@@ -174,14 +179,11 @@ pub async fn latest_live_version(
     conn: &mut PgConnection,
     secret_id: &wslvault_core::SecretId,
 ) -> Result<u32, VaultError> {
-    let row = sqlx::query(
+    let row = sqlx::query(&format!(
         "SELECT COALESCE(MAX(version), 0) AS version
          FROM shared.secret_versions
-         WHERE secret_id = $1
-           AND deleted_at IS NULL
-           AND destroyed = false
-           AND status <> 'pending'",
-    )
+         WHERE secret_id = $1 AND {LIVE}"
+    ))
     .bind(secret_id.0)
     .fetch_one(&mut *conn)
     .await
@@ -192,35 +194,65 @@ pub async fn latest_live_version(
     Ok(row.get::<i32, _>("version") as u32)
 }
 
-/// Retrieve a specific version of a secret.
+/// Whether a version's value may be read: a destroyed one is gone (410), a
+/// soft-deleted one reads as absent (404), as in Vault KV v2. There is no
+/// undelete here. Every read of a version's value asks this, on either
+/// backend, so the two cannot disagree. Destroyed first: a destroy stamps
+/// `deleted_at` too.
+pub fn check_readable(
+    path: &str,
+    version: u32,
+    deleted_at: Option<chrono::DateTime<chrono::Utc>>,
+    destroyed: bool,
+) -> Result<(), VaultError> {
+    if destroyed {
+        return Err(VaultError::VersionDestroyed { version });
+    }
+    if deleted_at.is_some() {
+        return Err(VaultError::SecretNotFound {
+            path: path.to_string(),
+            version: Some(version),
+        });
+    }
+    Ok(())
+}
+
+/// Retrieve a version of the secret at `path`, if it may be read: see
+/// [`check_readable`]. `None` is the latest live version (see
+/// [`latest_live_version`]), chosen and fetched in one statement: chosen
+/// first and fetched second, a delete committed between the two made a read
+/// fail while an older version was live.
 pub async fn get_secret_version(
     conn: &mut PgConnection,
     secret_id: &wslvault_core::SecretId,
-    version: u32,
+    path: &str,
+    version: Option<u32>,
 ) -> Result<SecretVersion, VaultError> {
-    let row = sqlx::query(
+    let row = sqlx::query(&format!(
         "SELECT version, ciphertext, dek_id, custom_metadata, created_at, deleted_at, destroyed,
                 COALESCE(status, 'active') AS status,
                 created_by, deprecated_at, revoked_at
          FROM shared.secret_versions
-         WHERE secret_id = $1 AND version = $2",
-    )
+         WHERE secret_id = $1 AND CASE WHEN $2::int IS NULL THEN {LIVE} ELSE version = $2 END
+         ORDER BY version DESC
+         LIMIT 1"
+    ))
     .bind(secret_id.0)
-    .bind(version as i32)
+    .bind(version.map(|v| v as i32))
     .fetch_optional(&mut *conn)
     .await
     .map_err(|e| VaultError::Database {
         reason: e.to_string(),
     })?
     .ok_or_else(|| VaultError::SecretNotFound {
-        path: String::new(),
-        version: Some(version),
+        path: path.to_string(),
+        version,
     })?;
 
+    let version = row.get::<i32, _>("version") as u32;
     let destroyed: bool = row.get("destroyed");
-    if destroyed {
-        return Err(VaultError::VersionDestroyed { version });
-    }
+    let deleted_at = row.get("deleted_at");
+    check_readable(path, version, deleted_at, destroyed)?;
 
     let custom_metadata: serde_json::Value = row.get("custom_metadata");
     let custom_map: HashMap<String, String> =
@@ -232,12 +264,12 @@ pub async fn get_secret_version(
         .unwrap_or_default();
 
     Ok(SecretVersion {
-        version: row.get::<i32, _>("version") as u32,
+        version,
         ciphertext: row.get("ciphertext"),
         dek_id: row.get("dek_id"),
         custom_metadata: custom_map,
         created_at: row.get("created_at"),
-        deleted_at: row.get("deleted_at"),
+        deleted_at,
         destroyed,
         status,
         created_by: row.get("created_by"),
@@ -464,6 +496,124 @@ pub async fn destroy_versions(
     Ok(row.get::<i32, _>("count") as u32)
 }
 
+/// A version as a delete or destroy names it to peers.
+///
+/// Each region numbers a secret's versions on its own, so a number names a
+/// different version in each region once their histories differ. The id does
+/// not: a version announced with its id is held by it everywhere (056
+/// `id_shared`). A legacy version (written before 056, or by a pod or agent
+/// that predates it) has an id of its own in each region; see
+/// [`resolve_version_refs`] for when a peer matches it by number and hash.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct VersionRef {
+    pub id: Uuid,
+    pub version: i32,
+    /// The id is this region's own. Absent means false.
+    #[serde(default)]
+    pub legacy: bool,
+    /// Hex SHA-256 of the ciphertext, for a version that is not destroyed and
+    /// whose ciphertext no other live version of the secret has here. A hash
+    /// shared by two live versions names neither: the SQL rollback copied its
+    /// target's ciphertext (secret-engine now writes the value again). Copies
+    /// destroyed earlier are invisible to that check: a destroy wipes the
+    /// ciphertext.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+}
+
+/// The refs of the given versions, destroyed ones included: what a delete or
+/// destroy of them names to peers. A version destroyed here, by an earlier
+/// destroy or the rotation grace sweep, which peers never hear of, may still
+/// be live there. Call it before destroying, whose wiped ciphertext would
+/// hash to nothing.
+pub async fn version_refs(
+    conn: &mut PgConnection,
+    secret_id: &wslvault_core::SecretId,
+    versions: &[u32],
+) -> Result<Vec<VersionRef>, VaultError> {
+    let versions: Vec<i32> = versions.iter().map(|v| *v as i32).collect();
+    let rows: Vec<(Uuid, i32, bool, Option<String>)> = sqlx::query_as(
+        "SELECT v.id, v.version, v.id_shared IS NOT TRUE,
+                CASE WHEN NOT v.destroyed
+                      AND NOT EXISTS (SELECT 1 FROM shared.secret_versions o
+                                      WHERE o.secret_id = v.secret_id AND o.id <> v.id
+                                        AND NOT o.destroyed AND o.ciphertext = v.ciphertext)
+                     THEN encode(sha256(convert_to(v.ciphertext, 'UTF8')), 'hex')
+                END
+         FROM shared.secret_versions v
+         WHERE v.secret_id = $1 AND v.version = ANY($2)
+         ORDER BY v.version",
+    )
+    .bind(secret_id.0)
+    .bind(&versions)
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(|e| VaultError::Database {
+        reason: e.to_string(),
+    })?;
+    Ok(rows
+        .into_iter()
+        .map(|(id, version, legacy, sha256)| VersionRef {
+            id,
+            version,
+            legacy,
+            sha256,
+        })
+        .collect())
+}
+
+/// This region's numbers for the versions a peer's delete or destroy names,
+/// in the given secret only.
+///
+/// A ref matches the version holding its id. Failing that, it matches the
+/// version here at its number whose ciphertext hashes the same and is the
+/// only live version of the secret with that ciphertext, unless both that
+/// version and the ref's are shared: two shared ids that differ are two
+/// versions. One side legacy is the mixed-version case: a version written in
+/// the region that upgraded first, which the other region's old agent stored
+/// under an id of its own. Copies destroyed earlier are invisible to the
+/// uniqueness check (a destroy wipes the ciphertext), so a rollback copy that
+/// a destroyed copy once shadowed can still be taken for the version named.
+/// Any other ref is left out: a version this region never held (the older
+/// write, or a rotation's candidate), pruned, or holds without a shared id
+/// under another number or beside a live copy of its value.
+pub async fn resolve_version_refs(
+    conn: &mut PgConnection,
+    secret_id: &wslvault_core::SecretId,
+    refs: &[VersionRef],
+) -> Result<Vec<i32>, VaultError> {
+    let ids: Vec<Uuid> = refs.iter().map(|r| r.id).collect();
+    let numbers: Vec<i32> = refs.iter().map(|r| r.version).collect();
+    let legacy: Vec<bool> = refs.iter().map(|r| r.legacy).collect();
+    let hashes: Vec<Option<&str>> = refs.iter().map(|r| r.sha256.as_deref()).collect();
+    sqlx::query_scalar(
+        "SELECT v.version
+         FROM unnest($2::uuid[], $3::int[], $4::bool[], $5::text[])
+              AS r(id, version, legacy, sha256)
+         JOIN shared.secret_versions v
+           ON v.secret_id = $1
+          AND (v.id = r.id
+               OR ((r.legacy OR v.id_shared IS NOT TRUE)
+                   AND v.version = r.version
+                   AND encode(sha256(convert_to(v.ciphertext, 'UTF8')), 'hex') = r.sha256
+                   AND NOT EXISTS (SELECT 1 FROM shared.secret_versions h
+                                   WHERE h.secret_id = $1 AND h.id = r.id)
+                   AND NOT EXISTS (SELECT 1 FROM shared.secret_versions o
+                                   WHERE o.secret_id = $1 AND o.id <> v.id
+                                     AND NOT o.destroyed AND o.ciphertext = v.ciphertext)))",
+    )
+    .bind(secret_id.0)
+    .bind(&ids)
+    .bind(&numbers)
+    .bind(&legacy)
+    .bind(&hashes)
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(|e| VaultError::Database {
+        reason: e.to_string(),
+    })
+}
+
 /// Initiate a two-phase rotation for a secret. Returns (rotation_id, new_version).
 pub async fn initiate_rotation(
     conn: &mut PgConnection,
@@ -587,6 +737,9 @@ pub async fn confirm_rotation(
 }
 
 /// Rollback to a previous version (creates a new version row with the same ciphertext).
+///
+/// secret-engine no longer calls this: two live versions sharing a ciphertext
+/// are named to peers by no hash. It writes the old value again instead.
 pub async fn rollback_secret(
     conn: &mut PgConnection,
     tenant_id: &TenantId,
@@ -622,6 +775,110 @@ pub async fn rollback_secret(
         })?;
 
     Ok(row.get::<i32, _>("new_version") as u32)
+}
+
+/// Set a secret's rotation schedule (`Some((interval_secs, webhook_url))`) or
+/// clear it (`None`). The lease-manager's sweep POSTs a reminder to the
+/// webhook once `next_rotation_at` passes; a confirmed rotation moves
+/// `next_rotation_at` to an interval after it (047).
+///
+/// Setting makes the secret ROTATION_REQUIRED, due one interval from now, or
+/// when it is already due if that is sooner: changing the interval or the
+/// webhook never postpones a reminder, nor silences an overdue one. A longer
+/// interval takes effect from the next confirmed rotation.
+///
+/// Clearing removes the interval, webhook and due date whatever the type
+/// (they may have been set by hand), and makes a ROTATION_REQUIRED secret
+/// STALE_TTL, the default type and the only other type a schedule can be set
+/// on. An EPHEMERAL secret expires rather than rotates: it takes no schedule,
+/// and so never loses its type to one. A secret with no live version (every
+/// version deleted or destroyed) takes no new schedule either.
+///
+/// Both reset the sweep's failure backoff (053), so a changed webhook is
+/// tried at the next sweep. Neither moves `updated_at`, which 046 moves only
+/// with `current_version` and replication orders writes by. Neither is
+/// announced to peers: the schedule is this region's, and its lease-manager
+/// is the one that reminds.
+pub async fn set_rotation_schedule(
+    conn: &mut PgConnection,
+    tenant_id: &TenantId,
+    path: &str,
+    schedule: Option<(i32, &str)>,
+) -> Result<(), VaultError> {
+    let db_err = |e: sqlx::Error| VaultError::Database {
+        reason: e.to_string(),
+    };
+    // The secret's lock, as every write takes it: a confirm in flight moves
+    // next_rotation_at first, or after this.
+    let (secret_id, secret_type): (Uuid, String) = sqlx::query_as(
+        "SELECT id, secret_type FROM shared.secrets
+         WHERE tenant_id = $1 AND path = $2 FOR NO KEY UPDATE",
+    )
+    .bind(tenant_id.as_uuid())
+    .bind(path)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(db_err)?
+    .ok_or_else(|| VaultError::SecretNotFound {
+        path: path.to_string(),
+        version: None,
+    })?;
+
+    let update = match schedule {
+        Some(_) if secret_type == "EPHEMERAL" => {
+            return Err(VaultError::InvalidOperation {
+                reason: format!(
+                    "secret {path} is EPHEMERAL: it expires rather than rotates, \
+                     so it takes no rotation schedule"
+                ),
+            })
+        }
+        // LEAST skips a NULL: no schedule yet, or one with no due date.
+        Some(_) => {
+            if latest_live_version(conn, &wslvault_core::SecretId(secret_id)).await? == 0 {
+                return Err(VaultError::SecretNotFound {
+                    path: path.to_string(),
+                    version: None,
+                });
+            }
+            "UPDATE shared.secrets
+             SET secret_type = 'ROTATION_REQUIRED',
+                 rotation_interval_seconds = $3,
+                 webhook_url = $4,
+                 next_rotation_at = LEAST(
+                     CASE WHEN secret_type = 'ROTATION_REQUIRED' THEN next_rotation_at END,
+                     now() + $3 * INTERVAL '1 second'),
+                 rotation_failures = 0,
+                 rotation_failed_at = NULL
+             WHERE tenant_id = $1 AND path = $2"
+        }
+        None => {
+            "UPDATE shared.secrets
+             SET secret_type = CASE secret_type
+                     WHEN 'ROTATION_REQUIRED' THEN 'STALE_TTL' ELSE secret_type END,
+                 rotation_interval_seconds = NULL,
+                 webhook_url = NULL,
+                 next_rotation_at = NULL,
+                 rotation_failures = 0,
+                 rotation_failed_at = NULL
+             WHERE tenant_id = $1 AND path = $2"
+        }
+    };
+    let mut query = sqlx::query(update).bind(tenant_id.as_uuid()).bind(path);
+    if let Some((interval_secs, webhook_url)) = schedule {
+        query = query.bind(interval_secs).bind(webhook_url);
+    }
+    let updated = query
+        .execute(&mut *conn)
+        .await
+        .map_err(db_err)?
+        .rows_affected();
+    if updated != 1 {
+        return Err(VaultError::Database {
+            reason: format!("setting the rotation schedule of {path} updated {updated} rows"),
+        });
+    }
+    Ok(())
 }
 
 /// The write, rollback or new rotation was refused because a rotation of the
@@ -751,6 +1008,8 @@ mod tests {
             .await
             .expect("connect to DATABASE_URL");
         let tenant = Uuid::now_v7();
+        // Its quota row is inserted by trigger, under RLS for the app role.
+        let mut setup = pool.begin_cross_tenant("test: tenant").await.unwrap();
         sqlx::query(
             "INSERT INTO system.tenants
                  (id, slug, display_name, tier, root_key_id, tenant_kind,
@@ -759,9 +1018,10 @@ mod tests {
         )
         .bind(tenant)
         .bind(format!("env-test-{tenant}"))
-        .execute(pool.inner())
+        .execute(setup.conn())
         .await
         .unwrap();
+        setup.commit().await.unwrap();
 
         let tid = wslvault_core::TenantId(tenant);
         let mut scope = pool.begin_tenant(&tid).await.unwrap();
@@ -894,11 +1154,9 @@ mod tests {
             let meta = get_secret_metadata(scope.conn(), tid, "app/rotated")
                 .await
                 .unwrap();
-            let v = match version {
-                Some(v) => v,
-                None => latest_live_version(scope.conn(), &meta.id).await.unwrap(),
-            };
-            let sv = get_secret_version(scope.conn(), &meta.id, v).await.unwrap();
+            let sv = get_secret_version(scope.conn(), &meta.id, "app/rotated", version)
+                .await
+                .unwrap();
             scope.commit().await.unwrap();
             (sv.version, sv.ciphertext)
         }
@@ -938,7 +1196,7 @@ mod tests {
         let err = rollback_secret(scope.conn(), &tid, path, 1, "test")
             .await
             .unwrap_err();
-        drop(scope);
+        scope.rollback().await.unwrap();
         assert!(refused_by_it(&err), "{err:?}");
         let err = rotate(&pool, &tid, None).await.unwrap_err();
         assert!(refused_by_it(&err), "{err:?}");
@@ -1069,8 +1327,11 @@ mod tests {
         )
         .await
         .unwrap_err();
-        drop(writing);
-        drop(holding);
+        // Roll back before the next write: a dropped transaction's ROLLBACK is
+        // sent later, by the task returning its connection to the pool, so its
+        // locks could still be held and the write would see the rotation pending.
+        writing.rollback().await.unwrap();
+        holding.rollback().await.unwrap();
         assert!(matches!(err, VaultError::RotationPending { .. }), "{err:?}");
         assert_eq!(write(&pool, &tid).await.unwrap(), 11);
 
@@ -1106,8 +1367,8 @@ mod tests {
         .bind(tenant)
         .execute(probe.conn())
         .await;
-        drop(probe);
-        drop(writing);
+        probe.rollback().await.unwrap();
+        writing.rollback().await.unwrap();
         assert!(held.is_ok(), "confirm locked the rotation first: {held:?}");
         assert_eq!(confirming.await.unwrap().unwrap().1, 13);
         assert_eq!(write(&pool, &tid).await.unwrap(), 14);
@@ -1121,5 +1382,234 @@ mod tests {
         assert_eq!(sql(&pool, &tid, expire).await, "x");
         assert_eq!(write(&pool, &tid).await.unwrap(), 16);
         assert_eq!(read(&pool, &tid, Some(15)).await, (15, "next".into()));
+    }
+
+    /// Destroying a version rewrites the outbox events that carry its value
+    /// (057), found by the version_id they name: no ciphertext or DEK id,
+    /// marked destroyed, the rest kept. Another version's events are left,
+    /// a rollback's copy of the same value included, and so is an event that
+    /// names no version_id. The rotation sweep's revoke scrubs the same way.
+    #[tokio::test]
+    async fn destroying_a_version_scrubs_its_value_from_the_outbox() {
+        let Ok(url) = std::env::var("DATABASE_URL") else {
+            return;
+        };
+        let pool = crate::pool::DbPool::connect(&wslvault_core::config::DatabaseConfig {
+            url,
+            ..Default::default()
+        })
+        .await
+        .expect("DATABASE_URL is set but the database is unreachable");
+        let tenant = Uuid::now_v7();
+        let mut scope = pool.begin_cross_tenant("test: tenant").await.unwrap();
+        sqlx::query(
+            "INSERT INTO system.tenants (id, slug, display_name, tier, root_key_id)
+             VALUES ($1, 'scrub-test-' || $1::text, 'scrub test', 'shared', 'test')",
+        )
+        .bind(tenant)
+        .execute(scope.conn())
+        .await
+        .unwrap();
+        scope.commit().await.unwrap();
+        let tid = wslvault_core::TenantId(tenant);
+        let path = "app/scrubbed";
+        let ct = |n: u32| format!("ct-{tenant}-{n}");
+
+        // Versions 1, 2 and 4, and 3, a rollback to 1 with its value.
+        let mut scope = pool.begin_tenant(&tid).await.unwrap();
+        for n in [1, 2, 0, 4] {
+            if n == 0 {
+                rollback_secret(scope.conn(), &tid, path, 1, "test")
+                    .await
+                    .unwrap();
+                continue;
+            }
+            upsert_secret_version(
+                scope.conn(),
+                &tid,
+                path,
+                &SecretEngine::KvV2,
+                &ct(n),
+                "dek",
+                None,
+                10,
+                false,
+                &HashMap::new(),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        }
+        let meta = get_secret_metadata(scope.conn(), &tid, path).await.unwrap();
+        let ids: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM shared.secret_versions WHERE secret_id = $1 ORDER BY version",
+        )
+        .bind(meta.id.0)
+        .fetch_all(scope.conn())
+        .await
+        .unwrap();
+        // Announced as secret-engine does, version 1 twice, and once more by a
+        // producer that names no version_id.
+        let mut events = Vec::new();
+        for (version_id, value) in [
+            (Some(ids[0]), ct(1)),
+            (Some(ids[0]), ct(1)),
+            (Some(ids[1]), ct(2)),
+            (Some(ids[2]), ct(1)),
+            (Some(ids[3]), ct(4)),
+            (None, ct(1)),
+        ] {
+            let id: Uuid = sqlx::query_scalar(
+                "INSERT INTO system.replication_events (event_type, source_region, payload)
+                 VALUES ('secret_upsert', 'here',
+                         jsonb_strip_nulls(jsonb_build_object(
+                             'tenant_id', $1::uuid, 'path', $2::text, 'version_id', $3::uuid,
+                             'ciphertext', $4::text, 'dek_id', 'dek', 'updated_at', now())))
+                 RETURNING id",
+            )
+            .bind(tenant)
+            .bind(path)
+            .bind(version_id)
+            .bind(value)
+            .fetch_one(scope.conn())
+            .await
+            .unwrap();
+            events.push(id);
+        }
+        scope.commit().await.unwrap();
+
+        let scrubbed = || async {
+            let mut scrubbed = Vec::new();
+            for (i, id) in events.iter().enumerate() {
+                let p: serde_json::Value = sqlx::query_scalar(
+                    "SELECT payload FROM system.replication_events WHERE id = $1",
+                )
+                .bind(id)
+                .fetch_one(pool.inner())
+                .await
+                .unwrap();
+                if p.get("ciphertext").is_none() {
+                    assert_eq!(p.get("dek_id"), None, "{p}");
+                    assert_eq!(p["destroyed"], true, "{p}");
+                    assert_eq!(p["path"], path, "{p}");
+                    assert!(p.get("version_id").is_some() && p.get("updated_at").is_some());
+                    scrubbed.push(i);
+                }
+            }
+            scrubbed
+        };
+        let destroy = |versions: &'static [u32]| {
+            let (pool, tid, sid) = (pool.clone(), tid.clone(), meta.id.clone());
+            async move {
+                let mut scope = pool.begin_tenant(&tid).await.unwrap();
+                destroy_versions(scope.conn(), &sid, versions)
+                    .await
+                    .unwrap();
+                scope.commit().await.unwrap();
+            }
+        };
+        assert_eq!(scrubbed().await, Vec::<usize>::new());
+        destroy(&[1]).await;
+        assert_eq!(scrubbed().await, [0, 1]);
+        // Only the destroy scrubs: a soft delete, an announce's id_shared, or
+        // a rewrite that keeps a value (a re-encryption) leaves the events.
+        let mut scope = pool.begin_tenant(&tid).await.unwrap();
+        let n = soft_delete_versions(scope.conn(), &meta.id, &[2]).await;
+        sqlx::query(
+            "UPDATE shared.secret_versions SET id_shared = true, ciphertext = ciphertext || '-re'
+             WHERE secret_id = $1 AND NOT destroyed",
+        )
+        .bind(meta.id.0)
+        .execute(scope.conn())
+        .await
+        .unwrap();
+        scope.commit().await.unwrap();
+        assert_eq!(n.unwrap(), 1);
+        assert_eq!(scrubbed().await, [0, 1]);
+        destroy(&[2, 3]).await;
+        assert_eq!(scrubbed().await, [0, 1, 2, 3]);
+
+        // Version 4's grace period after a confirmed rotation ends. Rolled
+        // back: the sweep revokes every tenant's.
+        let mut sweep = pool.begin_cross_tenant("test: sweep").await.unwrap();
+        sqlx::query(
+            "INSERT INTO shared.secret_rotations
+                 (secret_id, tenant_id, path, old_version, new_version, status, initiated_by,
+                  grace_ends_at)
+             VALUES ($1, $2, $3, 4, 5, 'confirmed', 'test', now() - interval '1 hour')",
+        )
+        .bind(meta.id.0)
+        .bind(tenant)
+        .bind(path)
+        .execute(sweep.conn())
+        .await
+        .unwrap();
+        sqlx::query("SELECT shared.vault_revoke_deprecated_versions(100000)")
+            .execute(sweep.conn())
+            .await
+            .unwrap();
+        let revoked: serde_json::Value =
+            sqlx::query_scalar("SELECT payload FROM system.replication_events WHERE id = $1")
+                .bind(events[4])
+                .fetch_one(sweep.conn())
+                .await
+                .unwrap();
+        assert_eq!(revoked.get("ciphertext"), None, "{revoked}");
+        assert_eq!(revoked["destroyed"], true, "{revoked}");
+        sweep.rollback().await.unwrap();
+        assert_eq!(scrubbed().await, [0, 1, 2, 3]);
+
+        // Pruning an event takes its version map with it.
+        let mapped = "SELECT count(*) FROM system.replication_event_versions WHERE event_id = $1";
+        let count = |id| {
+            sqlx::query_scalar::<_, i64>(mapped)
+                .bind(id)
+                .fetch_one(pool.inner())
+        };
+        assert_eq!(count(events[0]).await.unwrap(), 1);
+        sqlx::query("DELETE FROM system.replication_events WHERE id = $1")
+            .bind(events[0])
+            .execute(pool.inner())
+            .await
+            .unwrap();
+        assert_eq!(count(events[0]).await.unwrap(), 0);
+
+        // A destroy never scrubs the stub a prune left, though it raced the
+        // prune and holds a map row to it.
+        sqlx::query(
+            "UPDATE system.replication_events SET payload = '{\"pruned\": true}' WHERE id = $1",
+        )
+        .bind(events[4])
+        .execute(pool.inner())
+        .await
+        .unwrap();
+        destroy(&[4]).await;
+        let stub: serde_json::Value =
+            sqlx::query_scalar("SELECT payload FROM system.replication_events WHERE id = $1")
+                .bind(events[4])
+                .fetch_one(pool.inner())
+                .await
+                .unwrap();
+        assert_eq!(stub, serde_json::json!({"pruned": true}));
+
+        // A version_id that is not a UUID maps nothing, and never fails the
+        // write that emits it.
+        for bad in [
+            serde_json::json!(null),
+            serde_json::json!("not-a-uuid"),
+            serde_json::json!(5),
+        ] {
+            let id: Uuid = sqlx::query_scalar(
+                "INSERT INTO system.replication_events (event_type, source_region, payload)
+                 VALUES ('secret_upsert', 'here', jsonb_build_object('version_id', $1::jsonb))
+                 RETURNING id",
+            )
+            .bind(&bad)
+            .fetch_one(pool.inner())
+            .await
+            .unwrap_or_else(|e| panic!("version_id {bad} failed the write: {e}"));
+            assert_eq!(count(id).await.unwrap(), 0);
+        }
     }
 }

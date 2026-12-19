@@ -99,10 +99,14 @@ sys.exit(rc)
 PY
 
 # ─────────────────────────────────────────────────────────────────────────────
-note "chart lints and every region renders"
+note "chart lints and every region and environment renders"
 helm lint "$CHART" >/dev/null 2>&1 && ok "helm lint" || { bad "helm lint"; helm lint "$CHART" | sed 's/^/       /'; }
 
-for f in "$GITOPS"/regions/*.values.yaml; do
+# environments/ (INT) is not a region: it has no peers and its own keys, so the
+# roster, shared-Secret and image checks above and below skip it. Every check
+# on the rendered manifests covers it.
+for f in "$GITOPS"/regions/*.values.yaml "$GITOPS"/environments/*.values.yaml; do
+  [ -e "$f" ] || continue   # an empty directory leaves its glob unexpanded
   r="$(basename "$f" .values.yaml)"
   if helm template wslvault "$CHART" -n "wslvault-render-check" -f "$f" >"$OUT/$r.yaml" 2>"$OUT/$r.err"; then
     ok "$r renders ($(grep -c '^---' "$OUT/$r.yaml") documents)"
@@ -141,6 +145,39 @@ print(" ".join(f"{k}/{n}" for (k, n), c in sorted(seen.items()) if c > 1))
 PY
 )"
   [ -z "$dups" ] && ok "$r: no duplicates" || bad "$r: rendered twice: $dups"
+done
+
+# ─────────────────────────────────────────────────────────────────────────────
+note "every pod with a database names its region"
+# A replication event names its region by its writer's REGION_ID. Unset, it
+# said 'default' (secret-engine, crypto-service) or 'unknown' (the triggers),
+# and a peer's tie-break between same-time writes then kept each region's own.
+for f in "$GITOPS"/regions/*.values.yaml; do
+  r="$(basename "$f" .values.yaml)"
+  python3 - "$OUT/$r.yaml" "$f" <<'PY' || fail=1
+import sys, yaml
+docs = [d for d in yaml.safe_load_all(open(sys.argv[1])) if d]
+region = yaml.safe_load(open(sys.argv[2]))["global"]["region"]["id"]
+rc, n = 0, 0
+for d in docs:
+    if d["kind"] not in ("Deployment", "StatefulSet", "Job", "CronJob"):
+        continue
+    spec = d["spec"]["jobTemplate"]["spec"] if d["kind"] == "CronJob" else d["spec"]
+    for c in spec["template"]["spec"]["containers"]:
+        env = {e["name"]: e.get("value") for e in c.get("env") or []}
+        if "DATABASE_URL" not in env:
+            continue
+        n += 1
+        if env.get("REGION_ID") != region:
+            print(f"  \033[31mFAIL\033[0m {d['kind']}/{d['metadata']['name']}: REGION_ID is "
+                  f"{env.get('REGION_ID')!r}, not {region!r}")
+            rc = 1
+if not n:
+    print(f"  \033[31mFAIL\033[0m {sys.argv[1]}: no workload has a DATABASE_URL"); rc = 1
+if not rc:
+    print(f"  \033[32mok\033[0m   {region}: all {n} workloads with a database say so")
+sys.exit(rc)
+PY
 done
 
 # ─────────────────────────────────────────────────────────────────────────────

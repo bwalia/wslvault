@@ -15,8 +15,9 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use tokio::sync::RwLock;
 use uuid::Uuid;
-use wslvault_core::types::secret::VersionStatus;
+use wslvault_core::types::secret::{SecretMetadata, VersionStatus};
 use wslvault_core::VaultError;
+use wslvault_storage::secret_store::ListedSecret;
 
 /// Version metadata without ciphertext — safe to return to admin callers.
 #[derive(Debug, Clone)]
@@ -57,7 +58,9 @@ pub struct RotationInfo {
 /// on whether a `DATABASE_URL` environment variable is present.
 #[async_trait]
 pub trait SecretStoreBackend: Send + Sync + std::fmt::Debug {
-    /// Read a secret version. If `version` is `None`, returns the current live version.
+    /// Read a secret version. If `version` is `None`, returns the current live
+    /// version. A destroyed or soft-deleted version is refused:
+    /// see `secret_store::check_readable`.
     async fn get(
         &self,
         tenant_id: &str,
@@ -93,8 +96,12 @@ pub trait SecretStoreBackend: Send + Sync + std::fmt::Debug {
         versions: &[u32],
     ) -> Result<u32, VaultError>;
 
-    /// List all secret paths under a given prefix within a tenant.
-    async fn list(&self, tenant_id: &str, prefix: &str) -> Vec<String>;
+    /// List the secrets under a given prefix within a tenant, with their
+    /// environment and tags, in one read.
+    ///
+    /// A failure is an error, never an empty list: "no secrets" during an
+    /// outage reads as an empty tenant.
+    async fn list(&self, tenant_id: &str, prefix: &str) -> Result<Vec<ListedSecret>, VaultError>;
 
     /// Retrieve metadata for a secret path without reading any version data.
     async fn get_metadata(&self, tenant_id: &str, path: &str) -> Result<SecretEntry, VaultError>;
@@ -126,14 +133,17 @@ pub trait SecretStoreBackend: Send + Sync + std::fmt::Debug {
         confirmed_by: &str,
     ) -> Result<(u32, u32, chrono::DateTime<chrono::Utc>), VaultError>;
 
-    /// Rollback to a previous version (power_admin only). Returns the new version number.
-    async fn rollback(
+    /// What a rollback to `target_version` writes again, read in one scope:
+    /// that version, and the current version a write's CAS names, so a write
+    /// landing before the rollback's is not silently replaced. A destroyed or
+    /// soft-deleted version is refused as a read of it is; a rotation's
+    /// candidate is `SecretNotFound`.
+    async fn rollback_source(
         &self,
         tenant_id: &str,
         path: &str,
         target_version: u32,
-        rolled_back_by: &str,
-    ) -> Result<u32, VaultError>;
+    ) -> Result<(VersionEntry, u32), VaultError>;
 
     /// List all version metadata for a secret path (no ciphertext).
     async fn list_versions(
@@ -149,6 +159,23 @@ pub trait SecretStoreBackend: Send + Sync + std::fmt::Debug {
         tenant_id: &str,
         path: &str,
     ) -> Result<Option<RotationInfo>, VaultError>;
+
+    /// A secret's metadata, which carries its rotation schedule. Postgres
+    /// only, as rotations are: the lease-manager's sweep reads it there.
+    async fn rotation_schedule(
+        &self,
+        tenant_id: &str,
+        path: &str,
+    ) -> Result<SecretMetadata, VaultError>;
+
+    /// Set (`Some((interval_secs, webhook_url))`) or clear (`None`) a secret's
+    /// rotation schedule, and return its metadata as it then is.
+    async fn set_rotation_schedule(
+        &self,
+        tenant_id: &str,
+        path: &str,
+        schedule: Option<(i32, &str)>,
+    ) -> Result<SecretMetadata, VaultError>;
 }
 
 /// Default maximum number of versions retained per secret when not specified by the caller.
@@ -243,8 +270,8 @@ impl KvStore {
     /// Read a secret version.
     ///
     /// If `version` is `None`, returns the current (latest live) version.
-    /// Returns `VaultError::SecretNotFound` if the path does not exist.
-    /// Returns `VaultError::VersionDestroyed` if the requested version was destroyed.
+    /// Returns `VaultError::SecretNotFound` if the path does not exist, and
+    /// for a version that may not be read: see `secret_store::check_readable`.
     pub async fn get(
         &self,
         tenant_id: &str,
@@ -282,11 +309,12 @@ impl KvStore {
                     version: Some(target_version),
                 })?;
 
-        if ver_entry.destroyed {
-            return Err(VaultError::VersionDestroyed {
-                version: target_version,
-            });
-        }
+        wslvault_storage::secret_store::check_readable(
+            path,
+            target_version,
+            ver_entry.deleted_at,
+            ver_entry.destroyed,
+        )?;
 
         Ok(ver_entry.clone())
     }
@@ -424,8 +452,8 @@ impl KvStore {
     /// Soft-delete specific versions of a secret.
     ///
     /// Deleted versions are marked with a `deleted_at` timestamp. Their ciphertext
-    /// is retained and they can be undeleted (not implemented here but reserved for
-    /// future use). Already-deleted or destroyed versions are silently skipped.
+    /// is retained, but they can no longer be read, and there is no undelete yet.
+    /// Already-deleted or destroyed versions are silently skipped.
     pub async fn soft_delete(
         &self,
         tenant_id: &str,
@@ -528,7 +556,7 @@ impl KvStore {
     ///
     /// Returns only paths that have at least one live (non-destroyed) version.
     /// The prefix should be a normalized path segment, e.g. "prod/database".
-    pub async fn list(&self, tenant_id: &str, prefix: &str) -> Vec<String> {
+    pub async fn list(&self, tenant_id: &str, prefix: &str) -> Vec<ListedSecret> {
         let store = self.inner.read().await;
 
         store
@@ -538,7 +566,11 @@ impl KvStore {
                     && (prefix.is_empty() || k.path.starts_with(prefix))
                     && entry.versions.iter().any(|v| !v.destroyed)
             })
-            .map(|(k, _)| k.path.clone())
+            .map(|(k, entry)| ListedSecret {
+                path: k.path.clone(),
+                environment: entry.environment.parse().unwrap_or_default(),
+                tags: entry.tags.clone(),
+            })
             .collect()
     }
 
@@ -622,8 +654,8 @@ impl SecretStoreBackend for KvStore {
         self.destroy(tenant_id, path, versions).await
     }
 
-    async fn list(&self, tenant_id: &str, prefix: &str) -> Vec<String> {
-        self.list(tenant_id, prefix).await
+    async fn list(&self, tenant_id: &str, prefix: &str) -> Result<Vec<ListedSecret>, VaultError> {
+        Ok(self.list(tenant_id, prefix).await)
     }
 
     async fn get_metadata(&self, tenant_id: &str, path: &str) -> Result<SecretEntry, VaultError> {
@@ -659,13 +691,12 @@ impl SecretStoreBackend for KvStore {
         })
     }
 
-    async fn rollback(
+    async fn rollback_source(
         &self,
         _tenant_id: &str,
         _path: &str,
         _target_version: u32,
-        _rolled_back_by: &str,
-    ) -> Result<u32, VaultError> {
+    ) -> Result<(VersionEntry, u32), VaultError> {
         Err(VaultError::UnsupportedOperation {
             engine_type: "kv_memory".into(),
             operation: "rollback".into(),
@@ -700,6 +731,29 @@ impl SecretStoreBackend for KvStore {
         _path: &str,
     ) -> Result<Option<RotationInfo>, VaultError> {
         Ok(None)
+    }
+
+    async fn rotation_schedule(
+        &self,
+        _tenant_id: &str,
+        _path: &str,
+    ) -> Result<SecretMetadata, VaultError> {
+        Err(VaultError::UnsupportedOperation {
+            engine_type: "kv_memory".into(),
+            operation: "rotation_schedule".into(),
+        })
+    }
+
+    async fn set_rotation_schedule(
+        &self,
+        _tenant_id: &str,
+        _path: &str,
+        _schedule: Option<(i32, &str)>,
+    ) -> Result<SecretMetadata, VaultError> {
+        Err(VaultError::UnsupportedOperation {
+            engine_type: "kv_memory".into(),
+            operation: "set_rotation_schedule".into(),
+        })
     }
 }
 

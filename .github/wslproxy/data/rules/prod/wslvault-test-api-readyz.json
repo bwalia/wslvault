@@ -1,0 +1,39 @@
+{
+  "id": "wslvault-test-api-readyz",
+  "name": "wslvault-test-api-readyz",
+  "profile_id": "prod",
+  "priority": 10,
+  "version": 1,
+  "rules_tags": [
+    "wslvault",
+    "test"
+  ],
+  "match": {
+    "rules": {
+      "path": "/readyz",
+      "path_key": "equals",
+      "jwt_token_validation": "equals"
+    },
+    "response": {
+      "code": 305,
+      "allow": false,
+      "auto_redirect_https": false,
+      "is_consul": false,
+      "strip_path": false,
+      "redirect_uri": "${ORIGIN_VPS003}",
+      "routing": {
+        "mode": "least_conn"
+      },
+      "backends": [
+        {
+          "address": "${ORIGIN_VPS003}",
+          "weight": 100,
+          "label": "wslvault TEST (ns wslvault-test) via vps003 traefik-edge :80"
+        }
+      ]
+    }
+  },
+  "servers": [
+    "host:test-vault.workstation.co.uk"
+  ]
+}

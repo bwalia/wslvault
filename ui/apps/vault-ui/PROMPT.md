@@ -124,12 +124,12 @@ The primary feature. A two-panel layout:
   - Restore button for soft-deleted versions
 - **Actions**:
   - **Save** (PUT) — with optional CAS version field shown when `cas_required=true`
-  - **Delete** (soft) — with confirmation, shows recovery note
+  - **Delete** (soft) — with confirmation
   - **Destroy** (permanent) — dangerous action, requires typing the path to confirm, red destructive button
 - **Metadata editor**: key-value pairs for `custom_metadata`
 
 **Secret versioning notes**:
-- Deleted ≠ Destroyed: deleted secrets can be recovered; destroyed ones cannot
+- Deleted ≠ Destroyed: a deleted version can no longer be read (there is no undelete yet) but its ciphertext is kept; a destroyed one is wiped
 - Always show version number prominently
 - "Copy path" button
 
