@@ -30,6 +30,7 @@ on:
     branches: [main]
     paths:
       - "www/**"
+      - "CHANGELOG.md"
       - "deploy/helm/wslvault-www/**"
       - ".github/workflows/www-deploy.yml"
   workflow_dispatch:
@@ -80,7 +81,7 @@ jobs:
           echo "$DOCKER_TOKEN" | docker login -u "$DOCKER_USERNAME" --password-stdin >/dev/null
           TAG="${GITHUB_SHA::12}"
           SITE_VERSION=$(git describe --tags --always 2>/dev/null || echo "$TAG")
-          docker build www \
+          docker build -f www/Dockerfile . \
             --build-arg NEXT_PUBLIC_SITE_VERSION="$SITE_VERSION" \
             --build-arg NEXT_PUBLIC_SITE_SHA="${GITHUB_SHA::7}" \
             -t "$IMAGE:$TAG" -t "$IMAGE:latest"
