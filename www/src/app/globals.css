@@ -150,6 +150,8 @@ h1, h2, h3, h4, .brand, .hero-title, .nav-inner .brand {
   background: var(--steel-raised);
 }
 .nav-cta:hover { border-color: var(--brass); color: var(--brass) !important; }
+/* Seven links and the CTA overflow at ~820px with the full gap. */
+@media (max-width: 960px) { .nav-links { gap: 18px; } }
 @media (max-width: 720px) { .nav-links a.hide-sm { display: none; } }
 
 /* ── Buttons ─────────────────────────────────────────────────────────── */

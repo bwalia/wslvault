@@ -32,6 +32,8 @@ export type Article = {
   date: string;
   author: { name: string; url?: string; avatar?: string };
   tags: Tag[];
+  /** OpsAPI categories, when the post has any (used for related posts). */
+  categories: Tag[];
 };
 
 export type Embed = { publicId: string; url: string; title: string; kind: string | null };
@@ -65,6 +67,7 @@ type RawPost = {
   updated_at?: unknown;
   reading_minutes?: unknown;
   tags?: unknown;
+  categories?: unknown;
   seo_title?: unknown;
   seo_description?: unknown;
   content_meta?: { faq?: unknown; sources?: unknown } | null;
@@ -180,6 +183,7 @@ function mapArticle(p: RawPost, content: string): Article {
     date: toIsoDate(p.published_at)!,
     author: { name: author || "WSLVault team" },
     tags: mapTags(p.tags),
+    categories: mapTags(p.categories),
   };
 }
 
@@ -336,17 +340,4 @@ export function tagCounts(articles: Article[]): TagCount[] {
 
 export function withTag(articles: Article[], tagSlug: string): Article[] {
   return articles.filter((a) => a.tags.some((t) => t.slug === tagSlug));
-}
-
-/** Up to `n` other articles sharing the most tags, newest first among equals. */
-export function relatedTo(article: Article, articles: Article[], n = 3): Article[] {
-  const mine = new Set(article.tags.map((t) => t.slug));
-  if (mine.size === 0) return [];
-  return articles
-    .filter((a) => a.slug !== article.slug)
-    .map((a) => ({ a, shared: a.tags.filter((t) => mine.has(t.slug)).length }))
-    .filter((x) => x.shared > 0)
-    .sort((x, y) => y.shared - x.shared || newestFirst(x.a, y.a))
-    .slice(0, n)
-    .map((x) => x.a);
 }
