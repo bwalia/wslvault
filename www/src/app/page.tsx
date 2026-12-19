@@ -1,8 +1,6 @@
-const GITHUB = "https://github.com/bwalia/wslvault";
-const DOCS = `${GITHUB}/tree/main/docs`;
-/** Baked at Pages build time (git tag / describe / short SHA). Local default: dev. */
-const SITE_VERSION = process.env.NEXT_PUBLIC_SITE_VERSION || "dev";
-const SITE_SHA = process.env.NEXT_PUBLIC_SITE_SHA || "";
+import { SiteFooter } from "@/components/site/SiteFooter";
+import { SiteHeader } from "@/components/site/SiteHeader";
+import { DOCS, GITHUB } from "@/lib/site";
 
 
 /* ── Inline icons (no icon library — keeps the static build dependency-free) ── */
@@ -46,25 +44,7 @@ const sdks = ["Go", "Python", "Rust", "TypeScript", "CLI"];
 export default function Page() {
   return (
     <>
-      {/* Nav */}
-      <header className="nav">
-        <div className="wrap nav-inner">
-          <a className="brand" href="#top">
-            <span className="brand-mark">
-              <LockIcon className="" />
-            </span>
-            <span>WSL<span className="brand-accent">Vault</span></span>
-          </a>
-          <nav className="nav-links">
-            <a className="hide-sm" href="#tour">Tour</a>
-            <a className="hide-sm" href="#features">Features</a>
-            <a className="hide-sm" href="#architecture">Architecture</a>
-            <a className="hide-sm" href="#security">Security</a>
-            <a className="hide-sm" href={DOCS}>Docs</a>
-            <a className="nav-cta" href={GITHUB}>GitHub</a>
-          </nav>
-        </div>
-      </header>
+      <SiteHeader />
 
       {/* Hero */}
       <main id="top">
@@ -272,39 +252,7 @@ password = `}<span className="c-str">s3cr3t</span>{`   `}<span className="c-ok">
         </section>
       </main>
 
-      {/* Footer */}
-      <footer>
-        <div className="wrap foot-inner">
-          <div className="brand" style={{ fontSize: 15 }}>
-            <span className="brand-mark" style={{ width: 26, height: 26 }}><LockIcon className="" /></span>
-            <span>WSL<span className="brand-accent">Vault</span></span>
-          </div>
-          <nav className="foot-links">
-            <a href="#tour">Tour</a>
-            <a href="#features">Features</a>
-            <a href="#architecture">Architecture</a>
-            <a href="#security">Security</a>
-            <a href={DOCS}>Docs</a>
-            <a href={GITHUB}>GitHub</a>
-          </nav>
-          <div className="foot-meta">
-            <div className="foot-note">© {new Date().getFullYear()} WSLVault · Open source</div>
-            <div className="foot-note">
-              Sponsored by{" "}
-              <a className="foot-sponsor" href="https://www.workstation.co.uk/en" rel="sponsored noopener">
-                workstation.co.uk
-              </a>
-            </div>
-            <a
-              className="foot-version"
-              href={SITE_SHA ? `${GITHUB}/commit/${SITE_SHA}` : `${GITHUB}/tree/main`}
-              title={SITE_SHA ? `Commit ${SITE_SHA}` : "Published site version"}
-            >
-              {SITE_VERSION}
-            </a>
-          </div>
-        </div>
-      </footer>
+      <SiteFooter />
     </>
   );
 }
