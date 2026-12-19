@@ -1,6 +1,7 @@
 import type { MetadataRoute } from "next";
 
 import { getAllArticles, pageCount, tagCounts } from "@/lib/articles";
+import { ARCHIVE_BASE, ARCHIVE_PAGE_SIZE, buildArchiveTree, recentWeeks } from "@/lib/blog-archive";
 import { SITE_URL } from "@/lib/site";
 
 // Rebuilt with the blog: new posts appear here within the same window.
@@ -20,6 +21,19 @@ export default async function sitemap(): Promise<MetadataRoute.Sitemap> {
   }
   for (const t of tagCounts(articles)) {
     pages.push({ url: `${SITE_URL}/blogs/tag/${encodeURIComponent(t.slug)}`, changeFrequency: "weekly", priority: 0.4 });
+  }
+  if (articles.length) {
+    pages.push({ url: `${SITE_URL}${ARCHIVE_BASE}`, ...(newest ? { lastModified: newest } : {}), changeFrequency: "daily", priority: 0.5 });
+    for (let n = 2; n <= Math.ceil(articles.length / ARCHIVE_PAGE_SIZE); n++) {
+      pages.push({ url: `${SITE_URL}${ARCHIVE_BASE}/page/${n}`, changeFrequency: "daily", priority: 0.3 });
+    }
+  }
+  for (const y of buildArchiveTree(articles)) {
+    pages.push({ url: `${SITE_URL}${y.href}`, changeFrequency: "weekly", priority: 0.4 });
+    for (const m of y.months) pages.push({ url: `${SITE_URL}${m.href}`, changeFrequency: "weekly", priority: 0.3 });
+  }
+  for (const w of recentWeeks(articles, Number.POSITIVE_INFINITY)) {
+    pages.push({ url: `${SITE_URL}${w.href}`, changeFrequency: "monthly", priority: 0.2 });
   }
   for (const a of articles) {
     pages.push({

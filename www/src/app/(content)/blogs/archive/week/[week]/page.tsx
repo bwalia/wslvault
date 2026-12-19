@@ -1,0 +1,22 @@
+import { notFound } from "next/navigation";
+
+import { ArchiveView, archiveMetadata, scopeFor } from "@/components/blog/archive";
+
+export const revalidate = 300;
+export const generateStaticParams = () => [];
+
+type Props = { params: Promise<{ week: string }> };
+
+export async function generateMetadata({ params }: Props) {
+  const p = await params;
+  const scope = scopeFor.week(p.week);
+  if (!scope) return { title: "Blog archive", robots: { index: false } };
+  return archiveMetadata(scope);
+}
+
+export default async function Page({ params }: Props) {
+  const p = await params;
+  const scope = scopeFor.week(p.week);
+  if (!scope) notFound();
+  return <ArchiveView scope={scope} />;
+}
