@@ -48,7 +48,10 @@ message AwsIamAuth {
   // Base64-encoded body of the signed STS GetCallerIdentity request.
   string iam_request_body = 2;
   // JSON-encoded map of the signed request headers (Authorization,
-  // X-Amz-Date, X-Amz-Security-Token, etc.).
+  // Content-Type, X-Amz-Date, X-Amz-Security-Token, etc.). The request must
+  // be a form-encoded POST of `Action=GetCallerIdentity&Version=2011-06-15`
+  // to the root of the STS endpoint. When the server is configured with a
+  // server ID, X-Vault-AWS-IAM-Server-ID must carry it and be signed.
   string iam_request_headers = 3;
   // Optional: IAM role ARN the caller claims to have. Cross-checked against
   // the STS response. If empty, any valid IAM identity is accepted.

@@ -548,6 +548,30 @@ identityService:
   tolerations: []
   affinity: {}
   podAnnotations: {}
+  # -- Extra env vars. The gRPC AWS IAM and Azure workload-identity logins are
+  # configured only here:
+  #   VAULT_AWS_IAM_ENABLED=true, with VAULT_AWS_ACCOUNT_TENANT_MAP
+  #     ({"<12-digit account id>": "<tenant uuid>"}), VAULT_AWS_IAM_BOUND_ROLE_ARNS,
+  #     VAULT_AWS_IAM_DEFAULT_POLICIES, VAULT_AWS_STS_ENDPOINT and
+  #     VAULT_AWS_IAM_SERVER_ID_HEADER_VALUE. With a server ID set, a client
+  #     must add `X-Vault-AWS-IAM-Server-ID: <that value>` to its STS
+  #     GetCallerIdentity request BEFORE signing it (Vault's
+  #     iam_server_id_header_value); without one, a request a client signed
+  #     for any other server can be replayed here for ~15 minutes.
+  #   VAULT_AZURE_WORKLOAD_ENABLED=true, with VAULT_AZURE_TENANT_MAP
+  #     ({"<Azure AD tenant id, a GUID>": "<tenant uuid>"}),
+  #     VAULT_AZURE_BOUND_SUBSCRIPTION_IDS, VAULT_AZURE_DEFAULT_POLICIES and
+  #     VAULT_AZURE_EXPECTED_AUDIENCE. Only v2.0 tokens are accepted (issuer
+  #     https://login.microsoftonline.com/<tid>/v2.0), whose `aud` is the
+  #     app registration's client id: the default audience, api://wslvault,
+  #     matches no real token. Set VAULT_AZURE_EXPECTED_AUDIENCE to that
+  #     client id, and "requestedAccessTokenVersion": 2 in the app manifest.
+  # A tenant map that is missing, malformed or maps nothing leaves its login
+  # method off (logged as an error). An entry is skipped, with an error, when
+  # its key is not a 12-digit AWS account id or an Azure AD tenant GUID, its
+  # tenant is not a UUID, or its key is mapped to two tenants. Leaving the
+  # role ARNs or subscription IDs empty admits every identity in a mapped
+  # account or Azure AD tenant.
   extraEnv: []
   autoscaling:
     enabled: false
