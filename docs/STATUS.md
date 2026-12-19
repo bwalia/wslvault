@@ -284,7 +284,7 @@ limiting, quota enforcement, the `X-Gateway-Auth` shared secret that stops clien
 |---|---|
 | OIDC / JWT (consumer) | ✅ Real — discovery, JWKS cache, RS256 |
 | Kubernetes | ✅ Real — TokenReview + offline JWKS |
-| AWS IAM | ✅ Real — STS `GetCallerIdentity` replay |
+| AWS IAM | ✅ Real — STS `GetCallerIdentity` replay; only that call is forwarded; optional server-ID header (`VAULT_AWS_IAM_SERVER_ID_HEADER_VALUE`) against cross-server replay |
 | Azure workload identity | ✅ Real |
 | LDAP / AD | ✅ Real — direct + search bind, group mapping |
 | OAuth 2.0 device flow (RFC 8628) | ✅ Real |

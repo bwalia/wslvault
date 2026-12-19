@@ -47,6 +47,31 @@ const DEFAULT_TTL_SECONDS: i64 = 3600;
 /// Default TTL used when re-issuing a token after token-based authentication.
 const TOKEN_REISSUE_TTL_SECONDS: i64 = 3600;
 
+/// The whole answer to a refused OIDC, AWS IAM or Azure login, whatever the cause.
+const OIDC_REFUSED: &str = "OIDC authentication failed";
+const AWS_IAM_REFUSED: &str = "AWS IAM authentication failed";
+const AZURE_WORKLOAD_REFUSED: &str = "Azure Workload Identity authentication failed";
+/// The answer when STS could not decide an AWS IAM login.
+const AWS_STS_UNAVAILABLE: &str = "AWS STS unavailable";
+
+/// Whether `requested`, the tenant id a client sent, names `resolved`, the
+/// canonical id its login method mapped it to. Compared as UUIDs: a client
+/// may spell its tenant in upper case or braces, which matched while the
+/// maps kept ids as written. Anything that is not a UUID names no tenant.
+fn names_tenant(requested: &str, resolved: &str) -> bool {
+    matches!(
+        (Uuid::parse_str(requested), Uuid::parse_str(resolved)),
+        (Ok(requested), Ok(resolved)) if requested == resolved
+    )
+}
+
+/// At most the first 256 characters of `s`, for a log line: enough to
+/// diagnose a refusal, too little for a caller's value to flood the log.
+/// Log it with `?`, which also escapes control characters.
+pub(crate) fn clip(s: &str) -> &str {
+    s.char_indices().nth(256).map_or(s, |(i, _)| &s[..i])
+}
+
 /// Maps a `VaultError` to the closest gRPC `Status`.
 fn vault_err_to_status(err: VaultError) -> Status {
     match &err {
@@ -247,7 +272,8 @@ impl IdentityService for IdentityServiceImpl {
     /// - `TokenAuth`: refused. Re-issuing a fresh token for a valid one let a
     ///   holder renew forever, past the revocation of the API key behind it,
     ///   and turned a shared-secret (HS256) token into a per-tenant signed one.
-    /// - `OidcAuth`: stub — not yet integrated with an OIDC provider.
+    /// - `OidcAuth`: an ID token from a provider in `VAULT_OIDC_PROVIDERS`. Any
+    ///   refusal answers only [`OIDC_REFUSED`]; the reason is logged.
     /// - `MtlsAuth`: refused. See [`MTLS_REFUSED`].
     async fn authenticate(
         &self,
@@ -263,35 +289,57 @@ impl IdentityService for IdentityServiceImpl {
             Status::invalid_argument("authenticate request must include an auth method")
         })?;
 
-        // Resolve (principal_id, policies) from the supplied auth method.
-        let (principal_id, policies): (String, Vec<String>) = match method {
+        // Resolve (principal_id, policies, tenant) from the supplied auth
+        // method. The tenant is the one the method resolved, in its canonical
+        // spelling, so no other spelling reaches the token's claims.
+        let (principal_id, policies, tenant_id): (String, Vec<String>, String) = match method {
             Method::Token(_) => {
                 return Err(Status::unimplemented(
                     "token renewal is not supported: authenticate with the original credential",
                 ));
             }
             Method::Oidc(oidc_auth) => {
-                // Require that an OIDC manager is configured; return a clear
-                // error if the operator has not set VAULT_OIDC_PROVIDERS.
-                let manager = self
-                    .oidc_manager
-                    .as_ref()
-                    .ok_or_else(|| Status::unavailable("OIDC authentication is not configured"))?;
+                // Not retryable: it stays so until VAULT_OIDC_PROVIDERS is set.
+                let manager = self.oidc_manager.as_ref().ok_or_else(|| {
+                    Status::failed_precondition("OIDC authentication is not configured")
+                })?;
 
                 // Validate the caller-supplied ID token against the named
                 // provider and extract the wslvault principal concepts.
                 let result = manager
                     .validate_id_token(&oidc_auth.provider, &oidc_auth.id_token)
                     .await
-                    .map_err(|e| Status::unauthenticated(format!("OIDC validation failed: {e}")))?;
+                    // As for AWS and Azure, which check failed is in the log,
+                    // not the answer: the detail said which provider names are
+                    // configured, gave back their issuer and JWKS URLs, and
+                    // named the claim that carries the tenant. An IdP out of
+                    // reach is answered as a refusal too (as for Azure AD): it
+                    // is reached only for a configured provider, so any other
+                    // answer would say which names are configured while it is
+                    // down.
+                    .map_err(|e| {
+                        use crate::oidc::OidcError as E;
+                        let detail = e.to_string();
+                        let provider = clip(&oidc_auth.provider);
+                        if matches!(e, E::DiscoveryFailed { .. } | E::JwksFetchFailed { .. }) {
+                            error!(
+                                ?provider,
+                                error = ?clip(&detail),
+                                "OIDC provider unavailable; OIDC login refused"
+                            );
+                        } else {
+                            warn!(?provider, error = ?clip(&detail), "OIDC login refused");
+                        }
+                        Status::unauthenticated(OIDC_REFUSED)
+                    })?;
 
                 // Confirm the OIDC-derived tenant matches the requested tenant
                 // to prevent cross-tenant token injection attacks.
                 if result.tenant_id != req.tenant_id {
                     warn!(
-                        provider = %oidc_auth.provider,
-                        oidc_tenant = %result.tenant_id,
-                        request_tenant = %req.tenant_id,
+                        provider = ?clip(&oidc_auth.provider),
+                        oidc_tenant = ?clip(&result.tenant_id),
+                        request_tenant = ?clip(&req.tenant_id),
                         "OIDC tenant claim does not match requested tenant"
                     );
                     return Err(Status::permission_denied(
@@ -324,11 +372,12 @@ impl IdentityService for IdentityServiceImpl {
                     Err(other) => return Err(vault_err_to_status(other)),
                 }
 
-                (principal_id, result.policies)
+                (principal_id, result.policies, result.tenant_id)
             }
             Method::AwsIam(aws_auth) => {
+                // Not retryable: it stays so until the service is reconfigured.
                 let manager = self.aws_iam_manager.as_ref().ok_or_else(|| {
-                    Status::unavailable("AWS IAM authentication is not configured")
+                    Status::failed_precondition("AWS IAM authentication is not configured")
                 })?;
 
                 let result = manager
@@ -339,16 +388,30 @@ impl IdentityService for IdentityServiceImpl {
                         &aws_auth.bound_iam_role_arn,
                     )
                     .await
+                    // Which check failed is in the log, not the answer: the
+                    // detail told a caller which accounts are mapped, and
+                    // passed STS's own error body back. An STS outage is
+                    // not a refusal, so clients retry and it alerts as one;
+                    // it is only reached after every local check, and the
+                    // account and role are checked only once STS answers,
+                    // so saying so tells a caller nothing it can use.
                     .map_err(|e| {
-                        Status::unauthenticated(format!("AWS IAM validation failed: {e}"))
+                        let detail = e.to_string();
+                        if matches!(e, crate::aws_iam::AwsIamError::StsUnavailable(_)) {
+                            error!(error = ?clip(&detail), "AWS STS unavailable; login not decided");
+                            Status::unavailable(AWS_STS_UNAVAILABLE)
+                        } else {
+                            warn!(error = ?clip(&detail), "AWS IAM login refused");
+                            Status::unauthenticated(AWS_IAM_REFUSED)
+                        }
                     })?;
 
                 // Cross-check tenant.
-                if result.tenant_id != req.tenant_id {
+                if !names_tenant(&req.tenant_id, &result.tenant_id) {
                     warn!(
                         arn = %result.arn,
                         resolved_tenant = %result.tenant_id,
-                        request_tenant = %req.tenant_id,
+                        request_tenant = ?clip(&req.tenant_id),
                         "AWS IAM tenant does not match requested tenant"
                     );
                     return Err(Status::permission_denied(
@@ -384,28 +447,48 @@ impl IdentityService for IdentityServiceImpl {
                     "AWS IAM principal authenticated"
                 );
 
-                (principal_id, result.policies)
+                (principal_id, result.policies, result.tenant_id)
             }
             Method::AzureWorkload(azure_auth) => {
                 let manager = self.azure_workload_manager.as_ref().ok_or_else(|| {
-                    Status::unavailable("Azure Workload Identity authentication is not configured")
+                    Status::failed_precondition(
+                        "Azure Workload Identity authentication is not configured",
+                    )
                 })?;
 
                 let result = manager
                     .validate(&azure_auth.jwt, &azure_auth.azure_tenant_id)
                     .await
+                    // As for AWS: the detail told a caller which Azure AD
+                    // tenants are mapped. Unlike AWS, Azure AD out of reach
+                    // is answered as a refusal too: keys are fetched only
+                    // for a mapped tenant, so any other answer would say
+                    // which tenants are mapped while Azure AD is down.
                     .map_err(|e| {
-                        Status::unauthenticated(format!(
-                            "Azure Workload Identity validation failed: {e}"
-                        ))
+                        let (tenant, detail) = (&azure_auth.azure_tenant_id, e.to_string());
+                        use crate::azure_workload::AzureWorkloadError as E;
+                        if matches!(e, E::DiscoveryFailed(_) | E::JwksFetchFailed(_)) {
+                            error!(
+                                azure_tenant = ?clip(tenant),
+                                error = ?clip(&detail),
+                                "Azure AD unavailable; Azure Workload Identity login refused"
+                            );
+                        } else {
+                            warn!(
+                                azure_tenant = ?clip(tenant),
+                                error = ?clip(&detail),
+                                "Azure Workload Identity login refused"
+                            );
+                        }
+                        Status::unauthenticated(AZURE_WORKLOAD_REFUSED)
                     })?;
 
                 // Cross-check tenant.
-                if result.tenant_id != req.tenant_id {
+                if !names_tenant(&req.tenant_id, &result.tenant_id) {
                     warn!(
                         object_id = %result.object_id,
                         resolved_tenant = %result.tenant_id,
-                        request_tenant = %req.tenant_id,
+                        request_tenant = ?clip(&req.tenant_id),
                         "Azure tenant does not match requested tenant"
                     );
                     return Err(Status::permission_denied(
@@ -441,7 +524,7 @@ impl IdentityService for IdentityServiceImpl {
                     "Azure Workload Identity principal authenticated"
                 );
 
-                (principal_id, result.policies)
+                (principal_id, result.policies, result.tenant_id)
             }
             Method::Mtls(_) => return Err(Status::unimplemented(MTLS_REFUSED)),
         };
@@ -449,14 +532,14 @@ impl IdentityService for IdentityServiceImpl {
         let (new_token, expires_at) = self
             .issue(
                 &principal_id,
-                &req.tenant_id,
+                &tenant_id,
                 policies.clone(),
                 TOKEN_REISSUE_TTL_SECONDS,
             )
             .await?;
 
         let lease_id = crate::lease_client::try_create_token_lease(
-            &req.tenant_id,
+            &tenant_id,
             &principal_id,
             &new_token,
             TOKEN_REISSUE_TTL_SECONDS,
@@ -466,7 +549,7 @@ impl IdentityService for IdentityServiceImpl {
 
         info!(
             principal_id = %principal_id,
-            tenant_id = %req.tenant_id,
+            tenant_id = %tenant_id,
             expires_at = %expires_at,
             "principal authenticated; new token issued"
         );
@@ -474,7 +557,7 @@ impl IdentityService for IdentityServiceImpl {
         Ok(Response::new(AuthenticateResponse {
             token: new_token,
             principal_id,
-            tenant_id: req.tenant_id,
+            tenant_id,
             policies,
             expires_at: expires_at.timestamp(),
             lease_id,
@@ -985,6 +1068,323 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.code(), tonic::Code::Unimplemented);
+    }
+
+    /// A refused AWS or Azure login says only that it was refused. Which check
+    /// failed told a caller, among other things, which AWS accounts and Azure
+    /// AD tenants are mapped.
+    #[tokio::test]
+    async fn aws_and_azure_refusals_do_not_say_why() {
+        use crate::{aws_iam::AwsIamConfig, azure_workload::AzureWorkloadConfig};
+        use std::collections::HashMap;
+
+        let tenant = "01a1d5fc-3bf9-7d73-a62d-b56cf842bf48";
+        // Nothing listens on port 1: no test reaches AWS.
+        let aws = AwsIamManager::new(AwsIamConfig {
+            sts_endpoint: "https://127.0.0.1:1".into(),
+            account_tenant_map: HashMap::from([("123456789012".into(), tenant.into())]),
+            ..AwsIamConfig::default()
+        })
+        .unwrap();
+        let azure = AzureWorkloadManager::new(AzureWorkloadConfig {
+            azure_tenant_map: HashMap::from([("mapped".into(), tenant.into())]),
+            ..AzureWorkloadConfig::default()
+        })
+        .unwrap();
+        let configured = IdentityServiceImpl::new(
+            TokenManager::new(SECRET),
+            PrincipalStore::new(),
+            None,
+            Some(Arc::new(aws)),
+            Some(Arc::new(azure)),
+            None,
+        );
+
+        let aws_with = |url: &str, body: &str, headers: &str| {
+            Method::AwsIam(crate::proto::AwsIamAuth {
+                iam_request_url: url.into(),
+                iam_request_body: base64::Engine::encode(
+                    &base64::engine::general_purpose::STANDARD,
+                    body,
+                ),
+                iam_request_headers: headers.into(),
+                bound_iam_role_arn: String::new(),
+            })
+        };
+        let form = r#"{"Content-Type":"application/x-www-form-urlencoded"}"#;
+        let aws = |url: &str, body: &str| aws_with(url, body, form);
+        // Malformed, so nothing is fetched from Azure AD for the mapped tenant.
+        let azure = |azure_tenant: &str| {
+            Method::AzureWorkload(crate::proto::AzureWorkloadAuth {
+                jwt: "not-a-jwt".into(),
+                azure_tenant_id: azure_tenant.into(),
+                subscription_id: String::new(),
+            })
+        };
+        let get_caller_identity = "Action=GetCallerIdentity&Version=2011-06-15";
+
+        let refused = |message| (tonic::Code::Unauthenticated, message);
+        for (method, answer) in [
+            (
+                aws("https://sts.attacker.example/", get_caller_identity),
+                refused(AWS_IAM_REFUSED),
+            ),
+            (
+                aws(
+                    "https://127.0.0.1:1/",
+                    "Action=AssumeRole&Version=2011-06-15",
+                ),
+                refused(AWS_IAM_REFUSED),
+            ),
+            // A header that cannot be sent is the caller's fault, not an outage.
+            (
+                aws_with(
+                    "https://127.0.0.1:1/",
+                    get_caller_identity,
+                    r#"{"Content-Type":"application/x-www-form-urlencoded","bad header":"x"}"#,
+                ),
+                refused(AWS_IAM_REFUSED),
+            ),
+            // A length the body does not have would leave STS waiting, and
+            // the timeout would read as an outage anyone could cause.
+            (
+                aws_with(
+                    "https://127.0.0.1:1/",
+                    get_caller_identity,
+                    r#"{"Content-Type":"application/x-www-form-urlencoded","Content-Length":"1000"}"#,
+                ),
+                refused(AWS_IAM_REFUSED),
+            ),
+            // STS out of reach decided nothing: retryable, and not a refusal.
+            (
+                aws("https://127.0.0.1:1/", get_caller_identity),
+                (tonic::Code::Unavailable, AWS_STS_UNAVAILABLE),
+            ),
+            (azure("unmapped"), refused(AZURE_WORKLOAD_REFUSED)),
+            (azure("mapped"), refused(AZURE_WORKLOAD_REFUSED)),
+        ] {
+            let err = configured
+                .authenticate(Request::new(AuthenticateRequest {
+                    tenant_id: tenant.into(),
+                    method: Some(method),
+                }))
+                .await
+                .unwrap_err();
+            assert_eq!((err.code(), err.message()), answer);
+        }
+
+        // A method that is off stays off until reconfigured: not retryable.
+        for method in [
+            aws("https://127.0.0.1:1/", get_caller_identity),
+            azure("mapped"),
+        ] {
+            let err = svc()
+                .authenticate(Request::new(AuthenticateRequest {
+                    tenant_id: tenant.into(),
+                    method: Some(method),
+                }))
+                .await
+                .unwrap_err();
+            assert_eq!(err.code(), tonic::Code::FailedPrecondition, "{err:?}");
+        }
+    }
+
+    /// A refused OIDC login says only that it was refused, whatever the cause:
+    /// the detail said which provider names are configured, gave back their
+    /// issuer and JWKS URLs, and named the claim that carries the tenant. A
+    /// provider whose IdP is out of reach is refused alike.
+    #[tokio::test]
+    async fn oidc_refusals_do_not_say_why() {
+        use crate::oidc::{ClaimsMapping, OidcProviderConfig};
+        use axum::{routing::get, Json, Router};
+        use base64::Engine as _;
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+        use std::collections::HashMap;
+
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).unwrap();
+        let public = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let x = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(public.public_key());
+        let jwks = serde_json::json!({"keys": [{
+            "kty": "OKP", "crv": "Ed25519", "x": x, "kid": "k1", "alg": "EdDSA",
+        }]});
+        let idp = Router::new().route(
+            "/jwks",
+            get(move || {
+                let jwks = jwks.clone();
+                async move { Json(jwks) }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, idp).await });
+
+        let provider = |jwks_uri: String| OidcProviderConfig {
+            issuer: "https://idp.test".into(),
+            client_id: "wslvault".into(),
+            client_secret: None,
+            jwks_uri: Some(jwks_uri),
+            claims_mapping: ClaimsMapping {
+                tenant_id_claim: None,
+                policies_claim: None,
+                default_policies: None,
+            },
+        };
+        let oidc = OidcManager::new(HashMap::from([
+            ("corp".to_string(), provider(format!("{base}/jwks"))),
+            // Nothing listens on port 1.
+            (
+                "down".to_string(),
+                provider("http://127.0.0.1:1/jwks".into()),
+            ),
+        ]));
+        let svc = IdentityServiceImpl::new(
+            TokenManager::new(SECRET),
+            PrincipalStore::new(),
+            Some(Arc::new(oidc)),
+            None,
+            None,
+            None,
+        );
+
+        let mint = |kid: &str, claims: serde_json::Value| {
+            let now = chrono::Utc::now().timestamp();
+            let mut all = serde_json::json!({
+                "iss": "https://idp.test", "aud": "wslvault", "sub": "u1",
+                "iat": now, "exp": now + 300, "tenant_id": "t1",
+            });
+            for (k, v) in claims.as_object().unwrap() {
+                all[k] = v.clone();
+            }
+            all.as_object_mut().unwrap().retain(|_, v| !v.is_null());
+            let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::EdDSA);
+            header.kid = Some(kid.into());
+            let key = jsonwebtoken::EncodingKey::from_ed_der(pkcs8.as_ref());
+            jsonwebtoken::encode(&header, &all, &key).unwrap()
+        };
+        let login = |provider: &str, id_token: String, tenant: &str| {
+            Request::new(AuthenticateRequest {
+                tenant_id: tenant.into(),
+                method: Some(Method::Oidc(crate::proto::OidcAuth {
+                    provider: provider.into(),
+                    id_token,
+                })),
+            })
+        };
+        let valid = || mint("k1", serde_json::json!({}));
+        let expired = serde_json::json!({ "exp": chrono::Utc::now().timestamp() - 60 });
+
+        let ok = svc.authenticate(login("corp", valid(), "t1")).await;
+        assert!(ok.is_ok(), "a valid token logs in: {:?}", ok.err());
+
+        for (case, provider, id_token) in [
+            ("unknown provider", "nope", valid()),
+            ("IdP out of reach", "down", valid()),
+            ("not a JWT", "corp", "not-a-jwt".to_string()),
+            ("unknown kid", "corp", mint("k2", serde_json::json!({}))),
+            (
+                "another audience",
+                "corp",
+                mint("k1", serde_json::json!({ "aud": "other" })),
+            ),
+            (
+                "another issuer",
+                "corp",
+                mint("k1", serde_json::json!({ "iss": "https://x" })),
+            ),
+            ("expired", "corp", mint("k1", expired.clone())),
+            (
+                "no tenant claim",
+                "corp",
+                mint("k1", serde_json::json!({ "tenant_id": null })),
+            ),
+        ] {
+            let err = svc
+                .authenticate(login(provider, id_token, "t1"))
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("{case}: logged in"));
+            assert_eq!(err.code(), tonic::Code::Unauthenticated, "{case}");
+            assert_eq!(err.message(), OIDC_REFUSED, "{case}");
+        }
+
+        // A valid token for another tenant is still told so, as for AWS and
+        // Azure: its holder already knows the token's tenant.
+        let err = svc
+            .authenticate(login("corp", valid(), "t2"))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::PermissionDenied);
+
+        let off = IdentityServiceImpl::new(
+            TokenManager::new(SECRET),
+            PrincipalStore::new(),
+            None,
+            None,
+            None,
+            None,
+        );
+        let err = off
+            .authenticate(login("corp", valid(), "t1"))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+    }
+
+    /// The tenant a client asks for is compared as a UUID, so another spelling
+    /// of it still logs in, and the token carries the canonical one: the
+    /// tenant string is part of the secret engine's encryption AAD.
+    #[tokio::test]
+    async fn a_tenant_in_another_spelling_logs_in_as_the_canonical_one() {
+        use crate::azure_workload::tests::{
+            manager_and_stand_in, token, MAPPED_TID, WSLVAULT_TENANT,
+        };
+        let (manager, _) = manager_and_stand_in().await;
+        let jwt = token(&manager, serde_json::json!({}));
+        let svc = IdentityServiceImpl::new(
+            TokenManager::new(SECRET),
+            PrincipalStore::new(),
+            None,
+            None,
+            Some(Arc::new(manager)),
+            None,
+        );
+        let login = |tenant_id: String| {
+            svc.authenticate(Request::new(AuthenticateRequest {
+                tenant_id,
+                method: Some(Method::AzureWorkload(crate::proto::AzureWorkloadAuth {
+                    jwt: jwt.clone(),
+                    azure_tenant_id: MAPPED_TID.into(),
+                    subscription_id: String::new(),
+                })),
+            }))
+        };
+
+        for requested in [
+            WSLVAULT_TENANT.to_string(),
+            WSLVAULT_TENANT.to_uppercase(),
+            format!("{{{WSLVAULT_TENANT}}}"),
+        ] {
+            let issued = login(requested.clone()).await.unwrap().into_inner();
+            assert_eq!(issued.tenant_id, WSLVAULT_TENANT, "{requested}");
+            let claims = TokenManager::new(SECRET)
+                .validate_token(&issued.token)
+                .unwrap();
+            assert_eq!(claims.tenant_id, WSLVAULT_TENANT, "{requested}");
+        }
+        for requested in ["0b6f2e1d-9a8c-4b7e-8d6f-5e4d3c2b1a09", "acme"] {
+            let err = login(requested.into()).await.unwrap_err();
+            assert_eq!(err.code(), tonic::Code::PermissionDenied, "{requested}");
+        }
+    }
+
+    /// Cut on a character boundary, never past 256 characters.
+    #[test]
+    fn clip_keeps_at_most_256_characters() {
+        assert_eq!(clip("short"), "short");
+        assert_eq!(clip(&"a".repeat(300)), "a".repeat(256));
+        let wide = "é".repeat(300);
+        assert_eq!(clip(&wide), "é".repeat(256));
+        assert_eq!(clip(&"a".repeat(256)), "a".repeat(256));
     }
 
     #[tokio::test]
