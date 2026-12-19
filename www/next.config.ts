@@ -28,6 +28,9 @@ const nextConfig: NextConfig = {
     : {
         // A self-contained server in .next/standalone for the Docker image.
         output: "standalone",
+        // The pod's root filesystem is read-only (deploy/helm/wslvault-www): keep
+        // regenerated blog pages in memory, not under .next/server.
+        experimental: { isrFlushToDisk: false },
       }),
 
   ...(basePath ? { basePath, assetPrefix: basePath } : {}),

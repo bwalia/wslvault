@@ -1,0 +1,129 @@
+# Namespaces for the wslvault-www rings and one deploy identity, the ServiceAccount
+# wslvault-www/deployer (its token goes in the repo secret KUBE_CONFIG_DATA_K3S). It can
+# manage these four namespaces and nothing else. Same layout as daybook-website.
+# Apply once, as a cluster admin:
+#   kubectl apply -f deploy/helm/wslvault-www/rings-rbac.yaml
+---
+apiVersion: v1
+kind: Namespace
+metadata: { name: wslvault-www }
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata: { name: deployer, namespace: wslvault-www }
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: deployer-token
+  namespace: wslvault-www
+  annotations: { kubernetes.io/service-account.name: deployer }
+type: kubernetes.io/service-account-token
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: { name: deployer, namespace: wslvault-www }
+rules:
+  - apiGroups: [""]
+    resources: [services, configmaps, secrets, serviceaccounts, pods, pods/log, events, endpoints]
+    verbs: ["*"]
+  - apiGroups: [apps]
+    resources: [deployments, replicasets]
+    verbs: ["*"]
+  - apiGroups: [networking.k8s.io]
+    resources: [ingresses]
+    verbs: ["*"]
+  - apiGroups: [policy]
+    resources: [poddisruptionbudgets]
+    verbs: ["*"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: { name: deployer, namespace: wslvault-www }
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: Role, name: deployer }
+subjects:
+  - { kind: ServiceAccount, name: deployer, namespace: wslvault-www }
+---
+apiVersion: v1
+kind: Namespace
+metadata: { name: wslvault-www-int }
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: { name: deployer, namespace: wslvault-www-int }
+rules:
+  - apiGroups: [""]
+    resources: [services, configmaps, secrets, serviceaccounts, pods, pods/log, events, endpoints]
+    verbs: ["*"]
+  - apiGroups: [apps]
+    resources: [deployments, replicasets]
+    verbs: ["*"]
+  - apiGroups: [networking.k8s.io]
+    resources: [ingresses]
+    verbs: ["*"]
+  - apiGroups: [policy]
+    resources: [poddisruptionbudgets]
+    verbs: ["*"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: { name: deployer, namespace: wslvault-www-int }
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: Role, name: deployer }
+subjects:
+  - { kind: ServiceAccount, name: deployer, namespace: wslvault-www }
+---
+apiVersion: v1
+kind: Namespace
+metadata: { name: wslvault-www-test }
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: { name: deployer, namespace: wslvault-www-test }
+rules:
+  - apiGroups: [""]
+    resources: [services, configmaps, secrets, serviceaccounts, pods, pods/log, events, endpoints]
+    verbs: ["*"]
+  - apiGroups: [apps]
+    resources: [deployments, replicasets]
+    verbs: ["*"]
+  - apiGroups: [networking.k8s.io]
+    resources: [ingresses]
+    verbs: ["*"]
+  - apiGroups: [policy]
+    resources: [poddisruptionbudgets]
+    verbs: ["*"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: { name: deployer, namespace: wslvault-www-test }
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: Role, name: deployer }
+subjects:
+  - { kind: ServiceAccount, name: deployer, namespace: wslvault-www }
+---
+apiVersion: v1
+kind: Namespace
+metadata: { name: wslvault-www-acc }
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: { name: deployer, namespace: wslvault-www-acc }
+rules:
+  - apiGroups: [""]
+    resources: [services, configmaps, secrets, serviceaccounts, pods, pods/log, events, endpoints]
+    verbs: ["*"]
+  - apiGroups: [apps]
+    resources: [deployments, replicasets]
+    verbs: ["*"]
+  - apiGroups: [networking.k8s.io]
+    resources: [ingresses]
+    verbs: ["*"]
+  - apiGroups: [policy]
+    resources: [poddisruptionbudgets]
+    verbs: ["*"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: { name: deployer, namespace: wslvault-www-acc }
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: Role, name: deployer }
+subjects:
+  - { kind: ServiceAccount, name: deployer, namespace: wslvault-www }

@@ -1,0 +1,28 @@
+# www.wslvault.org on k3s1, namespace wslvault-www, on the London edge nodes like
+# daybook.co.uk: pods on vps005 (first choice) and cloud003 (standby), so the site
+# doesn't depend on the home network.
+#
+# Traffic: www.wslvault.org (Cloudflare CNAME, DNS only) -> wslproxy edge lon1/lon2 (TLS)
+# -> rule wslvault-www-prod-edge, failover vps005:80 then cloud003:80 (traefik-edge,
+# hostNetwork), sent with Host prod-edge.wslvault.org -> Ingress -> pods.
+# Pods on different edge nodes can't reach each other, so each node's traefik only uses
+# the pod on that node (internalTrafficPolicy Local + nativelb); two per node, replaced
+# one at a time. wslvault.org (apex) is redirected to www at the edge.
+#
+# The ISR cache is per pod: /api/revalidate reaches one pod, the others refresh within
+# 5 minutes (revalidate = 300).
+replicaCount: 4
+environment: prod
+ingress:
+  className: traefik-edge
+  hosts: [prod-edge.wslvault.org]
+service:
+  internalTrafficPolicy: Local
+  annotations:
+    traefik.ingress.kubernetes.io/service.nativelb: "true"
+tolerations:
+  - { key: node-role.kubernetes.io/edge, operator: Exists, effect: NoSchedule }
+nodes: [vps005, cloud003]
+spreadAcrossNodes: true
+rollingUpdate: { maxUnavailable: 1, maxSurge: 0 }
+pdbMaxUnavailable: 1

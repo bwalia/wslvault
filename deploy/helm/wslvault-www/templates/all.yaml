@@ -1,0 +1,115 @@
+{{- $name := .Release.Name }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $name }}
+  labels: { app: {{ $name }} }
+spec:
+  replicas: {{ .Values.replicaCount }}
+  revisionHistoryLimit: 3
+  selector: { matchLabels: { app: {{ $name }} } }
+  strategy: { type: RollingUpdate, rollingUpdate: {{ toJson .Values.rollingUpdate }} }
+  template:
+    metadata: { labels: { app: {{ $name }} } }
+    spec:
+      automountServiceAccountToken: false
+      securityContext: { runAsNonRoot: true, runAsUser: 1000, runAsGroup: 1000, seccompProfile: { type: RuntimeDefault } }
+      {{- with .Values.nodeSelector }}
+      nodeSelector: {{ toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations: {{ toYaml . | nindent 8 }}
+      {{- end }}
+      affinity:
+        {{- with .Values.nodes }}
+        # Only these nodes (e.g. prod on the edge nodes vps005 and cloud003).
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions: [ { key: kubernetes.io/hostname, operator: In, values: {{ toJson . }} } ]
+        {{- end }}
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname
+                labelSelector: { matchLabels: { app: {{ $name }} } }
+      {{- if .Values.spreadAcrossNodes }}
+      # Even spread over the allowed nodes (e.g. 2 + 2), so every node keeps a pod while one restarts.
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: DoNotSchedule
+          labelSelector: { matchLabels: { app: {{ $name }} } }
+      {{- end }}
+      containers:
+        - name: web
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          ports: [ { name: http, containerPort: 3000 } ]
+          env:
+            - { name: APP_VERSION, value: {{ .Values.image.tag | quote }} }
+            - { name: APP_ENV, value: {{ .Values.environment | quote }} }
+            # The blog and contact form (www/src/lib/opsapi): the OpsAPI host and workspace, and the
+            # shared secret for POST /api/revalidate (optional: without it that route answers 503
+            # and posts still refresh every 5 minutes).
+            - { name: OPSAPI_URL, value: {{ .Values.opsapi.url | quote }} }
+            - { name: OPSAPI_NAMESPACE, value: {{ .Values.opsapi.namespace | quote }} }
+            - name: REVALIDATE_SECRET
+              valueFrom: { secretKeyRef: { name: {{ .Values.opsapi.secretName | quote }}, key: REVALIDATE_SECRET, optional: true } }
+          securityContext: { allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: { drop: [ALL] } }
+          # Stay up a few seconds after removal from the Service, so the ingress stops sending
+          # here before the server exits (otherwise a kept-alive request can hang until it times out).
+          lifecycle: { preStop: { sleep: { seconds: 5 } } }
+          readinessProbe: { httpGet: { path: /healthz, port: http }, periodSeconds: 5 }
+          livenessProbe: { httpGet: { path: /healthz, port: http }, periodSeconds: 20 }
+          resources: {{ toYaml .Values.resources | nindent 12 }}
+          volumeMounts:
+            - { name: tmp, mountPath: /tmp }
+            - { name: next-cache, mountPath: /app/.next/cache }
+      volumes:
+        - { name: tmp, emptyDir: {} }
+        - { name: next-cache, emptyDir: { sizeLimit: 256Mi } }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}
+  labels: { app: {{ $name }} }
+  {{- with .Values.service.annotations }}
+  annotations: {{ toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  {{- with .Values.service.internalTrafficPolicy }}
+  internalTrafficPolicy: {{ . }}
+  {{- end }}
+  selector: { app: {{ $name }} }
+  ports: [ { name: http, port: {{ .Values.service.port }}, targetPort: {{ .Values.service.targetPort }} } ]
+{{- if gt (int .Values.replicaCount) 1 }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata: { name: {{ $name }} }
+spec:
+  {{- if .Values.pdbMaxUnavailable }}
+  maxUnavailable: {{ .Values.pdbMaxUnavailable }}
+  {{- else }}
+  minAvailable: 1
+  {{- end }}
+  selector: { matchLabels: { app: {{ $name }} } }
+{{- end }}
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata: { name: {{ $name }} }
+spec:
+  ingressClassName: {{ .Values.ingress.className }}
+  rules:
+    {{- range .Values.ingress.hosts }}
+    - host: {{ . }}
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend: { service: { name: {{ $name }}, port: { number: {{ $.Values.service.port }} } } }
+    {{- end }}

@@ -1,0 +1,6 @@
+apiVersion: v2
+name: wslvault-www
+description: www.wslvault.org, the WSLVault marketing site (Next.js server; blog and contact form on OpsAPI)
+type: application
+version: 0.1.0
+appVersion: "1.0.0"
