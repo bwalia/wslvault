@@ -45,6 +45,7 @@ spec:
       {{- end }}
       serviceAccountName: {{ include "wslvault.serviceAccountName" . }}
       {{- include "wslvault.podSecurityContext" . | nindent 6 }}
+      {{- include "wslvault.waitForMigrations" . | nindent 6 }}
       containers:
         - name: secret-engine
           image: {{ include "wslvault.image" (dict "image" .Values.secretEngine.image "context" $) }}
@@ -54,14 +55,12 @@ spec:
             - name: http
               containerPort: {{ .Values.secretEngine.httpPort }}
               protocol: TCP
-            - name: grpc
-              containerPort: {{ .Values.secretEngine.grpcPort }}
-              protocol: TCP
           env:
+            # Shared token on internal gRPC calls. Optional: while the key is
+            # absent the gRPC ports stay unauthenticated (the services log it).
+            {{- include "wslvault.internalTokenEnv" . | nindent 12 }}
             - name: HTTP_PORT
               value: {{ .Values.secretEngine.httpPort | quote }}
-            - name: GRPC_PORT
-              value: {{ .Values.secretEngine.grpcPort | quote }}
             - name: DB_PASSWORD
               valueFrom:
                 secretKeyRef:
@@ -85,6 +84,14 @@ spec:
             # the whole point of moving off the shared HS256 secret.
             - name: VAULT_JWKS_URL
               value: "http://{{ include "wslvault.componentFullname" (dict "component" "identity-service" "context" $) }}:8082/v1/identity/.well-known/jwks.json"
+            {{- with $.Values.identityService.adminPolicy }}
+            - name: VAULT_ADMIN_POLICY
+              value: {{ . | quote }}
+            {{- end }}
+            # Origin region of any replication event this service's writes
+            # emit; unset, they say 'default' or 'unknown'.
+            - name: REGION_ID
+              value: {{ include "wslvault.regionId" $ | quote }}
             - name: DATABASE_URL
               value: {{ printf "postgresql://%s:$(DB_PASSWORD)@%s:%s/%s"
                           (include "wslvault.dbAppUser" .)
@@ -112,6 +119,13 @@ spec:
               value: {{ printf "http://%s:%s"
                           (include "wslvault.componentFullname" (dict "component" "lease-manager" "context" $))
                           (.Values.leaseManager.grpcPort | toString) }}
+            # Proxies whose X-Forwarded-For names the client in audit records.
+            # Unset trusts none: every peer is recorded as itself, whatever it
+            # forwards. See global.trustedProxyCidrs before setting it.
+            {{- with .Values.global.trustedProxyCidrs }}
+            - name: VAULT_TRUSTED_PROXIES
+              value: {{ join "," . | quote }}
+            {{- end }}
             {{- with .Values.secretEngine.extraEnv }}
             {{- toYaml . | nindent 12 }}
             {{- end }}

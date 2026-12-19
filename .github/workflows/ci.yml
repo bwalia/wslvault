@@ -129,6 +129,13 @@ jobs:
       - name: Check workspace compiles
         run: cargo check --workspace
 
+      # Offline, against a stub kubectl. The script writes every region's key
+      # Secret: it must not drop keys it does not generate, and must take the
+      # internal-token steps only in order. Here rather than in
+      # gitops-validate.yml, which is disabled.
+      - name: Mesh keys script
+        run: bash scripts/test-mesh-keys-preservation.sh
+
   test:
     name: Test Suite
     runs-on: ubuntu-latest
@@ -188,6 +195,98 @@ jobs:
         env:
           DATABASE_URL: postgres://wslvault:testpassword@localhost:5432/wslvault_test
         run: cargo test --workspace --all-features
+
+  # ─── client SDKs ────────────────────────────────────────────────────
+  # The Rust SDK is a workspace member, so Test Suite covers it. These three
+  # are tested against mocked HTTP, need no services, and are not in any image,
+  # so build-images does not wait on them: an SDK failure shows red here
+  # without holding back a server release.
+  sdk-go:
+    name: Go SDK
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: sdks/go
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: sdks/go/go.mod
+          # The SDK uses only the standard library: nothing to cache.
+          cache: false
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Test
+        run: go test ./...
+
+  sdk-python:
+    name: Python SDK
+    # actions/setup-python has no 3.9 for Ubuntu 26.04 (ubuntu-latest), only for
+    # 22.04 and 24.04. Back to ubuntu-latest once the floor is 3.10 or above.
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: sdks/python
+    steps:
+      - uses: actions/checkout@v4
+
+      # The floor pyproject declares: requires-python and mypy's python_version.
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.9"
+          cache: pip
+          cache-dependency-path: sdks/python/pyproject.toml
+
+      - name: Install
+        run: pip install -e '.[dev]'
+
+      - name: Test
+        run: pytest
+
+      # Strict, per [tool.mypy] in pyproject.toml.
+      - name: Type check
+        run: mypy wslvault
+
+  sdk-typescript:
+    name: TypeScript SDK
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: sdks/typescript
+    steps:
+      - uses: actions/checkout@v4
+
+      # Oldest maintained LTS; the SDK needs only Node 18+ (global fetch).
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: sdks/typescript/package-lock.json
+
+      - name: Install
+        run: npm ci
+
+      - name: Type check
+        run: npx tsc --noEmit
+
+      - name: Test
+        run: npx jest
+
+      # package.json must point at files the build emits, for import and require.
+      - name: Build and load the package
+        run: |
+          npm run build
+          node --input-type=module -e 'import { WslVaultClient } from "wslvault"; if (typeof WslVaultClient !== "function") process.exit(1)'
+          node -e 'if (typeof require("wslvault").WslVaultClient !== "function") process.exit(1)'
 
   security-audit:
     name: Security Audit
@@ -401,31 +500,50 @@ jobs:
             echo "### Release ${VERSION}"
             echo "| Gate | Repository variable | State |"
             echo "|---|---|---|"
-            echo "| Seed Ring Promoter (deploys region-a, then region-b) | CI_SEED_RING_PROMOTER | $(state "$SEED") |"
+            echo "| Seed Ring Promoter (deploys INT, then TEST and ACC; never production) | CI_SEED_RING_PROMOTER | $(state "$SEED") |"
           } >> "$GITHUB_STEP_SUMMARY"
 
   # www.wslvault.org is no longer published from here: www/ is a Node server on
   # k3s1, built and released by .github/workflows/www-deploy.yml.
 
+  # ─── edge: DNS and WSL Proxy vhosts ─────────────────────────────────
+  # Before a deploy, check that every public host in .github/wslproxy/data/
+  # has its DNS record and its vhost on the live edge, and put right whatever
+  # differs (edge.yml). A standby edge out of step only warns.
+  edge:
+    name: Edge (DNS and WSL Proxy)
+    needs: [auto-tag]
+    if: needs.auto-tag.outputs.tag_ready == 'true' && vars.CI_SEED_RING_PROMOTER == 'true'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/edge.yml
+    secrets:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      WSLPROXY_ADMIN_EMAIL: ${{ secrets.WSLPROXY_ADMIN_EMAIL }}
+      WSLPROXY_ADMIN_PASSWORD: ${{ secrets.WSLPROXY_ADMIN_PASSWORD }}
+      WSLPROXY_ORIGIN_VPS003: ${{ secrets.WSLPROXY_ORIGIN_VPS003 }}
+
   # ─── seed Ring Promoter with the tagged version ────────────────────
-  # Same pattern as jobshout: CI builds + tags, then seeds int on
+  # Same pattern as jobshout: CI builds + tags, then seeds the int ring on
   # https://rp.workstation.co.uk. RP's k8sjob clones this repo at the tag and
-  # helm-upgrades region-a; auto_promote carries the version to region-b.
+  # helm-upgrades INT (wslvault-int); auto_promote carries the version on to
+  # TEST and then ACC. Production is never automatic: acc -> prod is promoted
+  # by hand in Ring Promoter and needs its production password
+  # (deploy/ring-promoter/wslvault.yaml).
   # The seed carries vX.Y.Z, never a commit SHA — `git clone --branch` needs a tag.
   #
-  # GATED: this job DEPLOYS PRODUCTION — the seed helm-upgrades region-a and
-  # auto_promote carries the version on to region-b. It runs only when
-  # repository variable CI_SEED_RING_PROMOTER is "true" (case-insensitive,
-  # like every Actions string comparison). Unset or any other value skips
-  # it: the release is built, published to the registries and tagged, and
-  # nothing is deployed. Roll out by hand (Ring Promoter UI or
-  # helm) once the release has been checked.
+  # GATED: it runs only when repository variable CI_SEED_RING_PROMOTER is
+  # "true" (case-insensitive, like every Actions string comparison). Unset or
+  # any other value skips it: the release is built, published to the
+  # registries and tagged, and nothing is deployed.
   seed-ring-promoter:
-    name: Seed Ring Promoter (int → region-a)
-    needs: [compute-version, auto-tag]
+    name: Seed Ring Promoter (int → INT)
+    needs: [compute-version, auto-tag, edge]
     if: needs.auto-tag.outputs.tag_ready == 'true' && vars.CI_SEED_RING_PROMOTER == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    # One Ring Promoter operation: INT, then TEST and ACC as each promotes
+    # itself. Usually minutes; each Job can take ~27 min (migrations, upgrade).
+    timeout-minutes: 60
     permissions:
       contents: read
     steps:
@@ -467,7 +585,7 @@ jobs:
 
           rp, token, job_id, tag = sys.argv[1:5]
           url = f"{rp}/api/apps/wslvault/jobs/{job_id}"
-          deadline = time.time() + 40 * 60
+          deadline = time.time() + 57 * 60
           last = None
 
           def dump_logs(body):
@@ -488,23 +606,25 @@ jobs:
                   time.sleep(15)
                   continue
               status = (body.get("status") or "").lower()
-              if body != last:
+              seen = {k: body.get(k) for k in ("status", "finished_at")}
+              if seen != last:
                   print(f"RP job {job_id} status={status}")
-                  last = {k: body.get(k) for k in ("status", "finished_at")}
+                  last = seen
               if status == "success":
                   result = body.get("result") or {}
                   state = result.get("state") or {}
                   current = state.get("current_version") or ""
+                  last = result.get("ring") or "int"
                   dump_logs(body)
                   if result.get("success") is False:
                       print("::error::RP job marked success but result.success is false")
                       sys.exit(1)
                   if current and current != tag:
-                      print(f"::error::int current_version={current} != seeded {tag}")
+                      print(f"::error::ring {last} runs {current} after the deploy of {tag}")
                       sys.exit(1)
                   if not current:
                       print("::warning::RP did not return current_version; trusting job success")
-                  print(f"Deployed {tag} to int (region-a); auto_promote should roll region-b")
+                  print(f"Deployed {tag} to INT and onward through ring {last}")
                   print(f"current_version={current or tag}")
                   sys.exit(0)
               if status in ("failed", "failure", "error"):

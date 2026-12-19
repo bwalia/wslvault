@@ -61,7 +61,7 @@ same way under its own ServiceAccount and role.
 | Token verifies (HS256 or EdDSA via JWKS, not expired) | 401 / 407 |
 | Token tenant = the broker's tenant | 403 `tenant_mismatch` |
 | Token holds one of the route's `allowed_policies` | 403 `policy_denied` |
-| Principal (`namespace:serviceaccount`) matches `allowed_principals` | 403 `principal_denied` |
+| Principal (`k8s:namespace:serviceaccount`) matches `allowed_principals` | 403 `principal_denied` |
 | Method in `allowed_methods`, path under `allowed_path_prefixes`, no dot-segments | 403 / 400 |
 | Destination host is a configured route | 403 `egress_denied` |
 | `CONNECT` tunnels | 403 `tunnel_refused` |
@@ -121,7 +121,7 @@ homelab layout:
 
 | File | What |
 |---|---|
-| `identity-roles.json` | `VAULT_K8S_ROLES` for identity-service: one role for the proxy's SA, one per agent SA |
+| `identity-roles.json` | Kubernetes auth roles for identity-service (`VAULT_K8S_CONFIG`'s `roles`): one role for the proxy's SA, one per agent SA. Step 3 puts your tenant's UUID in place of the placeholder `tenant_id` |
 | `policies.json` | `agent-broker` reads `brokered/**`; `agent-claude` is explicitly **denied** it |
 | `routes.json` | route table (Helm: `agentProxy.routes`) |
 | `sandbox.yaml` | agent namespace, egress-only-via-broker NetworkPolicy, login init-container, agent pod |
@@ -137,8 +137,18 @@ jq -c '.[]' examples/agent-proxy/policies.json | while read -r p; do
     -H "Authorization: Bearer $ADMIN" -H 'Content-Type: application/json' -d "$p"
 done
 
-# 3. Give identity-service the Kubernetes roles.
-#    identityService.extraEnv: [{name: VAULT_K8S_ROLES, value: '<identity-roles.json>'}]
+# 3. Give identity-service the Kubernetes roles. The chart passes them to
+#    identity-service in VAULT_K8S_CONFIG. TENANT_ID is your tenant's UUID
+#    (not its slug); API_SERVER_CIDRS is a JSON list of the kubernetes Service
+#    IP and API server endpoints: see identityService.kubernetesAuth in
+#    values.yaml.
+: "${TENANT_ID:?set TENANT_ID to the tenant UUID}"
+ROLES=$(jq -c --arg t "$TENANT_ID" 'map_values(.tenant_id = $t)' \
+  examples/agent-proxy/identity-roles.json)
+helm upgrade wslvault deploy/helm/wslvault --reuse-values \
+  --set identityService.kubernetesAuth.enabled=true \
+  --set-json "identityService.kubernetesAuth.apiServer.cidrs=$API_SERVER_CIDRS" \
+  --set-json "identityService.kubernetesAuth.roles=$ROLES"
 
 # 4. Enable the proxy.
 helm upgrade wslvault deploy/helm/wslvault --reuse-values \
@@ -173,12 +183,33 @@ Route fields:
 
 - **Required:** `upstream`, `allowed_policies`, `secret_path` and
   `inject_header`.
-- **Optional:** `hosts`, `allowed_principals` (a trailing `*` is a prefix
-  match), `secret_key`, `inject_format` (default `{secret}`, e.g.
-  `Bearer {secret}`), `allowed_methods`, `allowed_path_prefixes` and
-  `strip_headers`.
+- **Optional:** `hosts`, `allowed_principals` (see below), `secret_key`,
+  `inject_format` (default `{secret}`, e.g. `Bearer {secret}`),
+  `allowed_methods`, `allowed_path_prefixes` and `strip_headers`.
 - **Validation:** unknown fields, an empty `allowed_policies` and a non-https
   upstream all fail startup.
+
+`allowed_principals` lists patterns; a trailing `*` is a prefix match, and an
+empty list allows every principal. A Kubernetes login is
+`k8s:<namespace>:<serviceaccount>`; before that prefix it was
+`<namespace>:<serviceaccount>`. A pattern is matched like this:
+
+| Pattern | Principal | Compared against |
+|---|---|---|
+| starts with `k8s:`, `aws:`, `azure:`, `mtls:` or `oidc:` | any | the full principal |
+| anything else | `k8s:<ns>:<sa>` | `<ns>:<sa>` only |
+| anything else | any other | the full principal |
+
+So `agents:*` keeps matching Kubernetes logins in namespace `agents`, in both
+forms, and `azure:*` never matches a namespace named `azure`. `k8s:*` is
+every Kubernetes login. Write new routes as `k8s:<ns>:<sa>`.
+
+A route written for a namespace named `k8s`, `aws`, `azure`, `mtls` or `oidc`
+(`aws:deployer`, `azure:*`) now reads as method-prefixed. It matches that
+namespace's old-form tokens, but not the `k8s:aws:deployer` that
+identity-service issues once it has the prefix: rewrite it as
+`k8s:aws:deployer`, and keep the old entry beside it for the hour old tokens
+stay valid.
 
 ## 6. Known limits
 

@@ -6,14 +6,24 @@
 //!
 //! ## Retry behaviour
 //!
-//! Every request is automatically retried on transient HTTP errors (408, 429,
-//! 500, 502, 503, 504) using an exponential backoff strategy up to
-//! `ClientConfig::max_retries` attempts.  The backoff starts at 100 ms and
-//! doubles each attempt, capped at 10 s.
+//! A request is retried up to `ClientConfig::max_retries` times, and only when
+//! repeating it cannot apply it twice:
+//!
+//! - GET and DELETE: on connect errors, timeouts and 408, 429, 500, 502, 503,
+//!   504.
+//! - POST: only when it was never sent (the connection could not be made), or
+//!   when it was answered 429.
+//!
+//! A POST that timed out or got a 5xx is not retried: the server may have
+//! applied it, and a second secret write adds a second version. The backoff
+//! starts at 100 ms and doubles each attempt, capped at 10 s. A 429's
+//! `Retry-After` (in seconds) replaces the backoff; one longer than 10 s is not
+//! waited out, and the 429 is returned.
 
 use std::collections::HashMap;
 use std::time::Duration;
 
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -99,14 +109,16 @@ pub struct AuditQueryFilters {
 /// A single audit event record.
 #[derive(Debug, Deserialize)]
 pub struct AuditEvent {
-    pub id: String,
-    pub tenant_id: String,
-    pub principal_id: String,
+    pub event_id: String,
+    pub principal: String,
     pub action: String,
     pub resource: String,
     pub outcome: String,
     pub outcome_detail: Option<String>,
-    pub client_ip: Option<String>,
+    pub ip_address: Option<String>,
+    pub metadata: Option<serde_json::Value>,
+    /// Whether the record's signature checked out when it was read back.
+    pub verified: Option<bool>,
     pub timestamp: String,
 }
 
@@ -181,12 +193,6 @@ pub struct TransitSignResponse {
 #[derive(Debug, Deserialize)]
 pub struct TransitVerifyResponse {
     pub valid: bool,
-}
-
-/// Response from a transit hash operation.
-#[derive(Debug, Deserialize)]
-pub struct TransitHashResponse {
-    pub hash: String,
 }
 
 /// Response from a transit HMAC operation.
@@ -296,22 +302,47 @@ pub struct ApiKeyAuthResponse {
 // HTTP client helpers
 // ---------------------------------------------------------------------------
 
-/// Returns true when the HTTP status code represents a transient error that
-/// should be retried with backoff.
-/// Whether a transport-level failure is worth another attempt.
-///
-/// Only connect and timeout failures: those happen before the server has
-/// necessarily acted. A failure mid-response could mean the request was
-/// applied, and retrying it would duplicate the side effect.
-fn is_retryable_transport(err: &VaultClientError) -> bool {
-    match err {
-        VaultClientError::Http(e) => e.is_connect() || e.is_timeout(),
-        _ => false,
-    }
+/// A secret path as URL path segments. See `wslvault_core::url_path`.
+fn url_path(path: &str) -> Result<String, VaultClientError> {
+    wslvault_core::url_path::encode_path(path).map_err(VaultClientError::InvalidPath)
 }
 
+/// A name (key, lease, policy, tenant) as one URL path segment.
+fn url_segment(name: &str) -> Result<String, VaultClientError> {
+    wslvault_core::url_path::encode_segment(name).map_err(VaultClientError::InvalidPath)
+}
+
+/// `base` with `params` form-encoded as its query string.
+fn with_query<V: AsRef<str>>(base: &str, params: &[(&str, V)]) -> Result<String, VaultClientError> {
+    if params.is_empty() {
+        return Ok(base.to_string());
+    }
+    let pairs = params.iter().map(|(k, v)| (*k, v.as_ref()));
+    reqwest::Url::parse_with_params(base, pairs)
+        .map(String::from)
+        .map_err(|e| VaultClientError::Config(e.to_string()))
+}
+
+const INITIAL_BACKOFF: Duration = Duration::from_millis(100);
+const MAX_BACKOFF: Duration = Duration::from_secs(10);
+
+/// Returns true when the HTTP status code represents a transient error that
+/// may resolve on retry. Only a GET or DELETE is retried on one, except 429,
+/// which refused the request without applying it.
 fn is_retryable_status(status: u16) -> bool {
     matches!(status, 408 | 429 | 500 | 502 | 503 | 504)
+}
+
+/// A 429's `Retry-After` given in seconds; `None` leaves the backoff.
+// ponytail: the HTTP-date form is ignored; no WSLVault service sends one.
+fn retry_after(resp: &reqwest::Response) -> Option<Duration> {
+    let value = resp.headers().get(reqwest::header::RETRY_AFTER)?;
+    match value.to_str().ok()?.trim().parse::<u64>() {
+        Ok(secs) => Some(Duration::from_secs(secs)),
+        // Too large to hold: above the cap.
+        Err(e) if *e.kind() == std::num::IntErrorKind::PosOverflow => Some(Duration::MAX),
+        Err(_) => None,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -344,8 +375,20 @@ impl VaultClient {
 
     /// Read a secret at the given path.
     pub async fn read_secret(&self, path: &str) -> Result<SecretData, VaultClientError> {
-        let url = format!("{}/v1/secret/data/{}", self.config.endpoint, path);
-        self.get(&url).await
+        let url = format!(
+            "{}/v1/secret/data/{}",
+            self.config.endpoint,
+            url_path(path)?
+        );
+        let mut raw: Value = self.get(&url).await?;
+        // On the wire `data` is base64(JSON object), not an object.
+        let ser = VaultClientError::Serialization;
+        let encoded = raw["data"]
+            .as_str()
+            .ok_or_else(|| ser("secret data is not a base64 string".into()))?;
+        let plain = BASE64.decode(encoded).map_err(|e| ser(e.to_string()))?;
+        raw["data"] = serde_json::from_slice(&plain).map_err(|e| ser(e.to_string()))?;
+        serde_json::from_value(raw).map_err(|e| ser(e.to_string()))
     }
 
     /// Write a secret at the given path.
@@ -354,24 +397,38 @@ impl VaultClient {
         path: &str,
         data: Value,
     ) -> Result<WriteResponse, VaultClientError> {
-        let url = format!("{}/v1/secret/data/{}", self.config.endpoint, path);
-        let body = serde_json::json!({ "data": data });
+        let url = format!(
+            "{}/v1/secret/data/{}",
+            self.config.endpoint,
+            url_path(path)?
+        );
+        let plain = serde_json::to_vec(&data)
+            .map_err(|e| VaultClientError::Serialization(e.to_string()))?;
+        // The server takes `data` as base64 of the stored bytes, not as an object.
+        let body = serde_json::json!({ "data": BASE64.encode(plain) });
         self.post(&url, &body).await
     }
 
     /// List secret paths under the given prefix.
     pub async fn list_secrets(&self, prefix: &str) -> Result<ListResponse, VaultClientError> {
-        let url = format!("{}/v1/secret/list?prefix={}", self.config.endpoint, prefix);
+        let url = with_query(
+            &format!("{}/v1/secret/list", self.config.endpoint),
+            &[("prefix", prefix)],
+        )?;
         self.get(&url).await
     }
 
-    /// Delete a secret (soft delete of specific versions).
+    /// Delete a secret (soft delete of specific versions; empty deletes the current one).
     pub async fn delete_secret(
         &self,
         path: &str,
         versions: &[u32],
     ) -> Result<(), VaultClientError> {
-        let url = format!("{}/v1/secret/delete/{}", self.config.endpoint, path);
+        let url = format!(
+            "{}/v1/secret/delete/{}",
+            self.config.endpoint,
+            url_path(path)?
+        );
         let body = serde_json::json!({ "versions": versions });
         self.post_empty(&url, &body).await
     }
@@ -393,20 +450,31 @@ impl VaultClient {
 
     /// Get a policy by name.
     pub async fn get_policy(&self, name: &str) -> Result<PolicyResponse, VaultClientError> {
-        let url = format!("{}/v1/policies/{}", self.config.endpoint, name);
+        let url = format!(
+            "{}/v1/policies/{}",
+            self.config.endpoint,
+            url_segment(name)?
+        );
         self.get(&url).await
     }
 
     /// Delete a policy by name.
     pub async fn delete_policy(&self, name: &str) -> Result<(), VaultClientError> {
-        let url = format!("{}/v1/policies/{}", self.config.endpoint, name);
+        let url = format!(
+            "{}/v1/policies/{}",
+            self.config.endpoint,
+            url_segment(name)?
+        );
         self.delete_empty(&url).await
     }
 
     /// List all policies for the configured tenant.
     pub async fn list_policies(&self) -> Result<PolicyListResponse, VaultClientError> {
         let url = format!("{}/v1/policies", self.config.endpoint);
-        self.get(&url).await
+        // The server returns a bare JSON array, not a {"policies": [...]} envelope.
+        Ok(PolicyListResponse {
+            policies: self.get(&url).await?,
+        })
     }
 
     // -----------------------------------------------------------------------
@@ -420,10 +488,10 @@ impl VaultClient {
     ) -> Result<AuditQueryResponse, VaultClientError> {
         let mut params: Vec<(&str, String)> = Vec::new();
         if let Some(ref s) = filters.start_time {
-            params.push(("start_time", s.clone()));
+            params.push(("from", s.clone()));
         }
         if let Some(ref e) = filters.end_time {
-            params.push(("end_time", e.clone()));
+            params.push(("to", e.clone()));
         }
         if let Some(ref a) = filters.action_filter {
             params.push(("action", a.clone()));
@@ -438,17 +506,10 @@ impl VaultClient {
             params.push(("offset", offset.to_string()));
         }
 
-        let query_string = params
-            .iter()
-            .map(|(k, v)| format!("{}={}", k, v))
-            .collect::<Vec<_>>()
-            .join("&");
-
-        let url = if query_string.is_empty() {
-            format!("{}/v1/audit/events", self.config.endpoint)
-        } else {
-            format!("{}/v1/audit/events?{}", self.config.endpoint, query_string)
-        };
+        let url = with_query(
+            &format!("{}/v1/audit/events", self.config.endpoint),
+            &params,
+        )?;
 
         self.get(&url).await
     }
@@ -466,13 +527,21 @@ impl VaultClient {
 
     /// Retrieve a lease by its UUID.
     pub async fn get_lease(&self, lease_id: &str) -> Result<LeaseRecord, VaultClientError> {
-        let url = format!("{}/v1/leases/{}", self.config.endpoint, lease_id);
+        let url = format!(
+            "{}/v1/leases/{}",
+            self.config.endpoint,
+            url_segment(lease_id)?
+        );
         self.get(&url).await
     }
 
     /// Revoke a lease immediately.
     pub async fn revoke_lease(&self, lease_id: &str) -> Result<(), VaultClientError> {
-        let url = format!("{}/v1/leases/{}/revoke", self.config.endpoint, lease_id);
+        let url = format!(
+            "{}/v1/leases/{}/revoke",
+            self.config.endpoint,
+            url_segment(lease_id)?
+        );
         self.post_empty(&url, &serde_json::json!({})).await
     }
 
@@ -482,7 +551,11 @@ impl VaultClient {
         lease_id: &str,
         increment_secs: i64,
     ) -> Result<LeaseRenewResponse, VaultClientError> {
-        let url = format!("{}/v1/leases/{}/renew", self.config.endpoint, lease_id);
+        let url = format!(
+            "{}/v1/leases/{}/renew",
+            self.config.endpoint,
+            url_segment(lease_id)?
+        );
         let body = serde_json::json!({ "increment_seconds": increment_secs });
         self.post(&url, &body).await
     }
@@ -497,7 +570,11 @@ impl VaultClient {
         key_name: &str,
         plaintext: &str,
     ) -> Result<TransitEncryptResponse, VaultClientError> {
-        let url = format!("{}/v1/transit/encrypt/{}", self.config.endpoint, key_name);
+        let url = format!(
+            "{}/v1/transit/encrypt/{}",
+            self.config.endpoint,
+            url_segment(key_name)?
+        );
         let body = serde_json::json!({ "plaintext": plaintext });
         self.post(&url, &body).await
     }
@@ -508,7 +585,11 @@ impl VaultClient {
         key_name: &str,
         ciphertext: &str,
     ) -> Result<TransitDecryptResponse, VaultClientError> {
-        let url = format!("{}/v1/transit/decrypt/{}", self.config.endpoint, key_name);
+        let url = format!(
+            "{}/v1/transit/decrypt/{}",
+            self.config.endpoint,
+            url_segment(key_name)?
+        );
         let body = serde_json::json!({ "ciphertext": ciphertext });
         self.post(&url, &body).await
     }
@@ -519,7 +600,11 @@ impl VaultClient {
         key_name: &str,
         data: &str,
     ) -> Result<TransitSignResponse, VaultClientError> {
-        let url = format!("{}/v1/transit/sign/{}", self.config.endpoint, key_name);
+        let url = format!(
+            "{}/v1/transit/sign/{}",
+            self.config.endpoint,
+            url_segment(key_name)?
+        );
         let body = serde_json::json!({ "data": data });
         self.post(&url, &body).await
     }
@@ -531,30 +616,27 @@ impl VaultClient {
         data: &str,
         signature: &str,
     ) -> Result<TransitVerifyResponse, VaultClientError> {
-        let url = format!("{}/v1/transit/verify/{}", self.config.endpoint, key_name);
+        let url = format!(
+            "{}/v1/transit/verify/{}",
+            self.config.endpoint,
+            url_segment(key_name)?
+        );
         let body = serde_json::json!({ "data": data, "signature": signature });
         self.post(&url, &body).await
     }
 
-    /// Compute a SHA-256 hash of input data (hex-encoded input).
-    pub async fn transit_hash(
-        &self,
-        key_name: &str,
-        input: &str,
-    ) -> Result<TransitHashResponse, VaultClientError> {
-        let url = format!("{}/v1/transit/hash/{}", self.config.endpoint, key_name);
-        let body = serde_json::json!({ "input": input });
-        self.post(&url, &body).await
-    }
-
-    /// Compute an HMAC over input data using the named transit key.
+    /// Compute an HMAC over base64-encoded data using the named transit key.
     pub async fn transit_hmac(
         &self,
         key_name: &str,
-        input: &str,
+        data: &str,
     ) -> Result<TransitHmacResponse, VaultClientError> {
-        let url = format!("{}/v1/transit/hmac/{}", self.config.endpoint, key_name);
-        let body = serde_json::json!({ "input": input });
+        let url = format!(
+            "{}/v1/transit/hmac/{}",
+            self.config.endpoint,
+            url_segment(key_name)?
+        );
+        let body = serde_json::json!({ "data": data });
         self.post(&url, &body).await
     }
 
@@ -565,7 +647,11 @@ impl VaultClient {
         &self,
         key_name: &str,
     ) -> Result<TransitKeyResponse, VaultClientError> {
-        let url = format!("{}/v1/transit/keys/{}", self.config.endpoint, key_name);
+        let url = format!(
+            "{}/v1/transit/keys/{}",
+            self.config.endpoint,
+            url_segment(key_name)?
+        );
         // The service expects a POST with no body for key creation.
         self.post(&url, &serde_json::json!({})).await
     }
@@ -579,7 +665,8 @@ impl VaultClient {
     ) -> Result<TransitKeyRotateResponse, VaultClientError> {
         let url = format!(
             "{}/v1/transit/keys/{}/rotate",
-            self.config.endpoint, key_name
+            self.config.endpoint,
+            url_segment(key_name)?
         );
         self.post(&url, &serde_json::json!({})).await
     }
@@ -601,7 +688,11 @@ impl VaultClient {
 
     /// Get a tenant by its UUID.
     pub async fn get_tenant(&self, tenant_id: &str) -> Result<TenantResponse, VaultClientError> {
-        let url = format!("{}/v1/tenants/{}", self.config.endpoint, tenant_id);
+        let url = format!(
+            "{}/v1/tenants/{}",
+            self.config.endpoint,
+            url_segment(tenant_id)?
+        );
         self.get(&url).await
     }
 
@@ -613,7 +704,11 @@ impl VaultClient {
 
     /// Soft-delete a tenant by its UUID.
     pub async fn delete_tenant(&self, tenant_id: &str) -> Result<(), VaultClientError> {
-        let url = format!("{}/v1/tenants/{}", self.config.endpoint, tenant_id);
+        let url = format!(
+            "{}/v1/tenants/{}",
+            self.config.endpoint,
+            url_segment(tenant_id)?
+        );
         self.delete_empty(&url).await
     }
 
@@ -640,7 +735,11 @@ impl VaultClient {
 
     /// Revoke an API key by its UUID.
     pub async fn revoke_api_key(&self, key_id: &str) -> Result<(), VaultClientError> {
-        let url = format!("{}/v1/api-keys/{}", self.config.endpoint, key_id);
+        let url = format!(
+            "{}/v1/api-keys/{}",
+            self.config.endpoint,
+            url_segment(key_id)?
+        );
         self.delete_empty(&url).await
     }
 
@@ -650,7 +749,11 @@ impl VaultClient {
         &self,
         key_id: &str,
     ) -> Result<ApiKeyCreateResponse, VaultClientError> {
-        let url = format!("{}/v1/api-keys/{}/rotate", self.config.endpoint, key_id);
+        let url = format!(
+            "{}/v1/api-keys/{}/rotate",
+            self.config.endpoint,
+            url_segment(key_id)?
+        );
         self.post(&url, &serde_json::json!({})).await
     }
 
@@ -658,13 +761,44 @@ impl VaultClient {
     ///
     /// The returned `token` can be set as the client bearer token using
     /// `VaultClient::builder().token(...)`.
+    ///
+    /// A key that requires MFA gets a challenge instead of a token, returned as
+    /// [`VaultClientError::MfaRequired`]; finish the login with
+    /// [`VaultClient::authenticate_mfa`].
     pub async fn authenticate_api_key(
         &self,
         api_key: &str,
     ) -> Result<ApiKeyAuthResponse, VaultClientError> {
         let url = format!("{}/v1/auth/api-key", self.config.endpoint);
         let body = serde_json::json!({ "api_key": api_key });
-        self.post(&url, &body).await
+        let resp: Value = self.post(&url, &body).await?;
+        if resp["mfa_required"] == true {
+            return Err(VaultClientError::MfaRequired {
+                challenge: resp["challenge"].as_str().unwrap_or_default().to_string(),
+                expires_in_seconds: resp["expires_in_seconds"].as_u64().unwrap_or_default(),
+            });
+        }
+        serde_json::from_value(resp).map_err(|e| VaultClientError::Serialization(e.to_string()))
+    }
+
+    /// Complete a login that [`VaultClient::authenticate_api_key`] answered with
+    /// [`VaultClientError::MfaRequired`]: send its `challenge` with a code from
+    /// the key's authenticator app (or a recovery code) for a JWT.
+    ///
+    /// Sent once, whatever `max_retries` says: the server spends the challenge
+    /// on arrival, so a wrong code, or a 429 for a key locked out after
+    /// repeated wrong codes, needs a fresh `authenticate_api_key`.
+    pub async fn authenticate_mfa(
+        &self,
+        challenge: &str,
+        code: &str,
+    ) -> Result<ApiKeyAuthResponse, VaultClientError> {
+        let url = format!("{}/v1/auth/mfa/totp", self.config.endpoint);
+        let body = serde_json::json!({ "challenge": challenge, "code": code });
+        let resp = self
+            .send(reqwest::Method::POST, &url, Some(&body), true)
+            .await?;
+        self.handle_response(resp).await
     }
 
     // -----------------------------------------------------------------------
@@ -686,11 +820,8 @@ impl VaultClient {
 
     /// Perform a GET request with retry/backoff, deserialising the JSON body.
     async fn get<T: serde::de::DeserializeOwned>(&self, url: &str) -> Result<T, VaultClientError> {
-        self.with_retry(|| async {
-            let resp = self.request(reqwest::Method::GET, url).send().await?;
-            self.handle_response(resp).await
-        })
-        .await
+        let resp = self.send(reqwest::Method::GET, url, None, false).await?;
+        self.handle_response(resp).await
     }
 
     /// Perform a POST request with a JSON body, deserialising the response.
@@ -699,105 +830,93 @@ impl VaultClient {
         url: &str,
         body: &Value,
     ) -> Result<T, VaultClientError> {
-        self.with_retry(|| async {
-            let resp = self
-                .request(reqwest::Method::POST, url)
-                .json(body)
-                .send()
-                .await?;
-            self.handle_response(resp).await
-        })
-        .await
+        let resp = self
+            .send(reqwest::Method::POST, url, Some(body), false)
+            .await?;
+        self.handle_response(resp).await
     }
 
     /// Perform a POST request where a successful response has no body (e.g.
     /// revoke operations that return 204).
     async fn post_empty(&self, url: &str, body: &Value) -> Result<(), VaultClientError> {
-        self.with_retry(|| async {
-            let resp = self
-                .request(reqwest::Method::POST, url)
-                .json(body)
-                .send()
-                .await?;
-            self.handle_empty_response(resp).await
-        })
-        .await
+        let resp = self
+            .send(reqwest::Method::POST, url, Some(body), false)
+            .await?;
+        self.handle_empty_response(resp).await
     }
 
     /// Perform a DELETE request where a successful response has no body (204).
     async fn delete_empty(&self, url: &str) -> Result<(), VaultClientError> {
-        self.with_retry(|| async {
-            let resp = self.request(reqwest::Method::DELETE, url).send().await?;
-            self.handle_empty_response(resp).await
-        })
-        .await
+        let resp = self.send(reqwest::Method::DELETE, url, None, false).await?;
+        self.handle_empty_response(resp).await
     }
 
-    /// Execute a fallible async closure, retrying on transient errors with
-    /// exponential backoff.
+    /// Send a request, retrying with exponential backoff only when repeating
+    /// it cannot apply it twice (see the module docs). `once` sends it a single
+    /// time.
     ///
-    /// Attempts: `1 + config.max_retries`.
-    /// Initial delay: 100 ms, doubled per attempt, capped at 10 s.
-    async fn with_retry<F, Fut, T>(&self, mut f: F) -> Result<T, VaultClientError>
-    where
-        F: FnMut() -> Fut,
-        Fut: std::future::Future<Output = Result<T, VaultClientError>>,
-    {
-        let max_attempts = 1 + self.config.max_retries;
-        let mut delay_ms: u64 = 100;
+    /// Returns the last response, whatever its status, for the caller to map.
+    async fn send(
+        &self,
+        method: reqwest::Method,
+        url: &str,
+        body: Option<&Value>,
+        once: bool,
+    ) -> Result<reqwest::Response, VaultClientError> {
+        let idempotent = method == reqwest::Method::GET || method == reqwest::Method::DELETE;
+        let max_attempts = if once { 1 } else { 1 + self.config.max_retries };
+        let mut delay = INITIAL_BACKOFF;
 
-        for attempt in 0..max_attempts {
-            match f().await {
-                Ok(value) => return Ok(value),
-                Err(VaultClientError::Api { status, message }) if is_retryable_status(status) => {
-                    if attempt + 1 < max_attempts {
-                        // Wait before next attempt; ignore the error if the
-                        // tokio sleep is interrupted (shouldn't happen in practice).
-                        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
-                        // Double the delay up to 10 s.
-                        delay_ms = (delay_ms * 2).min(10_000);
-                        tracing::warn!(
-                            attempt = attempt + 1,
-                            max_attempts,
-                            status,
-                            "transient API error, retrying"
-                        );
-                    } else {
-                        return Err(VaultClientError::Api { status, message });
+        for attempt in 1..=max_attempts {
+            let mut req = self.request(method.clone(), url);
+            if let Some(body) = body {
+                req = req.json(body);
+            }
+            let wait = match req.send().await {
+                Ok(resp) => {
+                    let status = resp.status().as_u16();
+                    // 429 refused the request, so it was not applied.
+                    let again = status == 429 || (idempotent && is_retryable_status(status));
+                    if !again || attempt == max_attempts {
+                        return Ok(resp);
                     }
-                }
-                // Network-level errors are also retryable.
-                //
-                // This arm used to open with `let err = f().await;` — a second,
-                // immediate execution of the request — and then discard its
-                // result with `let _ = err` before looping to run it a third
-                // time. For a non-idempotent call that meant duplicate side
-                // effects: a flapping connection could write a secret, revoke a
-                // lease or issue a certificate up to five times against a
-                // three-attempt budget, and a retry that actually SUCCEEDED had
-                // its response thrown away.
-                //
-                // The error from the failed attempt is already in hand; there is
-                // nothing to re-run to obtain it.
-                Err(err @ VaultClientError::Http(_)) if is_retryable_transport(&err) => {
-                    if attempt + 1 == max_attempts {
-                        return Err(err);
-                    }
-                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
-                    delay_ms = (delay_ms * 2).min(10_000);
+                    let wait = match retry_after(&resp).filter(|_| status == 429) {
+                        Some(wait) if wait > MAX_BACKOFF => return Ok(resp),
+                        Some(wait) => wait,
+                        None => delay,
+                    };
                     tracing::warn!(
-                        attempt = attempt + 1,
+                        attempt,
                         max_attempts,
-                        error = %err,
+                        %method,
+                        status,
+                        "transient API error, retrying"
+                    );
+                    wait
+                }
+                Err(e) => {
+                    // Only a failed connect means nothing was sent. Any later
+                    // failure, a timeout included, may come after the server
+                    // applied the request.
+                    let again = e.is_connect() || (idempotent && e.is_timeout());
+                    if !again || attempt == max_attempts {
+                        return Err(e.into());
+                    }
+                    tracing::warn!(
+                        attempt,
+                        max_attempts,
+                        %method,
+                        error = %e,
                         "network error, retrying"
                     );
+                    delay
                 }
-                Err(other) => return Err(other),
-            }
+            };
+            tokio::time::sleep(wait).await;
+            delay = (delay * 2).min(MAX_BACKOFF);
         }
 
-        // Unreachable: loop always returns inside the body.
-        unreachable!("retry loop exited without returning a result")
+        unreachable!("the last attempt always returns")
     }
 
     /// Parse a successful response body as JSON or map HTTP errors to typed errors.
@@ -897,5 +1016,336 @@ impl VaultClientBuilder {
             config: self.config,
             http,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The shape audit-service's `AuditEventView` serialises.
+    #[test]
+    fn audit_events_parse_the_server_shape() {
+        let body = serde_json::json!({
+            "events": [{
+                "event_id": "evt-001",
+                "principal": "user-1",
+                "action": "secret.read",
+                "resource": "prod/db",
+                "outcome": "success",
+                "timestamp": "2024-06-01T12:00:00Z",
+                "metadata": {"version": 3},
+                "verified": true
+            }],
+            "total": 1
+        });
+        let resp: AuditQueryResponse = serde_json::from_value(body).unwrap();
+        assert_eq!(resp.events[0].event_id, "evt-001");
+        assert_eq!(resp.events[0].verified, Some(true));
+    }
+
+    /// Every method that puts a caller's path or name in a URL refuses a dot
+    /// segment before sending. Nothing listens on the endpoint, so a request
+    /// that went out would fail as a connection error, not `InvalidPath`.
+    #[tokio::test]
+    async fn paths_and_names_with_dot_segments_are_never_sent() {
+        let c = VaultClient::builder()
+            .endpoint("http://127.0.0.1:1")
+            .max_retries(0)
+            .build()
+            .unwrap();
+        macro_rules! refused {
+            ($call:expr) => {
+                assert!(
+                    matches!($call.await, Err(VaultClientError::InvalidPath(_))),
+                    "{}",
+                    stringify!($call)
+                )
+            };
+        }
+        let (p, n) = ("../destroy/x", "..");
+        refused!(c.read_secret(p));
+        refused!(c.write_secret(p, serde_json::json!({})));
+        refused!(c.delete_secret(p, &[]));
+        refused!(c.get_policy(n));
+        refused!(c.delete_policy(n));
+        refused!(c.get_lease(n));
+        refused!(c.revoke_lease(n));
+        refused!(c.renew_lease(n, 60));
+        refused!(c.transit_encrypt(n, "x"));
+        refused!(c.transit_decrypt(n, "x"));
+        refused!(c.transit_sign(n, "x"));
+        refused!(c.transit_verify(n, "x", "y"));
+        refused!(c.transit_hmac(n, "x"));
+        refused!(c.transit_create_key(n));
+        refused!(c.transit_rotate_key(n));
+        refused!(c.get_tenant(n));
+        refused!(c.delete_tenant(n));
+        refused!(c.revoke_api_key(n));
+        refused!(c.rotate_api_key(n));
+        // One name holding a dot part is refused too, not sent as "..%2Fx".
+        refused!(c.get_policy("../x"));
+    }
+
+    // -----------------------------------------------------------------------
+    // Retries only when repeating cannot apply a request twice
+    // -----------------------------------------------------------------------
+
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+    use std::sync::Arc;
+
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+    use axum::{Json, Router};
+
+    /// Serve `app` on `listener`, counting the requests it gets.
+    fn serve_on(listener: tokio::net::TcpListener, app: Router) -> Arc<AtomicUsize> {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = calls.clone();
+        let app = app.layer(axum::middleware::from_fn(
+            move |req: axum::extract::Request, next: axum::middleware::Next| {
+                counter.fetch_add(1, SeqCst);
+                next.run(req)
+            },
+        ));
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        calls
+    }
+
+    /// A client of `app` served on a local port, and the server's request count.
+    async fn stub(app: Router, max_retries: u32) -> (VaultClient, Arc<AtomicUsize>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let calls = serve_on(listener, app);
+        let client = VaultClient::builder()
+            .endpoint(&url)
+            .timeout_secs(1)
+            .max_retries(max_retries)
+            .build()
+            .unwrap();
+        (client, calls)
+    }
+
+    fn write_ok() -> axum::response::Response {
+        Json(serde_json::json!({ "secret_id": "s1", "version": 2 })).into_response()
+    }
+
+    fn data() -> Value {
+        serde_json::json!({ "k": "v" })
+    }
+
+    /// The server may have applied a write it never answered: a second attempt
+    /// would add a second version.
+    #[tokio::test]
+    async fn a_post_that_timed_out_is_not_retried() {
+        let app = Router::new().fallback(|| async {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            write_ok()
+        });
+        let (client, calls) = stub(app, 3).await;
+        let err = client.write_secret("prod/db", data()).await.unwrap_err();
+        assert!(
+            matches!(&err, VaultClientError::Http(e) if e.is_timeout()),
+            "{err:?}"
+        );
+        assert_eq!(calls.load(SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_post_answered_503_is_not_retried() {
+        let app = Router::new().fallback(|| async { StatusCode::SERVICE_UNAVAILABLE });
+        let (client, calls) = stub(app, 3).await;
+        let err = client.write_secret("prod/db", data()).await.unwrap_err();
+        assert!(
+            matches!(err, VaultClientError::Api { status: 503, .. }),
+            "{err:?}"
+        );
+        assert_eq!(calls.load(SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_get_or_delete_answered_503_is_retried() {
+        let app = Router::new().fallback(|| async { StatusCode::SERVICE_UNAVAILABLE });
+        let (client, calls) = stub(app, 2).await;
+        let _ = client.read_secret("prod/db").await;
+        assert_eq!(calls.load(SeqCst), 3);
+        let _ = client.delete_policy("p").await;
+        assert_eq!(calls.load(SeqCst), 6);
+    }
+
+    /// A 429 refused the request, so even a POST is repeated, after Retry-After.
+    #[tokio::test]
+    async fn a_post_answered_429_is_retried_after_retry_after() {
+        let first = Arc::new(AtomicBool::new(true));
+        let app = Router::new().fallback(move || {
+            let first = first.clone();
+            async move {
+                if first.swap(false, SeqCst) {
+                    (StatusCode::TOO_MANY_REQUESTS, [("retry-after", "1")]).into_response()
+                } else {
+                    write_ok()
+                }
+            }
+        });
+        let (client, calls) = stub(app, 3).await;
+        let start = std::time::Instant::now();
+        client.write_secret("prod/db", data()).await.unwrap();
+        assert_eq!(calls.load(SeqCst), 2);
+        assert!(
+            start.elapsed() >= Duration::from_secs(1),
+            "{:?}",
+            start.elapsed()
+        );
+    }
+
+    /// A Retry-After past the backoff cap, or too large to hold, is not waited
+    /// out.
+    #[tokio::test]
+    async fn a_long_retry_after_is_not_waited_out() {
+        for retry_after in ["60".to_string(), "9".repeat(400)] {
+            let app = Router::new().fallback(move || {
+                let retry_after = retry_after.clone();
+                async move {
+                    (
+                        StatusCode::TOO_MANY_REQUESTS,
+                        [("retry-after", retry_after)],
+                    )
+                }
+            });
+            let (client, calls) = stub(app, 3).await;
+            let err = client.read_secret("prod/db").await.unwrap_err();
+            assert!(
+                matches!(err, VaultClientError::Api { status: 429, .. }),
+                "{err:?}"
+            );
+            assert_eq!(calls.load(SeqCst), 1);
+        }
+    }
+
+    /// A POST the server read may have been applied, however the connection
+    /// failed afterwards: it is not sent again.
+    #[tokio::test]
+    async fn a_post_the_server_read_is_not_resent() {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let deliveries = Arc::new(AtomicUsize::new(0));
+        let counter = deliveries.clone();
+        // Read each request in full, then close the connection unanswered.
+        tokio::spawn(async move {
+            loop {
+                let (sock, _) = listener.accept().await.unwrap();
+                let mut sock = tokio::io::BufReader::new(sock);
+                let (mut line, mut length) = (String::new(), 0);
+                while line != "\r\n" {
+                    line.clear();
+                    sock.read_line(&mut line).await.unwrap();
+                    if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = v.trim().parse().unwrap();
+                    }
+                }
+                sock.read_exact(&mut vec![0; length]).await.unwrap();
+                counter.fetch_add(1, SeqCst);
+            }
+        });
+        let client = VaultClient::builder()
+            .endpoint(&url)
+            .max_retries(3)
+            .build()
+            .unwrap();
+        let err = client.write_secret("prod/db", data()).await.unwrap_err();
+        assert!(
+            matches!(&err, VaultClientError::Http(e) if !e.is_timeout()),
+            "{err:?}"
+        );
+        assert_eq!(deliveries.load(SeqCst), 1);
+    }
+
+    /// A POST that never left the client is safe to send again: the first
+    /// attempt finds the port closed, the retry finds the server.
+    #[tokio::test]
+    async fn a_post_that_was_never_sent_is_retried() {
+        let addr = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let client = VaultClient::builder()
+            .endpoint(&format!("http://{addr}"))
+            .max_retries(3)
+            .build()
+            .unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
+            tx.send(serve_on(
+                listener,
+                Router::new().fallback(|| async { write_ok() }),
+            ))
+            .unwrap();
+        });
+        client.write_secret("prod/db", data()).await.unwrap();
+        assert_eq!(rx.await.unwrap().load(SeqCst), 1);
+    }
+
+    // -----------------------------------------------------------------------
+    // MFA login
+    // -----------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn an_mfa_challenge_is_a_typed_error_and_authenticate_mfa_completes_it() {
+        let app = Router::new()
+            .route(
+                "/v1/auth/api-key",
+                axum::routing::post(|| async {
+                    Json(serde_json::json!({
+                        "mfa_required": true, "challenge": "ch-1", "expires_in_seconds": 120
+                    }))
+                }),
+            )
+            .route(
+                "/v1/auth/mfa/totp",
+                axum::routing::post(|Json(body): Json<Value>| async move {
+                    if body != serde_json::json!({ "challenge": "ch-1", "code": "123456" }) {
+                        return StatusCode::FORBIDDEN.into_response();
+                    }
+                    Json(serde_json::json!({
+                        "token": "jwt-after-mfa", "expires_at": "2026-01-01T00:00:00Z",
+                        "tenant_id": "t1", "policies": []
+                    }))
+                    .into_response()
+                }),
+            );
+        let (client, _) = stub(app, 0).await;
+
+        let err = client.authenticate_api_key("wslv_raw").await.unwrap_err();
+        let VaultClientError::MfaRequired {
+            challenge,
+            expires_in_seconds,
+        } = &err
+        else {
+            panic!("expected MfaRequired, got {err:?}");
+        };
+        assert_eq!((challenge.as_str(), *expires_in_seconds), ("ch-1", 120));
+        assert!(!err.to_string().contains("ch-1"), "{err}");
+        assert!(!format!("{err:?}").contains("ch-1"), "{err:?}");
+
+        let resp = client.authenticate_mfa(challenge, "123456").await.unwrap();
+        assert_eq!(resp.token, "jwt-after-mfa");
+    }
+
+    /// The server spends the challenge on arrival: a retry could only get
+    /// "unknown challenge" and hide the lockout.
+    #[tokio::test]
+    async fn the_mfa_code_is_sent_once() {
+        let app = Router::new().fallback(|| async { StatusCode::TOO_MANY_REQUESTS });
+        let (client, calls) = stub(app, 3).await;
+        let err = client.authenticate_mfa("ch-1", "000000").await.unwrap_err();
+        assert!(
+            matches!(err, VaultClientError::Api { status: 429, .. }),
+            "{err:?}"
+        );
+        assert_eq!(calls.load(SeqCst), 1);
     }
 }

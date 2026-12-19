@@ -9,14 +9,21 @@ Traffic topology (allowed ingress paths):
                        secret-engine + policy-engine + lease-manager (JWKS),
                        lease-manager (RevokeTokenByHash)
   secret-engine     <- gateway, mcp-server
-  policy-engine     <- secret-engine, transit-engine, gateway, identity-service
+  policy-engine     <- secret-engine, transit-engine, gateway, identity-service,
+                       pki-engine
   crypto-service    <- secret-engine, transit-engine, lease-manager,
                        identity-service (token-signing key wrap)
-  lease-manager     <- identity-service (CreateLease), secret-engine,
+  lease-manager     <- identity-service (CreateLease),
                        gateway / mcp-server / vault-ui (HTTP)
+                       (secret-engine is let in but has no egress to it: it
+                       builds a lease client and never calls it)
+                       egress to public 443 for rotation webhooks
+                       (leaseManager.webhookEgress)
   audit-service     <- all services (fire-and-forget audit events)
-  transit-engine    <- gateway
-  mcp-server        <- gateway (MCP HTTP sessions)
+  transit-engine    <- gateway, mcp-server (transit tools)
+  mcp-server        <- gateway (MCP HTTP sessions); egress to secret-engine,
+                       transit-engine, lease-manager, identity-service and
+                       audit-service (gRPC EmitEvent)
   agent-proxy       <- agent sandboxes (agentProxy.agentNamespaceSelector);
                        egress to secret-engine, identity-service, audit-service
                        and public 443 only (templates/agent-proxy/networkpolicy.yaml)
@@ -199,7 +206,7 @@ spec:
 
 {{/*
 ────────────────────────────────────────────────────────────────────────────
-secret-engine: accept gRPC/HTTP from gateway and mcp-server
+secret-engine: accept HTTP from gateway and mcp-server
 ────────────────────────────────────────────────────────────────────────────
 */}}
 {{- if .Values.secretEngine.enabled }}
@@ -234,8 +241,6 @@ spec:
       ports:
         - port: {{ .Values.secretEngine.httpPort }}
           protocol: TCP
-        - port: {{ .Values.secretEngine.grpcPort }}
-          protocol: TCP
   egress:
     # Calls crypto-service for all encryption operations
     - to:
@@ -269,6 +274,8 @@ spec:
       ports:
         - port: {{ .Values.auditService.grpcPort }}
           protocol: TCP
+    # No lease-manager: secret-engine builds a lease client (LEASE_MANAGER_ENDPOINT)
+    # but nothing calls it. Open leaseManager.grpcPort here when something does.
     # Reaches PostgreSQL for secret storage
     - to:
         - podSelector:
@@ -282,7 +289,7 @@ spec:
 {{/*
 ────────────────────────────────────────────────────────────────────────────
 policy-engine: accept gRPC from secret-engine, transit-engine, gateway,
-               identity-service
+               identity-service, pki-engine
 ────────────────────────────────────────────────────────────────────────────
 */}}
 {{- if .Values.policyEngine.enabled }}
@@ -315,6 +322,9 @@ spec:
         - podSelector:
             matchLabels:
               {{- include "wslvault.componentSelectorLabels" (dict "component" "identity-service" "context" $) | nindent 14 }}
+        - podSelector:
+            matchLabels:
+              {{- include "wslvault.componentSelectorLabels" (dict "component" "pki-engine" "context" $) | nindent 14 }}
       ports:
         - port: {{ .Values.policyEngine.grpcPort }}
           protocol: TCP
@@ -591,7 +601,8 @@ spec:
 
 {{/*
 ────────────────────────────────────────────────────────────────────────────
-transit-engine: accept HTTP from gateway; call crypto-service and policy-engine
+transit-engine: accept HTTP from gateway and mcp-server; call crypto-service
+and policy-engine
 ────────────────────────────────────────────────────────────────────────────
 */}}
 {{- if .Values.transitEngine.enabled }}
@@ -615,6 +626,10 @@ spec:
         - podSelector:
             matchLabels:
               {{- include "wslvault.componentSelectorLabels" (dict "component" "gateway" "context" $) | nindent 14 }}
+        # mcp-server's transit tools (VAULT_TRANSIT_ENGINE_ADDR)
+        - podSelector:
+            matchLabels:
+              {{- include "wslvault.componentSelectorLabels" (dict "component" "mcp-server" "context" $) | nindent 14 }}
       ports:
         - port: {{ .Values.transitEngine.httpPort }}
           protocol: TCP
@@ -641,11 +656,20 @@ spec:
       ports:
         - port: {{ .Values.auditService.grpcPort }}
           protocol: TCP
+    # Wrapped transit keys live in PostgreSQL
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: postgresql
+      ports:
+        - port: 5432
+          protocol: TCP
 {{- end }}
 
 {{/*
 ────────────────────────────────────────────────────────────────────────────
-mcp-server: accept HTTP from gateway; call secret-engine and identity-service
+mcp-server: accept HTTP from gateway; call secret-engine, transit-engine,
+lease-manager, identity-service and audit-service
 ────────────────────────────────────────────────────────────────────────────
 */}}
 {{- if .Values.mcpServer.enabled }}
@@ -678,7 +702,8 @@ spec:
             matchLabels:
               {{- include "wslvault.componentSelectorLabels" (dict "component" "secret-engine" "context" $) | nindent 14 }}
       ports:
-        - port: {{ .Values.secretEngine.grpcPort }}
+        # mcp-server calls secret-engine over HTTP (VAULT_SECRET_ENGINE_ADDR).
+        - port: {{ .Values.secretEngine.httpPort }}
           protocol: TCP
     - to:
         - podSelector:
@@ -696,12 +721,29 @@ spec:
       ports:
         - port: {{ .Values.leaseManager.httpPort }}
           protocol: TCP
+    # The transit tools (VAULT_TRANSIT_ENGINE_ADDR), over HTTP.
+    - to:
+        - podSelector:
+            matchLabels:
+              {{- include "wslvault.componentSelectorLabels" (dict "component" "transit-engine" "context" $) | nindent 14 }}
+      ports:
+        - port: {{ .Values.transitEngine.httpPort }}
+          protocol: TCP
+    # Each tool call's audit record (AUDIT_SERVICE_ENDPOINT, gRPC EmitEvent).
+    - to:
+        - podSelector:
+            matchLabels:
+              {{- include "wslvault.componentSelectorLabels" (dict "component" "audit-service" "context" $) | nindent 14 }}
+      ports:
+        - port: {{ .Values.auditService.grpcPort }}
+          protocol: TCP
 {{- end }}
 
 {{/*
 ────────────────────────────────────────────────────────────────────────────
 pki-engine, region-health, replication-agent, sync-scheduler:
-accept HTTP from wslvault services and allow egress to PostgreSQL.
+accept HTTP from wslvault services and allow egress to PostgreSQL;
+pki-engine also calls policy-engine, and region-health calls audit-service.
 ────────────────────────────────────────────────────────────────────────────
 */}}
 {{- range $svc := tuple
@@ -742,6 +784,26 @@ spec:
       ports:
         - port: 5432
           protocol: TCP
+    {{- if eq $svc.comp "pki-engine" }}
+    # Every PKI request is authorized by policy-engine's Authorize RPC.
+    - to:
+        - podSelector:
+            matchLabels:
+              {{- include "wslvault.componentSelectorLabels" (dict "component" "policy-engine" "context" $) | nindent 14 }}
+      ports:
+        - port: {{ $.Values.policyEngine.grpcPort }}
+          protocol: TCP
+    {{- end }}
+    {{- if eq $svc.comp "region-health" }}
+    # The audit record of each region promote (gRPC EmitEvent).
+    - to:
+        - podSelector:
+            matchLabels:
+              {{- include "wslvault.componentSelectorLabels" (dict "component" "audit-service" "context" $) | nindent 14 }}
+      ports:
+        - port: {{ $.Values.auditService.grpcPort }}
+          protocol: TCP
+    {{- end }}
 {{- end }}
 {{- end }}
 
@@ -919,6 +981,59 @@ spec:
         - port: {{ .port | default 587 }}
           protocol: TCP
 {{- end }}
+{{- end }}
+
+
+{{/*
+────────────────────────────────────────────────────────────────────────────
+lease-manager: egress to tenants' rotation webhooks.
+
+The rotation sweep POSTs a reminder to the https URL a tenant set on a
+secret's rotation schedule, which is outside the cluster: without this rule
+every reminder fails at connect. Same shape as the SMTP rule above, on 443
+only (secret-engine refuses a webhook on any other port). The excepted ranges
+are exactly the IPv4 ones wslvault_core::webhook::is_public refuses: lease-manager
+refuses any name that resolves into one before it connects, and this rule is
+the second line. Keep the two in step.
+────────────────────────────────────────────────────────────────────────────
+*/}}
+{{- if and .Values.leaseManager.enabled .Values.leaseManager.webhookEgress.enabled }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "wslvault.fullname" . }}-lease-manager-webhook-egress
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "wslvault.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "wslvault.componentSelectorLabels" (dict "component" "lease-manager" "context" $) | nindent 6 }}
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 0.0.0.0/8         # "this network"
+              - 10.0.0.0/8        # private
+              - 100.64.0.0/10     # shared address space (CGNAT)
+              - 127.0.0.0/8       # loopback
+              - 169.254.0.0/16    # link-local, the cloud metadata service
+              - 172.16.0.0/12     # private
+              - 192.0.0.0/24      # IETF protocol assignments
+              - 192.0.2.0/24      # documentation
+              - 192.168.0.0/16    # private
+              - 198.18.0.0/15     # benchmarking
+              - 198.51.100.0/24   # documentation
+              - 203.0.113.0/24    # documentation
+              - 224.0.0.0/4       # multicast
+              - 240.0.0.0/4       # reserved, broadcast
+      ports:
+        - port: 443
+          protocol: TCP
 {{- end }}
 
 

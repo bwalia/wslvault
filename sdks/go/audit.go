@@ -21,10 +21,10 @@ func (a *AuditClient) List(ctx context.Context, filters *AuditQueryFilters) (*Au
 	params := map[string]string{}
 	if filters != nil {
 		if filters.StartTime != "" {
-			params["start_time"] = filters.StartTime
+			params["from"] = filters.StartTime
 		}
 		if filters.EndTime != "" {
-			params["end_time"] = filters.EndTime
+			params["to"] = filters.EndTime
 		}
 		if filters.ActionFilter != "" {
 			params["action"] = filters.ActionFilter
@@ -47,15 +47,6 @@ func (a *AuditClient) List(ctx context.Context, filters *AuditQueryFilters) (*Au
 
 	var out AuditQueryResponse
 	if err := a.c.do(ctx, "GET", "/v1/audit/events", opts, &out); err != nil {
-		return nil, err
-	}
-	return &out, nil
-}
-
-// Get retrieves a single audit event by its UUID.
-func (a *AuditClient) Get(ctx context.Context, eventID string) (*AuditEvent, error) {
-	var out AuditEvent
-	if err := a.c.do(ctx, "GET", fmt.Sprintf("/v1/audit/events/%s", eventID), requestOptions{expectBody: true}, &out); err != nil {
 		return nil, err
 	}
 	return &out, nil

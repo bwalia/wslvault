@@ -10,7 +10,7 @@ services:
       POSTGRES_USER: wslvault
       POSTGRES_PASSWORD: devpassword
     ports:
-      - "5433:5432"
+      - "127.0.0.1:5433:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
       - ./storage/postgres/init:/docker-entrypoint-initdb.d:ro
@@ -23,7 +23,7 @@ services:
   redis:
     image: redis:7-alpine
     ports:
-      - "6379:6379"
+      - "127.0.0.1:6379:6379"
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
@@ -35,13 +35,14 @@ services:
       context: .
       dockerfile: deploy/docker/crypto-service/Dockerfile
     environment:
+      VAULT_INTERNAL_TOKEN: "dev-internal-token-change-in-production"
       DATABASE_URL: "postgres://wslvault:devpassword@postgres:5432/wslvault"
       VAULT_ROOT_KEY: "d3NsdmF1bHQtZGV2LXJvb3QtMzItYnl0ZXMta2V5ISE="  # base64("wslvault-dev-root-32-bytes-key!!" = 32 bytes)
       VAULT_LISTEN_ADDR: "0.0.0.0:8080"
       RUST_LOG: "info,crypto_service=debug"
     ports:
-      - "50051:50051"
-      - "18080:8080"
+      - "127.0.0.1:50051:50051"
+      - "127.0.0.1:18080:8080"
     depends_on:
       postgres:
         condition: service_healthy
@@ -51,14 +52,14 @@ services:
       context: .
       dockerfile: deploy/docker/secret-engine/Dockerfile
     environment:
+      VAULT_INTERNAL_TOKEN: "dev-internal-token-change-in-production"
       DATABASE_URL: "postgres://wslvault:devpassword@postgres:5432/wslvault"
       CRYPTO_SERVICE_ENDPOINT: "http://crypto-service:50051"
       VAULT_LISTEN_ADDR: "0.0.0.0:8081"
       REGION_ID: "local"
       RUST_LOG: "info,secret_engine=debug"
     ports:
-      - "50052:50052"
-      - "8081:8081"
+      - "127.0.0.1:8081:8081"
     depends_on:
       crypto-service:
         condition: service_started
@@ -70,6 +71,7 @@ services:
       context: .
       dockerfile: deploy/docker/identity-service/Dockerfile
     environment:
+      VAULT_INTERNAL_TOKEN: "dev-internal-token-change-in-production"
       # DATABASE_URL intentionally omitted: identity-service uses in-memory stores
       # (TenantStoreState falls back to in-memory when DATABASE_URL is absent)
       VAULT_JWT_SECRET: "dev-jwt-secret-change-in-production"
@@ -77,8 +79,8 @@ services:
       VAULT_HTTP_ADDR: "0.0.0.0:8082"
       RUST_LOG: "info,identity_service=debug"
     ports:
-      - "15054:50054"
-      - "18082:8082"
+      - "127.0.0.1:15054:50054"
+      - "127.0.0.1:18082:8082"
     depends_on:
       postgres:
         condition: service_healthy
@@ -88,6 +90,7 @@ services:
       context: .
       dockerfile: deploy/docker/policy-engine/Dockerfile
     environment:
+      VAULT_INTERNAL_TOKEN: "dev-internal-token-change-in-production"
       # DATABASE_URL intentionally omitted: policy-engine uses in-memory store
       # to match identity-service (tenants are in-memory; DB FK constraint would
       # reject policies for tenants not yet persisted to system.tenants).
@@ -95,20 +98,28 @@ services:
       VAULT_HEALTH_ADDR: "0.0.0.0:8083"
       RUST_LOG: "info,policy_engine=debug"
     ports:
-      - "50053:50053"
-      - "8083:8083"
+      - "127.0.0.1:50053:50053"
+      - "127.0.0.1:8083:8083"
 
   transit-engine:
     build:
       context: .
       dockerfile: deploy/docker/transit-engine/Dockerfile
     environment:
+      VAULT_INTERNAL_TOKEN: "dev-internal-token-change-in-production"
       DATABASE_URL: "postgres://wslvault:devpassword@postgres:5432/wslvault"
+      # crypto-service wraps transit key material; required with DATABASE_URL.
+      CRYPTO_SERVICE_ENDPOINT: "http://crypto-service:50051"
+      # Legacy (before migration 052): reads keys wrapped under the root key and
+      # moves them to crypto-service. Same dev-only value as crypto-service.
+      VAULT_ROOT_KEY: "d3NsdmF1bHQtZGV2LXJvb3QtMzItYnl0ZXMta2V5ISE="  # base64("wslvault-dev-root-32-bytes-key!!" = 32 bytes)
       VAULT_LISTEN_ADDR: "0.0.0.0:8086"
       RUST_LOG: "info,transit_engine=debug"
     ports:
-      - "18086:8086"
+      - "127.0.0.1:18086:8086"
     depends_on:
+      crypto-service:
+        condition: service_started
       postgres:
         condition: service_healthy
 
@@ -117,12 +128,14 @@ services:
       context: .
       dockerfile: deploy/docker/pki-engine/Dockerfile
     environment:
+      # Every PKI request is authorized by policy-engine over gRPC.
+      VAULT_INTERNAL_TOKEN: "dev-internal-token-change-in-production"
       DATABASE_URL: "postgres://wslvault:devpassword@postgres:5432/wslvault"
       # Dev-only key; production must supply a KMS-managed value.
       PKI_ROOT_KEY: "q83vEjRWeJq83vEjRWeJq83vEjRWeJq83vEjRWeJq8M="
       RUST_LOG: "info,pki_engine=debug"
     ports:
-      - "18088:8088"
+      - "127.0.0.1:18088:8088"
     depends_on:
       postgres:
         condition: service_healthy
@@ -132,12 +145,13 @@ services:
       context: .
       dockerfile: deploy/docker/lease-manager/Dockerfile
     environment:
+      VAULT_INTERNAL_TOKEN: "dev-internal-token-change-in-production"
       DATABASE_URL: "postgres://wslvault:devpassword@postgres:5432/wslvault"
       VAULT_LISTEN_ADDR: "0.0.0.0:8084"
       RUST_LOG: "info,lease_manager=debug"
     ports:
-      - "15055:50055"
-      - "18084:8084"
+      - "127.0.0.1:15055:50055"
+      - "127.0.0.1:18084:8084"
     depends_on:
       postgres:
         condition: service_healthy
@@ -147,13 +161,15 @@ services:
       context: .
       dockerfile: deploy/docker/audit-service/Dockerfile
     environment:
+      VAULT_INTERNAL_TOKEN: "dev-internal-token-change-in-production"
       DATABASE_URL: "postgres://wslvault:devpassword@postgres:5432/wslvault"
-      VAULT_AUDIT_SIGNING_KEY: "dev-audit-signing-key-32bytes!"
+      # Read as AUDIT_SIGNING_KEY; must be >= 32 bytes or the service exits.
+      AUDIT_SIGNING_KEY: "dev-only-audit-signing-key-not-for-production"
       VAULT_LISTEN_ADDR: "0.0.0.0:8085"
       RUST_LOG: "info,audit_service=debug"
     ports:
-      - "15056:50056"
-      - "18085:8085"
+      - "127.0.0.1:15056:50056"
+      - "127.0.0.1:18085:8085"
     depends_on:
       postgres:
         condition: service_healthy
@@ -163,11 +179,16 @@ services:
       context: .
       dockerfile: deploy/docker/mcp-server/Dockerfile
     environment:
+      # Its tool-call audit records go to audit-service over gRPC.
+      VAULT_INTERNAL_TOKEN: "dev-internal-token-change-in-production"
       VAULT_SECRET_ENGINE_ADDR: "http://secret-engine:8081"
       VAULT_LISTEN_ADDR: "0.0.0.0:8087"
+      # It verifies each caller's token before forwarding it. This stack's
+      # identity-service has no database, so its tokens are HS256.
+      VAULT_JWT_SECRET: "dev-jwt-secret-change-in-production"
       RUST_LOG: "info,mcp_server=debug"
     ports:
-      - "8087:8087"
+      - "127.0.0.1:8087:8087"
     depends_on:
       - secret-engine
 
@@ -178,6 +199,7 @@ services:
       context: .
       dockerfile: deploy/docker/agent-proxy/Dockerfile
     environment:
+      VAULT_INTERNAL_TOKEN: "dev-internal-token-change-in-production"
       VAULT_LISTEN_ADDR: "0.0.0.0:8094"
       VAULT_SECRET_ENGINE_ADDR: "http://secret-engine:8081"
       VAULT_JWT_SECRET: "dev-jwt-secret-change-in-production"
@@ -189,7 +211,7 @@ services:
     volumes:
       - ./examples/agent-proxy/routes.json:/etc/agent-proxy/routes.json:ro
     ports:
-      - "8094:8094"
+      - "127.0.0.1:8094:8094"
     depends_on:
       - secret-engine
 
@@ -209,7 +231,7 @@ services:
       REPLICATION_CONFLICT_STRATEGY: "last_write_wins"
       RUST_LOG: "info,replication_agent=debug"
     ports:
-      - "18091:8091"
+      - "127.0.0.1:18091:8091"
     depends_on:
       postgres:
         condition: service_healthy
@@ -224,12 +246,14 @@ services:
       context: .
       dockerfile: deploy/docker/region-health/Dockerfile
     environment:
+      # Its promote audit records go to audit-service over gRPC.
+      VAULT_INTERNAL_TOKEN: "dev-internal-token-change-in-production"
       DATABASE_URL: "postgres://wslvault:devpassword@postgres:5432/wslvault"
       REGION_ID: "local"
       REGION_HEALTH_LISTEN_ADDR: "0.0.0.0:8092"
       RUST_LOG: "info,region_health=debug"
     ports:
-      - "18092:8092"
+      - "127.0.0.1:18092:8092"
     depends_on:
       postgres:
         condition: service_healthy
@@ -249,7 +273,7 @@ services:
       SYNC_SCHEDULER_LISTEN_ADDR: "0.0.0.0:8093"
       RUST_LOG: "info,sync_scheduler=debug"
     ports:
-      - "18093:8093"
+      - "127.0.0.1:18093:8093"
     depends_on:
       postgres:
         condition: service_healthy
@@ -262,8 +286,8 @@ services:
   gateway:
     image: openresty/openresty:1.25.3.2-alpine
     ports:
-      - "8443:443"
-      - "8088:8080"
+      - "127.0.0.1:8443:443"
+      - "127.0.0.1:8088:8080"
     volumes:
       - ./gateway/conf.d/main.conf:/usr/local/openresty/nginx/conf/nginx.conf:ro
       - ./gateway/lua:/etc/openresty/lua:ro
@@ -281,7 +305,7 @@ services:
   prometheus:
     image: prom/prometheus:v2.51.0
     ports:
-      - "9090:9090"
+      - "127.0.0.1:9090:9090"
     volumes:
       - ./deploy/monitoring/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
       - ./deploy/monitoring/prometheus/alerts:/etc/prometheus/alerts:ro
@@ -297,7 +321,7 @@ services:
   grafana:
     image: grafana/grafana:10.4.0
     ports:
-      - "3000:3000"
+      - "127.0.0.1:3000:3000"
     environment:
       GF_SECURITY_ADMIN_USER: admin
       GF_SECURITY_ADMIN_PASSWORD: wslvault-dev

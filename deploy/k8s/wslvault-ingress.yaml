@@ -63,9 +63,6 @@ spec:
           - path: /v1/quotas
             pathType: Prefix
             backend: { service: { name: wslvault-identity-service, port: { number: 8082 } } }
-          - path: /scim
-            pathType: Prefix
-            backend: { service: { name: wslvault-identity-service, port: { number: 8082 } } }
           # --- secret-engine (8081) ---
           - path: /v1/secret
             pathType: Prefix

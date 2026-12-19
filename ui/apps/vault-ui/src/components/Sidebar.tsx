@@ -18,7 +18,6 @@ import {
   ShieldCheck,
   Globe,
   Server,
-  UserCog,
   Smartphone,
 } from 'lucide-react'
 
@@ -38,7 +37,6 @@ const navGroups = [
       { href: '/identity', label: 'Identity', icon: Users, adminOnly: true },
       { href: '/leases', label: 'Leases', icon: Key },
       { href: '/mfa', label: 'MFA', icon: Smartphone },
-      { href: '/scim', label: 'SCIM', icon: UserCog, adminOnly: true },
     ],
   },
   {

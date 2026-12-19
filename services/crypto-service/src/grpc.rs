@@ -35,6 +35,7 @@ use proto::{
 /// - `PermissionDenied` -> `PERMISSION_DENIED`
 /// - Cryptographic failures -> `INTERNAL` (details not surfaced to callers for security)
 /// - Validation errors -> `INVALID_ARGUMENT`
+/// - `Sealed` -> `UNAVAILABLE`
 fn vault_error_to_status(err: VaultError) -> Status {
     match &err {
         VaultError::KeyNotFound { key_id } => Status::not_found(format!("key not found: {key_id}")),
@@ -47,6 +48,8 @@ fn vault_error_to_status(err: VaultError) -> Status {
         VaultError::ValidationError { field, reason } => {
             Status::invalid_argument(format!("validation error on {field}: {reason}"))
         }
+        // Retryable: an operator unseals and the same call succeeds.
+        VaultError::Sealed => Status::unavailable("vault is sealed"),
         VaultError::EncryptionFailed { .. } => {
             // Do not leak internal cryptographic details.
             error!(error = %err, "Encryption failure");
@@ -81,6 +84,19 @@ fn require_non_empty<'a>(value: &'a str, field: &str) -> Result<&'a str, Status>
     }
 }
 
+/// The tenant id in its canonical form when it is a UUID.
+///
+/// The tenant KEK's AAD and the key caches are keyed by this string, while a
+/// restart reloads them under the database's lowercase form. So an uppercase,
+/// braced or URN spelling on a tenant's first touch minted a KEK that never
+/// unwrapped again, and the tenant was unusable after the next restart.
+fn canonical_tenant(raw: &str) -> Result<String, Status> {
+    let raw = require_non_empty(raw, "tenant_id")?;
+    Ok(uuid::Uuid::parse_str(raw)
+        .map(|u| u.to_string())
+        .unwrap_or_else(|_| raw.to_string()))
+}
+
 /// The concrete gRPC handler struct.
 #[derive(Debug, Clone)]
 pub struct CryptoServiceImpl {
@@ -109,7 +125,7 @@ impl CryptoService for CryptoServiceImpl {
         request: Request<EncryptRequest>,
     ) -> Result<Response<EncryptResponse>, Status> {
         let req = request.into_inner();
-        let tenant_id = require_non_empty(&req.tenant_id, "tenant_id")?;
+        let tenant_id = &canonical_tenant(&req.tenant_id)?;
 
         debug!(tenant_id, "Handling Encrypt request");
 
@@ -164,7 +180,7 @@ impl CryptoService for CryptoServiceImpl {
         request: Request<DecryptRequest>,
     ) -> Result<Response<DecryptResponse>, Status> {
         let req = request.into_inner();
-        let tenant_id = require_non_empty(&req.tenant_id, "tenant_id")?;
+        let tenant_id = &canonical_tenant(&req.tenant_id)?;
 
         debug!(tenant_id, "Handling Decrypt request");
 
@@ -230,7 +246,7 @@ impl CryptoService for CryptoServiceImpl {
         request: Request<GenerateDekRequest>,
     ) -> Result<Response<GenerateDekResponse>, Status> {
         let req = request.into_inner();
-        let tenant_id = require_non_empty(&req.tenant_id, "tenant_id")?;
+        let tenant_id = &canonical_tenant(&req.tenant_id)?;
         let context = require_non_empty(&req.context, "context")?;
 
         debug!(tenant_id, context, "Handling GenerateDek request");
@@ -268,7 +284,7 @@ impl CryptoService for CryptoServiceImpl {
         request: Request<RotateKeyRequest>,
     ) -> Result<Response<RotateKeyResponse>, Status> {
         let req = request.into_inner();
-        let tenant_id = require_non_empty(&req.tenant_id, "tenant_id")?;
+        let tenant_id = &canonical_tenant(&req.tenant_id)?;
         let key_id = require_non_empty(&req.key_id, "key_id")?;
 
         info!(tenant_id, key_id, "Handling RotateKey request");
@@ -312,5 +328,28 @@ impl CryptoService for CryptoServiceImpl {
             purpose: "DataEncryption".to_string(),
             state: "Active".to_string(),
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every spelling of a tenant's UUID becomes one string; anything else
+    /// passes through unchanged.
+    #[test]
+    fn tenant_ids_are_canonicalised() {
+        let canonical = "0193e5a2-7c1d-7b3e-8f00-0123456789ab";
+        for spelling in [
+            canonical,
+            "0193E5A2-7C1D-7B3E-8F00-0123456789AB",
+            "{0193e5a2-7c1d-7b3e-8f00-0123456789ab}",
+            "urn:uuid:0193e5a2-7c1d-7b3e-8f00-0123456789ab",
+            "0193e5a27c1d7b3e8f000123456789ab",
+        ] {
+            assert_eq!(canonical_tenant(spelling).unwrap(), canonical, "{spelling}");
+        }
+        assert_eq!(canonical_tenant("tenant-A").unwrap(), "tenant-A");
+        assert!(canonical_tenant(" ").is_err());
     }
 }

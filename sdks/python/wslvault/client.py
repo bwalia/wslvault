@@ -25,16 +25,30 @@ The client can also be used without an async context manager by calling
 
 Retry behaviour
 ---------------
-Every request is retried up to ``max_retries`` times on transient HTTP errors
-(408, 429, 500, 502, 503, 504) using exponential backoff starting at 100 ms,
-doubling each attempt and capped at 10 s.
+A request is retried up to ``max_retries`` times, and only when repeating it
+cannot apply it twice:
+
+* GET and DELETE: on connection errors, timeouts and 408, 429, 500, 502, 503,
+  504.
+* POST and PUT: only when it was never sent (the connection could not be made), or
+  when it was answered 429.
+
+A POST or PUT that timed out or got a 5xx is not retried: the server may have
+applied it, and a second secret write adds a second version. Retries use
+exponential backoff starting at 100 ms, doubling each attempt and capped at
+10 s. A 429's ``Retry-After`` (in seconds) replaces the backoff; one longer
+than 10 s is not waited out, and the 429 is raised.
 """
 
 from __future__ import annotations
 
 import asyncio
+import base64
+import json as _json
 import logging
+import re
 from typing import Any, Optional, Type, TypeVar
+from urllib.parse import quote, unquote, urlsplit
 
 import httpx
 
@@ -42,6 +56,8 @@ from .exceptions import (
     VaultApiError,
     VaultAuthError,
     VaultConnectionError,
+    VaultInvalidPathError,
+    VaultMfaRequiredError,
     VaultNotFoundError,
     VaultPermissionError,
 )
@@ -59,12 +75,12 @@ from .models import (
     PolicyCreateRequest,
     PolicyListResponse,
     PolicyResponse,
+    RotationSchedule,
     SecretData,
     TenantCreateRequest,
     TenantResponse,
     TransitDecryptResponse,
     TransitEncryptResponse,
-    TransitHashResponse,
     TransitHmacResponse,
     TransitKeyResponse,
     TransitKeyRotateResponse,
@@ -78,17 +94,54 @@ logger = logging.getLogger(__name__)
 _T = TypeVar("_T")
 
 # HTTP status codes that indicate a transient server-side condition that may
-# resolve on retry.
+# resolve on retry. Only a GET or DELETE is retried on them, except 429, which
+# refused the request without applying it.
 _RETRYABLE_STATUSES = frozenset({408, 429, 500, 502, 503, 504})
+_IDEMPOTENT_METHODS = frozenset({"GET", "DELETE"})
+_MAX_BACKOFF = 10.0  # seconds
+
+# RFC 3986 path characters that need no encoding, so names that work today
+# (e.g. "wslvault:platform-admin") keep their wire form.
+_PCHAR = "!$&'()*+,;=:@"
 
 
-def _is_retryable(exc: Exception) -> bool:
-    """Return True when *exc* represents an error worth retrying."""
-    if isinstance(exc, VaultApiError):
-        return exc.status_code in _RETRYABLE_STATUSES
-    if isinstance(exc, (httpx.ConnectError, httpx.TimeoutException)):
-        return True
-    return False
+def _seg(name: str) -> str:
+    """A name (key, lease, policy, tenant) as one URL path segment."""
+    return quote(name, safe=_PCHAR)
+
+
+def _path(path: str) -> str:
+    """A secret path as URL path segments, outer slashes dropped as the server does."""
+    return quote(path.strip("/"), safe=_PCHAR + "/")
+
+
+def _safe_path(path: str) -> bool:
+    """Whether a request path may be sent.
+
+    The route templates never contain an empty, "." or ".." segment, so one
+    here came from a caller's path or name. URL handling (httpx included) and
+    proxies collapse dot segments, so "../destroy/x" would reach another
+    route, and an empty name would address the collection route. A name's own
+    "/" or "\\" arrives encoded; its parts are checked too, in case a hop
+    decodes them before cleaning the path.
+    """
+    for seg in path.split("/")[1:]:
+        if not seg or any(
+            part in (".", "..") for part in re.split(r"[/\\]", unquote(seg))
+        ):
+            return False
+    return True
+
+
+def _retry_after(value: Optional[str]) -> Optional[float]:
+    """A ``Retry-After`` header given in seconds, else None (the backoff applies).
+
+    A number too large for a float is ``inf``: above the cap.
+
+    ponytail: the HTTP-date form is ignored; no WSLVault service sends one.
+    """
+    secs = (value or "").strip()
+    return float(secs) if secs.isascii() and secs.isdigit() else None
 
 
 class _BaseSection:
@@ -116,22 +169,62 @@ class _SecretsSection(_BaseSection):
 
     async def get(self, path: str) -> SecretData:
         """Read a secret at *path*."""
-        data = await self._get(f"/v1/secret/data/{path}")
+        data = await self._get(f"/v1/secret/data/{_path(path)}")
+        # On the wire `data` is base64(JSON object), not an object.
+        data["data"] = _json.loads(base64.b64decode(data["data"], validate=True))
         return SecretData.model_validate(data)
 
     async def put(self, path: str, data: dict[str, Any]) -> WriteResponse:
         """Write *data* to a secret at *path*."""
-        resp = await self._post(f"/v1/secret/data/{path}", json={"data": data})
+        encoded = base64.b64encode(_json.dumps(data).encode()).decode()
+        resp = await self._post(f"/v1/secret/data/{_path(path)}", json={"data": encoded})
         return WriteResponse.model_validate(resp)
 
     async def delete(self, path: str, versions: Optional[list[int]] = None) -> None:
-        """Soft-delete specific *versions* of a secret (or all if omitted)."""
+        """Soft-delete specific *versions* of a secret (the current one if omitted)."""
         await self._client._request(
             "POST",
-            f"/v1/secret/delete/{path}",
+            f"/v1/secret/delete/{_path(path)}",
             json={"versions": versions or []},
             expect_body=False,
         )
+
+    async def get_rotation_schedule(self, path: str) -> RotationSchedule:
+        """Read the rotation schedule of the secret at *path*.
+
+        A schedule belongs to the region it was set in: another region shows none.
+        """
+        data = await self._get(f"/v1/secret/rotation-schedule/{_path(path)}")
+        return RotationSchedule.model_validate(data)
+
+    async def set_rotation_schedule(
+        self, path: str, interval_seconds: int, webhook_url: str
+    ) -> RotationSchedule:
+        """Make the secret at *path* due for rotation every *interval_seconds*.
+
+        The interval is 1 hour to 10 years. Once the secret is due, the vault
+        POSTs a reminder to *webhook_url*, which must be https to a public
+        host on port 443. A shorter interval brings a pending reminder forward;
+        a longer one takes effect from the next confirmed rotation. The
+        schedule belongs to the region it is set in: only that region reminds,
+        and it is not replicated.
+
+        Raises ValueError, without a request, for a webhook on another port.
+        """
+        port = urlsplit(webhook_url).port  # itself a ValueError if not a port
+        if port is not None and port != 443:
+            raise ValueError(f"webhook_url names port {port}: webhooks are sent to 443 only")
+        data = await self._client._request(
+            "PUT",
+            f"/v1/secret/rotation-schedule/{_path(path)}",
+            json={"interval_seconds": interval_seconds, "webhook_url": webhook_url},
+        )
+        return RotationSchedule.model_validate(data)
+
+    async def clear_rotation_schedule(self, path: str) -> RotationSchedule:
+        """Remove the rotation schedule of the secret at *path*; a no-op if it has none."""
+        data = await self._client._request("DELETE", f"/v1/secret/rotation-schedule/{_path(path)}")
+        return RotationSchedule.model_validate(data)
 
     async def list(self, prefix: str) -> ListResponse:
         """List secret paths under *prefix*."""
@@ -145,20 +238,20 @@ class _TransitSection(_BaseSection):
     async def encrypt(self, key_name: str, plaintext: str) -> TransitEncryptResponse:
         """Encrypt base64-encoded *plaintext* using the named transit key."""
         data = await self._post(
-            f"/v1/transit/encrypt/{key_name}", json={"plaintext": plaintext}
+            f"/v1/transit/encrypt/{_seg(key_name)}", json={"plaintext": plaintext}
         )
         return TransitEncryptResponse.model_validate(data)
 
     async def decrypt(self, key_name: str, ciphertext: str) -> TransitDecryptResponse:
         """Decrypt a versioned ciphertext using the named transit key."""
         data = await self._post(
-            f"/v1/transit/decrypt/{key_name}", json={"ciphertext": ciphertext}
+            f"/v1/transit/decrypt/{_seg(key_name)}", json={"ciphertext": ciphertext}
         )
         return TransitDecryptResponse.model_validate(data)
 
     async def sign(self, key_name: str, data: str) -> TransitSignResponse:
         """Sign base64-encoded *data* with the named transit key."""
-        resp = await self._post(f"/v1/transit/sign/{key_name}", json={"data": data})
+        resp = await self._post(f"/v1/transit/sign/{_seg(key_name)}", json={"data": data})
         return TransitSignResponse.model_validate(resp)
 
     async def verify(
@@ -166,33 +259,24 @@ class _TransitSection(_BaseSection):
     ) -> TransitVerifyResponse:
         """Verify a signature over base64-encoded *data* using the named transit key."""
         resp = await self._post(
-            f"/v1/transit/verify/{key_name}",
+            f"/v1/transit/verify/{_seg(key_name)}",
             json={"data": data, "signature": signature},
         )
         return TransitVerifyResponse.model_validate(resp)
 
-    async def hash(self, key_name: str, input_data: str) -> TransitHashResponse:
-        """Compute a SHA-256 hash of *input_data* using the named key context."""
-        resp = await self._post(
-            f"/v1/transit/hash/{key_name}", json={"input": input_data}
-        )
-        return TransitHashResponse.model_validate(resp)
-
-    async def hmac(self, key_name: str, input_data: str) -> TransitHmacResponse:
-        """Compute an HMAC over *input_data* using the named transit key."""
-        resp = await self._post(
-            f"/v1/transit/hmac/{key_name}", json={"input": input_data}
-        )
+    async def hmac(self, key_name: str, data: str) -> TransitHmacResponse:
+        """Compute an HMAC over base64-encoded *data* using the named transit key."""
+        resp = await self._post(f"/v1/transit/hmac/{_seg(key_name)}", json={"data": data})
         return TransitHmacResponse.model_validate(resp)
 
     async def create_key(self, key_name: str) -> TransitKeyResponse:
         """Create a new named transit key."""
-        resp = await self._post(f"/v1/transit/keys/{key_name}", json={})
+        resp = await self._post(f"/v1/transit/keys/{_seg(key_name)}", json={})
         return TransitKeyResponse.model_validate(resp)
 
     async def rotate_key(self, key_name: str) -> TransitKeyRotateResponse:
         """Rotate the named transit key, adding a new key version."""
-        resp = await self._post(f"/v1/transit/keys/{key_name}/rotate", json={})
+        resp = await self._post(f"/v1/transit/keys/{_seg(key_name)}/rotate", json={})
         return TransitKeyRotateResponse.model_validate(resp)
 
 
@@ -206,7 +290,7 @@ class _TenantsSection(_BaseSection):
 
     async def get(self, tenant_id: str) -> TenantResponse:
         """Get a single tenant by its UUID."""
-        data = await self._get(f"/v1/tenants/{tenant_id}")
+        data = await self._get(f"/v1/tenants/{_seg(tenant_id)}")
         return TenantResponse.model_validate(data)
 
     async def list(self) -> list[TenantResponse]:
@@ -216,7 +300,7 @@ class _TenantsSection(_BaseSection):
 
     async def delete(self, tenant_id: str) -> None:
         """Soft-delete a tenant by its UUID."""
-        await self._delete(f"/v1/tenants/{tenant_id}")
+        await self._delete(f"/v1/tenants/{_seg(tenant_id)}")
 
 
 class _ApiKeysSection(_BaseSection):
@@ -238,11 +322,11 @@ class _ApiKeysSection(_BaseSection):
 
     async def revoke(self, key_id: str) -> None:
         """Revoke an API key by its UUID."""
-        await self._delete(f"/v1/api-keys/{key_id}")
+        await self._delete(f"/v1/api-keys/{_seg(key_id)}")
 
     async def rotate(self, key_id: str) -> ApiKeyCreateResponse:
         """Rotate an API key: revoke the existing key and return a replacement."""
-        data = await self._post(f"/v1/api-keys/{key_id}/rotate", json={})
+        data = await self._post(f"/v1/api-keys/{_seg(key_id)}/rotate", json={})
         return ApiKeyCreateResponse.model_validate(data)
 
     async def authenticate(self, api_key: str) -> ApiKeyAuthResponse:
@@ -250,8 +334,15 @@ class _ApiKeysSection(_BaseSection):
 
         The returned token can be passed to :class:`WslVaultClient` as the
         ``token`` parameter on subsequent calls.
+
+        Raises:
+            VaultMfaRequiredError: the key requires MFA, and the server sent a
+                challenge instead of a token. Finish the login with
+                :meth:`WslVaultClient.login_with_mfa`.
         """
         data = await self._post("/v1/auth/api-key", json={"api_key": api_key})
+        if data.get("mfa_required"):
+            raise VaultMfaRequiredError(data["challenge"], data["expires_in_seconds"])
         return ApiKeyAuthResponse.model_validate(data)
 
 
@@ -265,17 +356,18 @@ class _PoliciesSection(_BaseSection):
 
     async def get(self, name: str) -> PolicyResponse:
         """Get a policy by name."""
-        data = await self._get(f"/v1/policies/{name}")
+        data = await self._get(f"/v1/policies/{_seg(name)}")
         return PolicyResponse.model_validate(data)
 
     async def delete(self, name: str) -> None:
         """Delete a policy by name."""
-        await self._delete(f"/v1/policies/{name}")
+        await self._delete(f"/v1/policies/{_seg(name)}")
 
     async def list(self) -> PolicyListResponse:
         """List all policies for the configured tenant."""
         data = await self._get("/v1/policies")
-        return PolicyListResponse.model_validate(data)
+        # The server returns a bare JSON array, not a {"policies": [...]} envelope.
+        return PolicyListResponse.model_validate({"policies": data})
 
 
 class _AuditSection(_BaseSection):
@@ -286,9 +378,9 @@ class _AuditSection(_BaseSection):
         params: dict[str, str] = {}
         if filters:
             if filters.start_time:
-                params["start_time"] = filters.start_time
+                params["from"] = filters.start_time
             if filters.end_time:
-                params["end_time"] = filters.end_time
+                params["to"] = filters.end_time
             if filters.action_filter:
                 params["action"] = filters.action_filter
             if filters.principal_filter:
@@ -312,19 +404,19 @@ class _LeasesSection(_BaseSection):
 
     async def get(self, lease_id: str) -> LeaseRecord:
         """Retrieve a lease by its UUID."""
-        data = await self._get(f"/v1/leases/{lease_id}")
+        data = await self._get(f"/v1/leases/{_seg(lease_id)}")
         return LeaseRecord.model_validate(data)
 
     async def revoke(self, lease_id: str) -> None:
         """Revoke a lease immediately."""
         await self._client._request(
-            "POST", f"/v1/leases/{lease_id}/revoke", json={}, expect_body=False
+            "POST", f"/v1/leases/{_seg(lease_id)}/revoke", json={}, expect_body=False
         )
 
     async def renew(self, lease_id: str, increment_seconds: int) -> LeaseRenewResponse:
         """Renew a lease by extending its TTL by *increment_seconds*."""
         data = await self._post(
-            f"/v1/leases/{lease_id}/renew",
+            f"/v1/leases/{_seg(lease_id)}/renew",
             json={"increment_seconds": increment_seconds},
         )
         return LeaseRenewResponse.model_validate(data)
@@ -403,8 +495,32 @@ class WslVaultClient:
         The returned :class:`ApiKeyAuthResponse` contains the token and its
         expiry; the token is also set on the client automatically so subsequent
         calls are authenticated.
+
+        Raises:
+            VaultMfaRequiredError: the key requires MFA; finish the login with
+                :meth:`login_with_mfa`.
         """
         resp = await self.api_keys.authenticate(api_key)
+        await self.login_with_token(resp.token)
+        return resp
+
+    async def login_with_mfa(self, challenge: str, code: str) -> ApiKeyAuthResponse:
+        """Complete a login that raised :class:`VaultMfaRequiredError`.
+
+        Sends the error's ``challenge`` with a code from the key's authenticator
+        app (or a recovery code), and installs the returned JWT on the client.
+
+        It is sent once, whatever ``max_retries`` says: the server spends the
+        challenge on arrival, so a wrong code, or a 429 for a key locked out
+        after repeated wrong codes, needs a fresh :meth:`login_with_api_key`.
+        """
+        data = await self._request(
+            "POST",
+            "/v1/auth/mfa/totp",
+            json={"challenge": challenge, "code": code},
+            retry=False,
+        )
+        resp = ApiKeyAuthResponse.model_validate(data)
         await self.login_with_token(resp.token)
         return resp
 
@@ -420,24 +536,33 @@ class WslVaultClient:
         json: Any = None,
         params: Optional[dict[str, str]] = None,
         expect_body: bool = True,
+        retry: bool = True,
     ) -> Any:
         """Execute an HTTP request with exponential backoff retry.
 
-        Retries on :data:`_RETRYABLE_STATUSES` and network-level errors.
+        See "Retry behaviour" in the module docstring. ``retry=False`` sends
+        the request once.
         """
-        delay_ms = 0.1  # seconds; doubles each retry, capped at 10 s
+        if not _safe_path(path):
+            raise VaultInvalidPathError(path)
+
+        idempotent = method in _IDEMPOTENT_METHODS
+        retries = self._max_retries if retry else 0
+        delay = 0.1  # seconds; doubles each retry, capped at _MAX_BACKOFF
+        wait = delay
         last_exc: Optional[Exception] = None
 
-        for attempt in range(1 + self._max_retries):
+        for attempt in range(1 + retries):
             if attempt > 0:
-                await asyncio.sleep(delay_ms)
-                delay_ms = min(delay_ms * 2, 10.0)
+                await asyncio.sleep(wait)
+                delay = min(delay * 2, _MAX_BACKOFF)
+                wait = delay
                 logger.warning(
                     "retrying request %s %s (attempt %d/%d)",
                     method,
                     path,
                     attempt + 1,
-                    1 + self._max_retries,
+                    1 + retries,
                 )
 
             try:
@@ -448,11 +573,16 @@ class WslVaultClient:
                     params=params,
                 )
             except httpx.ConnectError as exc:
+                # Nothing was sent: safe to repeat whatever the method.
                 last_exc = VaultConnectionError(str(exc))
                 continue
             except httpx.TimeoutException as exc:
                 last_exc = VaultApiError(408, str(exc))
-                continue
+                # A timeout after connecting may come after the server applied
+                # the request.
+                if idempotent or isinstance(exc, httpx.ConnectTimeout):
+                    continue
+                raise last_exc from exc
 
             if response.is_success:
                 if not expect_body:
@@ -478,7 +608,16 @@ class WslVaultClient:
             else:
                 exc_obj = VaultApiError(status, text)
 
-            if _is_retryable(exc_obj) and attempt < self._max_retries:
+            if attempt < retries and status == 429:
+                # Refused, not applied: safe to repeat whatever the method.
+                retry_after = _retry_after(response.headers.get("retry-after"))
+                if retry_after is not None:
+                    if retry_after > _MAX_BACKOFF:
+                        raise exc_obj
+                    wait = retry_after
+                last_exc = exc_obj
+                continue
+            if attempt < retries and idempotent and status in _RETRYABLE_STATUSES:
                 last_exc = exc_obj
                 continue
 

@@ -1,0 +1,122 @@
+# TEST: the test environment, Ring Promoter's `test` ring. A release reaches it
+# from INT and goes on to ACC. Like INT, it is a single region with its own
+# PostgreSQL, its own keys and no peers.
+#
+# Namespace: wslvault-test on k3s1
+# Host: https://test-vault.workstation.co.uk (DNS and edge vhost from
+# .github/wslproxy/data/, kept by .github/workflows/edge.yml)
+#
+# Secrets, created by hand in wslvault-test (never in git):
+#   wslvault-mesh-keys  root-key, jwt-secret, pki-root-key, audit-signing-key,
+#                       replication-peer-token, internal-token, admin-token
+#   wslvault-db-auth    postgres-password, password
+global:
+  region:
+    id: test
+    displayName: TEST
+    endpoint: https://test-vault.workstation.co.uk
+    peers: []
+  security:
+    allowInsecureImages: true
+  # TEST runs on the edge node vps003, which hosts neither production region
+  # (cloud001, cloud003), so it never takes their CPU or pod slots. The edge proxy
+  # delivers TEST's traffic to vps003's traefik-edge, and the whole release lives
+  # on that node.
+  scheduling:
+    nodeSelector:
+      kubernetes.io/hostname: vps003
+    tolerations:
+      - key: node-role.kubernetes.io/edge
+        operator: Exists
+        effect: NoSchedule
+    affinity: {}
+  edgeHostCidrs: &testEdgeCidrs
+    - 10.42.15.0/31  # vps003
+
+networkPolicies:
+  enabled: true
+  wslproxyHostIngress:
+    cidrs: *testEdgeCidrs
+    ports: [8081, 8082, 8083, 8084, 8086, 8087, 8088, 8091, 8092]
+
+# The edge proxy serves one public host, test-vault.workstation.co.uk. It sends
+# the API paths there with the Host unchanged and everything else to the UI
+# with Host test-vault-ui.workstation.co.uk, which only Traefik sees: it needs
+# no DNS record.
+ui:
+  enabled: true
+  host: test-vault-ui.workstation.co.uk
+  ingressClassName: traefik-edge
+  entrypoint: web,websecure
+  wslproxyIngress:
+    cidrs: *testEdgeCidrs
+
+edgeIngress:
+  enabled: true
+  ingressClassName: traefik-edge
+  entrypoint: web,websecure
+  host: test-vault.workstation.co.uk
+  extraHosts: []
+  # The edge proxy terminates TLS and reaches Traefik on :80, so this Secret
+  # need not exist (region-b has none either).
+  tls:
+    secretName: wslvault-gateway-tls
+    hosts:
+      - test-vault.workstation.co.uk
+
+postgresql:
+  enabled: true
+  image:
+    registry: docker.io
+    repository: bitnamilegacy/postgresql
+  auth:
+    database: wslvault
+    username: wslvault
+    existingSecret: wslvault-db-auth
+    secretKeys:
+      adminPasswordKey: postgres-password
+      userPasswordKey: password
+  primary:
+    # The chart has its own NetworkPolicy of this name. Charts before v1.0.41
+    # leave the subchart's on, which makes a fresh install fail.
+    networkPolicy:
+      enabled: false
+    persistence:
+      storageClass: local-path
+    nodeSelector:
+      kubernetes.io/hostname: vps003
+    tolerations:
+      - key: node-role.kubernetes.io/edge
+        operator: Exists
+        effect: NoSchedule
+
+gateway:
+  enabled: false
+
+# No SMTP: an invitation returns its link for the operator to deliver.
+identityService:
+  replicaCount: 1
+  publicUrl: "https://test-vault.workstation.co.uk"
+
+cryptoService:
+  replicaCount: 1
+
+# No peers, so nothing replicates. The agent still runs: from v1.0.66 its leader
+# is the only pruner of the replication outbox (057), which every secret, key
+# and tenant write appends to. Without it the outbox grows forever.
+replicationAgent:
+  enabled: true
+  replicaCount: 1
+
+secrets:
+  existingSecret: wslvault-mesh-keys
+
+# Internal gRPC calls must carry the internal token (the internal-token key of
+# wslvault-mesh-keys). Switched on 2026-12-18, after
+# wslvault_internal_calls_unverified_total stayed flat on every gRPC server.
+# If calls are refused, run
+#   scripts/wslvault-mesh-keys.sh internal-token wslvault-test stop-enforcing
+# then set this back to false. Rotating the token: deploy/gitops/README.md,
+# "Internal service token".
+internalAuth:
+  enforce: true

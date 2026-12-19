@@ -385,6 +385,52 @@ living in Git.
 {{- end }}
 {{- end }}
 
+{{- define "wslvault.internalTokenSecretName" -}}
+{{- .Values.secrets.existingSecret | default (printf "%s-internal-token" (include "wslvault.fullname" .)) }}
+{{- end }}
+
+{{- define "wslvault.internalTokenSecretKey" -}}
+{{- if .Values.secrets.existingSecret }}
+{{- .Values.secrets.existingSecretKeys.internalToken | default "internal-token" }}
+{{- else }}
+{{- print "internal-token" }}
+{{- end }}
+{{- end }}
+
+{{- define "wslvault.internalTokenSecondarySecretKey" -}}
+{{- if .Values.secrets.existingSecret }}
+{{- .Values.secrets.existingSecretKeys.internalTokenSecondary | default "internal-token-secondary" }}
+{{- else }}
+{{- print "internal-token-secondary" }}
+{{- end }}
+{{- end }}
+
+{{/*
+The internal gRPC token's environment, for every service that makes or serves
+internal calls. Pods read a Secret only when they start, so the last variable
+exists to roll them: it changes with internalAuth.revision (bump it whenever
+the token keys in an existing Secret change) and with chart-managed token
+values. No service reads it.
+*/}}
+{{- define "wslvault.internalTokenEnv" -}}
+- name: VAULT_INTERNAL_TOKEN
+  valueFrom:
+    secretKeyRef:
+      name: {{ include "wslvault.internalTokenSecretName" . }}
+      key: {{ include "wslvault.internalTokenSecretKey" . }}
+      optional: true
+- name: VAULT_INTERNAL_TOKEN_SECONDARY
+  valueFrom:
+    secretKeyRef:
+      name: {{ include "wslvault.internalTokenSecretName" . }}
+      key: {{ include "wslvault.internalTokenSecondarySecretKey" . }}
+      optional: true
+- name: VAULT_INTERNAL_TOKEN_ENFORCE
+  value: {{ .Values.internalAuth.enforce | toString | quote }}
+- name: VAULT_INTERNAL_TOKEN_REVISION
+  value: {{ printf "%s|%s|%s" (toString .Values.internalAuth.revision) .Values.secrets.internalToken .Values.secrets.internalTokenSecondary | sha256sum | trunc 16 | quote }}
+{{- end }}
+
 {{- define "wslvault.pkiRootKeySecretName" -}}
 {{- .Values.secrets.existingSecret | default (printf "%s-pki-root-key" (include "wslvault.fullname" .)) }}
 {{- end }}
@@ -435,6 +481,71 @@ unrelated `helm upgrade`.
 {{- $sql = printf "%s%s" $sql ($.Files.Get $path) }}
 {{- end }}
 {{- printf "%s%s" $sql (toYaml .Values.global.region) | sha256sum | trunc 8 }}
+{{- end }}
+
+{{/*
+Init container that holds a pod until the migrations Job has applied every
+migration in this chart. The Job is an ordinary resource, so `helm upgrade`
+starts the new pods alongside it, and new code would otherwise run against
+the old schema until the Job finishes. While a new pod waits, the old ones
+keep serving; if a migration fails, the rollout stops here instead of
+shipping code the schema cannot carry. Every file is checked, not only the
+newest: a file numbered below one already applied (two branches that took
+047 and 048) applies on a later run. Uses the pod's own database credentials.
+*/}}
+{{- define "wslvault.waitForMigrations" -}}
+{{- if .Values.migrations.enabled }}
+{{- $files := list }}
+{{- range $path, $_ := .Files.Glob "files/migrations/[0-9]*.sql" }}
+{{- $files = append $files (base $path) }}
+{{- end }}
+{{- if not $files }}
+{{- fail "migrations.enabled is true but the chart has no files/migrations/[0-9]*.sql" }}
+{{- end }}
+initContainers:
+  - name: wait-for-migrations
+    image: {{ printf "%s:%s" .Values.migrations.image.repository .Values.migrations.image.tag }}
+    imagePullPolicy: {{ .Values.global.imagePullPolicy }}
+    {{- include "wslvault.containerSecurityContext" . | nindent 4 }}
+    command: ["/bin/sh", "-c"]
+    args:
+      - |
+        n=0
+        while :; do
+          # Errors and server warnings land in $out too, so the answer is
+          # matched as a whole line: a warning on connect must not hide it.
+          out=$(psql --no-psqlrc -tAc "SELECT 'missing ' || count(*)
+              || coalesce(': ' || string_agg(name, ' ' ORDER BY name), '')
+            FROM unnest(string_to_array('$MIGRATIONS', ' ')) AS f(name)
+            WHERE name NOT IN (SELECT filename FROM system.schema_migrations)" 2>&1)
+          printf '%s\n' "$out" | grep -qx 'missing 0' && break
+          [ $((n % 20)) = 0 ] && echo "waiting for the migrations Job: $(printf '%s' "${out:-no answer}" | tr '\n' ' ')"
+          n=$((n + 1))
+          sleep 3
+        done
+        echo "schema has all {{ len $files }} migrations"
+    env:
+      - name: MIGRATIONS
+        value: {{ join " " $files | quote }}
+      - name: PGHOST
+        value: {{ include "wslvault.postgresHost" . | quote }}
+      - name: PGPORT
+        value: {{ include "wslvault.postgresPort" . | quote }}
+      - name: PGUSER
+        value: {{ include "wslvault.dbAppUser" . | quote }}
+      - name: PGDATABASE
+        value: {{ .Values.postgresql.auth.database | quote }}
+      - name: PGPASSWORD
+        valueFrom:
+          secretKeyRef:
+            name: {{ include "wslvault.dbCredentialsSecretName" . }}
+            key: {{ include "wslvault.dbAppPasswordSecretKey" . }}
+            optional: false
+      - name: PGCONNECT_TIMEOUT
+        value: "5"
+    resources:
+      {{- toYaml .Values.migrations.resources | nindent 6 }}
+{{- end }}
 {{- end }}
 
 {{/*

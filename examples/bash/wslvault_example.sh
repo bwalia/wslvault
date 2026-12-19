@@ -2,18 +2,20 @@
 # WSLVault Secret Lifecycle Example — bash + curl
 #
 # Shows the full flow:
-#   1. Exchange an API key for a short-lived JWT
-#   2. Write a secret (base64-encode the payload)
-#   3. Read the secret back and decode it
-#   4. List secrets
-#   5. Read a specific version
-#   6. Soft-delete a version
+#   0. Exchange an API key for a short-lived JWT
+#   1. Write a secret (base64-encode the payload)
+#   2. Read the secret back and decode it
+#   3. List secrets
+#   4. Read a specific version
+#   5. Soft-delete a version
+#
+# The tenant, principal and policies all come from the signed token; services
+# ignore X-Tenant-Id / X-Policies headers.
 #
 # Usage:
 #   export VAULT_ADDR=http://localhost:8081
 #   export VAULT_IDENTITY_ADDR=http://localhost:18082
-#   export VAULT_TENANT_ID=019d813d-74bc-7660-89a7-f02fd9f2736d
-#   export VAULT_API_KEY=<your-api-key>   # OR set direct headers below
+#   export VAULT_API_KEY=wslv_...
 #   ./wslvault_example.sh
 #
 # Prerequisites: curl, jq
@@ -22,39 +24,26 @@ set -euo pipefail
 
 VAULT_ADDR="${VAULT_ADDR:-http://localhost:8081}"
 VAULT_IDENTITY_ADDR="${VAULT_IDENTITY_ADDR:-http://localhost:18082}"
-VAULT_TENANT_ID="${VAULT_TENANT_ID:-019d813d-74bc-7660-89a7-f02fd9f2736d}"
-# Direct-access headers (used when skipping JWT auth, e.g. dev / service-to-service)
-VAULT_PRINCIPAL_ID="${VAULT_PRINCIPAL_ID:-bash-example}"
-VAULT_POLICIES="${VAULT_POLICIES:-admin}"
+: "${VAULT_API_KEY:?set VAULT_API_KEY to a wslv_... API key}"
 
 SECRET_PATH="demo/bash/db-password"
 
-# ── Helper: add WSLVault auth headers to curl ─────────────────────────────────
-#
-# In production the gateway injects X-Principal-Id and X-Policies from the JWT.
-# When calling the secret-engine directly (dev or service mesh), pass them manually.
-vault_headers=(
-  -H "X-Tenant-Id: ${VAULT_TENANT_ID}"
-  -H "X-Principal-Id: ${VAULT_PRINCIPAL_ID}"
-  -H "X-Policies: ${VAULT_POLICIES}"
-)
-
-# ── Optional: exchange an API key for a JWT ───────────────────────────────────
-#
-# Uncomment to use JWT-based auth instead of direct headers:
-#
-# if [[ -n "${VAULT_API_KEY:-}" ]]; then
-#   echo "==> 0. Exchanging API key for JWT..."
-#   JWT=$(curl -s -f -X POST "${VAULT_IDENTITY_ADDR}/v1/auth/api-key" \
-#     -H "Content-Type: application/json" \
-#     -d "{\"api_key\": \"${VAULT_API_KEY}\", \"tenant_id\": \"${VAULT_TENANT_ID}\"}" \
-#     | jq -r '.token')
-#   vault_headers=(-H "Authorization: Bearer ${JWT}")
-# fi
+# ── 0. Exchange the API key for a short-lived JWT ─────────────────────────────
+echo "==> 0. Exchanging API key for JWT..."
+JWT=$(jq -n --arg k "${VAULT_API_KEY}" '{api_key: $k}' \
+  | curl -s -f -X POST "${VAULT_IDENTITY_ADDR}/v1/auth/api-key" \
+      -H "Content-Type: application/json" -d @- \
+  | jq -r '.token // empty')
+if [[ -z "${JWT}" ]]; then
+  # Keys with MFA enabled answer with a challenge instead of a token.
+  echo "API key login returned no token (MFA required?)" >&2
+  exit 1
+fi
+vault_headers=(-H "Authorization: Bearer ${JWT}")
 
 # ── 1. Write a secret (base64-encode the payload) ────────────────────────────
 echo "==> 1. Writing secret to '${SECRET_PATH}'..."
-PAYLOAD=$(echo -n '{"username":"db_admin","password":"hunter2","host":"postgres:5432"}' | base64)
+PAYLOAD=$(echo -n '{"username":"db_admin","password":"hunter2","host":"postgres:5432"}' | base64 | tr -d '\n')
 
 WRITE_RESP=$(curl -s -f -X POST "${VAULT_ADDR}/v1/secret/data/${SECRET_PATH}" \
   -H "Content-Type: application/json" \
@@ -96,7 +85,7 @@ curl -s -f -X POST "${VAULT_ADDR}/v1/secret/delete/${SECRET_PATH}" \
   "${vault_headers[@]}" \
   -d "{\"versions\": [${VERSION}]}"
 echo ""
-echo "    Deleted (soft — data retained for undelete)."
+echo "    Deleted (soft — no longer readable; kept until destroyed)."
 
 echo ""
 echo "Done! All WSLVault operations completed successfully."

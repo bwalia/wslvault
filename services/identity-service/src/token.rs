@@ -61,6 +61,9 @@ pub struct TokenManager {
     issuer: String,
     /// Audience stamped into every issued token's `aud` claim.
     audience: String,
+    /// Where tenants live, when they do: lets the legacy HS256 path refuse a
+    /// deleted tenant as the signing-key path does.
+    pub(crate) tenant_pool: Option<wslvault_storage::pool::DbPool>,
 }
 
 impl TokenManager {
@@ -94,6 +97,7 @@ impl TokenManager {
             validation,
             issuer: issuer.to_string(),
             audience: audience.to_string(),
+            tenant_pool: None,
         }
     }
 
@@ -188,6 +192,20 @@ impl TokenManager {
                 reason: format!("invalid token: {e}"),
             })?;
 
+        // Neither is ever issued under this secret (see `signing_keys::issue`),
+        // and every service holding it could forge one. Same rule as
+        // `wslvault_core::auth`.
+        if token_data.claims.superuser {
+            return Err(VaultError::Unauthenticated {
+                reason: "a superuser token must be signed by the system key".into(),
+            });
+        }
+        let admin = wslvault_core::auth::admin_policy_name();
+        if token_data.claims.policies.contains(&admin) {
+            return Err(VaultError::Unauthenticated {
+                reason: format!("a token carrying '{admin}' must be signed by a per-tenant key"),
+            });
+        }
         Ok(token_data.claims)
     }
 }
@@ -249,6 +267,29 @@ mod tests {
 
         let result = mgr.validate_token(&token);
         assert!(matches!(result, Err(VaultError::Unauthenticated { .. })));
+    }
+
+    /// A superuser claim under the shared secret is one any service holding
+    /// that secret could have forged.
+    #[test]
+    fn a_shared_secret_superuser_token_is_rejected() {
+        let mgr = make_manager();
+        let (token, _) = mgr
+            .issue_token_with_key(
+                "p",
+                "t",
+                vec![],
+                3600,
+                &EncodingKey::from_secret(b"test-secret-that-is-at-least-32-bytes-long!!"),
+                Header::new(Algorithm::HS256),
+                true,
+            )
+            .expect("issue should succeed");
+
+        assert!(matches!(
+            mgr.validate_token(&token),
+            Err(VaultError::Unauthenticated { .. })
+        ));
     }
 
     #[test]

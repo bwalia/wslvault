@@ -2,6 +2,7 @@
 name = "lease-manager"
 version = "0.1.0"
 edition = "2021"
+rust-version.workspace = true
 description = "Lease lifecycle management with automatic expiration"
 license = "Apache-2.0"
 
@@ -31,6 +32,7 @@ thiserror = { workspace = true }
 anyhow = { workspace = true }
 async-trait = { workspace = true }
 reqwest = { workspace = true }
+futures = { workspace = true }
 once_cell = { workspace = true }
 prometheus = { workspace = true }
 

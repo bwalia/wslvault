@@ -14,6 +14,7 @@ use tracing::{error, info, warn};
 use tracing_subscriber::{fmt, layer::SubscriberExt, util::SubscriberInitExt, EnvFilter};
 
 mod api_keys;
+mod audit_client;
 mod auth_methods;
 mod aws_iam;
 mod azure_workload;
@@ -24,7 +25,6 @@ mod invitations;
 mod lease_client;
 mod mailer;
 mod mfa;
-mod mtls;
 mod oidc;
 mod openapi;
 mod quota_handlers;
@@ -41,7 +41,6 @@ pub mod proto {
 
 use crate::{
     grpc::IdentityServiceImpl,
-    mtls::{MtlsConfig, MtlsManager, SubjectMapping},
     oidc::{OidcManager, OidcProviderConfig},
     // `include_proto!("wslvault.identity.v1")` inlines the generated code
     // directly into `crate::proto` — there are no nested sub-modules.
@@ -62,17 +61,6 @@ struct Config {
     jwt_issuer: String,
     /// Audience (`aud`) claim stamped into and validated on every JWT.
     jwt_audience: String,
-    /// Whether mTLS authentication is enabled (`VAULT_MTLS_ENABLED=true`).
-    mtls_enabled: bool,
-    /// Path to the PEM file containing trusted CA certificates
-    /// (`VAULT_MTLS_CA_CERT_PATH`).  Required when `mtls_enabled` is `true`.
-    mtls_ca_cert_path: Option<String>,
-    /// Certificate subject field mapped to `tenant_id` (default: `"O"`).
-    mtls_tenant_field: Option<String>,
-    /// Certificate subject field mapped to `principal_id` (default: `"CN"`).
-    mtls_principal_field: Option<String>,
-    /// Comma-separated list of default policies granted to mTLS principals.
-    mtls_default_policies: Option<Vec<String>>,
     /// Raw JSON string from `VAULT_OIDC_PROVIDERS`, or `None` when OIDC is
     /// not configured.  Parsed into provider configs during startup.
     oidc_providers_json: Option<String>,
@@ -87,12 +75,6 @@ impl Config {
     /// Optional variables:
     /// - `VAULT_LISTEN_ADDR`: gRPC listen address (default: `0.0.0.0:50054`).
     /// - `VAULT_HTTP_ADDR`: HTTP health listen address (default: `0.0.0.0:8080`).
-    /// - `VAULT_MTLS_ENABLED`: set to `"true"` or `"1"` to enable mTLS auth.
-    /// - `VAULT_MTLS_CA_CERT_PATH`: path to a PEM file with trusted CA cert(s).
-    ///   Required when `VAULT_MTLS_ENABLED` is true.
-    /// - `VAULT_MTLS_TENANT_FIELD`: cert subject field for tenant (default `"O"`).
-    /// - `VAULT_MTLS_PRINCIPAL_FIELD`: cert subject field for principal (default `"CN"`).
-    /// - `VAULT_MTLS_DEFAULT_POLICIES`: comma-separated default policy names.
     /// - `VAULT_OIDC_PROVIDERS`: JSON object mapping provider names to
     ///   `OidcProviderConfig` values (optional; OIDC disabled when absent).
     fn from_env() -> Result<Self, anyhow::Error> {
@@ -127,39 +109,6 @@ impl Config {
         let jwt_audience = std::env::var("VAULT_JWT_AUDIENCE")
             .unwrap_or_else(|_| crate::token::DEFAULT_AUDIENCE.to_string());
 
-        // mTLS is opt-in; any truthy value activates it.
-        let mtls_enabled = matches!(
-            std::env::var("VAULT_MTLS_ENABLED")
-                .unwrap_or_default()
-                .to_lowercase()
-                .as_str(),
-            "true" | "1" | "yes"
-        );
-
-        let mtls_ca_cert_path = std::env::var("VAULT_MTLS_CA_CERT_PATH").ok();
-
-        // When mTLS is enabled the CA cert path is mandatory.
-        if mtls_enabled && mtls_ca_cert_path.is_none() {
-            return Err(anyhow::anyhow!(
-                "VAULT_MTLS_CA_CERT_PATH is required when VAULT_MTLS_ENABLED is set"
-            ));
-        }
-
-        let mtls_tenant_field = std::env::var("VAULT_MTLS_TENANT_FIELD").ok();
-        let mtls_principal_field = std::env::var("VAULT_MTLS_PRINCIPAL_FIELD").ok();
-
-        // Parse comma-separated default policies, ignoring empty segments.
-        let mtls_default_policies = std::env::var("VAULT_MTLS_DEFAULT_POLICIES")
-            .ok()
-            .map(|raw| {
-                raw.split(',')
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(String::from)
-                    .collect::<Vec<String>>()
-            })
-            .filter(|v| !v.is_empty());
-
         // OIDC provider config is optional — store the raw JSON string here;
         // parsing and manager construction happen in `main()` so errors can
         // be logged with full context before the process exits.
@@ -171,11 +120,6 @@ impl Config {
             jwt_secret: jwt_secret_str.into_bytes(),
             jwt_issuer,
             jwt_audience,
-            mtls_enabled,
-            mtls_ca_cert_path,
-            mtls_tenant_field,
-            mtls_principal_field,
-            mtls_default_policies,
             oidc_providers_json,
         })
     }
@@ -210,47 +154,17 @@ async fn main() -> Result<(), anyhow::Error> {
         e
     })?;
 
-    let token_manager = TokenManager::with_issuer_audience(
+    let mut token_manager = TokenManager::with_issuer_audience(
         &config.jwt_secret,
         &config.jwt_issuer,
         &config.jwt_audience,
     );
-    // Clone the token manager before it is consumed by `IdentityServiceImpl`
-    // so the same signing secret is available to the API key HTTP exchange endpoint.
-    let token_manager_for_api_keys = token_manager.clone();
     let principal_store = PrincipalStore::new();
-    // Clone before `principal_store` is moved into `IdentityServiceImpl` so
-    // the SCIM handlers can share the same store for principal provisioning.
-    let principal_store_for_scim = principal_store.clone();
 
-    // Build the optional mTLS manager when mTLS authentication is enabled.
-    let mtls_manager: Option<Arc<MtlsManager>> = if config.mtls_enabled {
-        // `mtls_ca_cert_path` is guaranteed `Some` by `Config::from_env` when
-        // `mtls_enabled` is `true`; the unwrap is therefore safe here.
-        let ca_cert_path = config.mtls_ca_cert_path.as_deref().unwrap();
-
-        let trusted_ca_pem = std::fs::read_to_string(ca_cert_path).map_err(|e| {
-            anyhow::anyhow!("failed to read mTLS CA certificate from '{ca_cert_path}': {e}")
-        })?;
-
-        let mtls_config = MtlsConfig {
-            trusted_ca_pem,
-            subject_mapping: SubjectMapping {
-                tenant_id_field: config.mtls_tenant_field.clone(),
-                principal_id_field: config.mtls_principal_field.clone(),
-                default_policies: config.mtls_default_policies.clone(),
-            },
-        };
-
-        let manager = MtlsManager::new(mtls_config)
-            .map_err(|e| anyhow::anyhow!("failed to initialise mTLS manager: {e}"))?;
-
-        info!("mTLS authentication is enabled");
-        Some(Arc::new(manager))
-    } else {
-        warn!("mTLS authentication is disabled (set VAULT_MTLS_ENABLED=true to enable)");
-        None
-    };
+    // mTLS login is refused (see grpc::MTLS_REFUSED); say so to anyone who set it up.
+    if std::env::var_os("VAULT_MTLS_ENABLED").is_some() {
+        warn!("VAULT_MTLS_ENABLED is ignored: gRPC mTLS login is no longer supported");
+    }
 
     // Build the optional OIDC manager from the JSON provider configuration.
     //
@@ -402,7 +316,7 @@ async fn main() -> Result<(), anyhow::Error> {
     // Cloned before either takes ownership.
     let revocation_pool = match std::env::var("DATABASE_URL") {
         Ok(url) if !url.is_empty() => {
-            let pool = sqlx::postgres::PgPoolOptions::new()
+            let pool = wslvault_storage::pool::options()
                 .max_connections(5)
                 .connect(&url)
                 .await
@@ -451,6 +365,11 @@ async fn main() -> Result<(), anyhow::Error> {
     }
 
     let signing_key_pool = revocation_pool.clone();
+    // So the legacy HS256 path refuses a deleted tenant too.
+    token_manager.tenant_pool = signing_key_pool.clone();
+    // Cloned before `IdentityServiceImpl` consumes it, so the API key exchange
+    // and the login methods sign with the same secret.
+    let token_manager_for_api_keys = token_manager.clone();
     // Cloned here because `revocation_pool` is moved into the gRPC service
     // below, and the invitation routes are built afterwards.
     let invitation_pool = revocation_pool.clone();
@@ -471,12 +390,10 @@ async fn main() -> Result<(), anyhow::Error> {
         token_manager,
         principal_store,
         oidc_manager,
-        mtls_manager,
         aws_iam_manager,
         azure_workload_manager,
         revocation_pool,
     );
-    let grpc_service = IdentityServiceServer::new(identity_svc);
 
     // Build the tenant store (database-backed when DATABASE_URL is set,
     // otherwise in-memory fallback).
@@ -494,7 +411,7 @@ async fn main() -> Result<(), anyhow::Error> {
     // ever issued and a second replica could not see the first replica's keys.
     let api_key_manager = match std::env::var("DATABASE_URL") {
         Ok(url) if !url.is_empty() => {
-            let api_key_pool = sqlx::postgres::PgPoolOptions::new()
+            let api_key_pool = wslvault_storage::pool::options()
                 .max_connections(5)
                 .connect(&url)
                 .await
@@ -556,6 +473,13 @@ async fn main() -> Result<(), anyhow::Error> {
     // operation would break silently.
     let admin_auth = api_keys::AdminAuth::from_env(token_manager_for_api_keys.clone())
         .with_signing_keys(signing_keys.clone());
+    wslvault_core::grpc_auth::warn_if_unconfigured("identity-service");
+    let grpc_service = IdentityServiceServer::with_interceptor(
+        identity_svc
+            .with_admin_auth(admin_auth.clone())
+            .with_signing_keys(signing_keys.clone()),
+        wslvault_core::grpc_auth::check,
+    );
 
     let api_key_state = api_keys::ApiKeyState {
         manager: api_key_manager,
@@ -566,33 +490,13 @@ async fn main() -> Result<(), anyhow::Error> {
         challenges: mfa::ChallengeStore::new(),
     };
 
-    // Construct the SCIM shared state.  When DATABASE_URL is set, use
-    // PostgreSQL for durable SCIM persistence; otherwise fall back to the
-    // in-memory store (suitable for tests and single-instance dev).
-    let scim_state = match std::env::var("DATABASE_URL") {
-        Ok(database_url) if !database_url.is_empty() => {
-            info!("SCIM: connecting to PostgreSQL for persistent storage");
-            let scim_pool = sqlx::postgres::PgPoolOptions::new()
-                .max_connections(5)
-                .connect(&database_url)
-                .await
-                .map_err(|e| anyhow::anyhow!("failed to connect to PostgreSQL for SCIM: {e}"))?;
-            let pg_store = scim::scim_store::PgScimStore::new(scim_pool);
-            scim::ScimState::with_store(std::sync::Arc::new(pg_store), principal_store_for_scim)
-        }
-        _ => {
-            warn!("SCIM: DATABASE_URL not set; using in-memory store (data lost on restart)");
-            scim::ScimState::new(principal_store_for_scim)
-        }
-    };
-
     // Build the quota management state.  Requires DATABASE_URL for the
     // PostgreSQL-backed tenant_quotas table; falls back to None (endpoints
     // return 503) when no database is configured.
     let quota_state = quota_handlers::QuotaState {
         pool: match std::env::var("DATABASE_URL") {
             Ok(url) if !url.is_empty() => {
-                let quota_pool = sqlx::postgres::PgPoolOptions::new()
+                let quota_pool = wslvault_storage::pool::options()
                     .max_connections(5)
                     .connect(&url)
                     .await
@@ -621,6 +525,7 @@ async fn main() -> Result<(), anyhow::Error> {
                     let state = auth_methods::ldap::LdapState {
                         manager,
                         token_manager: token_manager_for_auth_methods.clone(),
+                        signing_keys: signing_keys.clone(),
                     };
                     info!("LDAP authentication enabled");
                     Some(auth_methods::ldap::router(state))
@@ -645,13 +550,20 @@ async fn main() -> Result<(), anyhow::Error> {
         Ok(json) if !json.is_empty() => {
             match serde_json::from_str::<auth_methods::kubernetes::KubernetesConfig>(&json) {
                 Ok(k8s_config) => {
+                    let roles = k8s_config.roles.len();
                     match auth_methods::kubernetes::KubernetesManager::new(k8s_config) {
                         Ok(manager) => {
                             let state = auth_methods::kubernetes::KubernetesState {
                                 manager: std::sync::Arc::new(manager),
                                 token_manager: token_manager_for_auth_methods.clone(),
+                                signing_keys: signing_keys.clone(),
                             };
-                            info!("Kubernetes service-account authentication enabled");
+                            if roles == 0 {
+                                // Each skipped role was logged when it was loaded.
+                                error!("VAULT_K8S_CONFIG holds no valid role; every Kubernetes login is refused");
+                            } else {
+                                info!(roles, "Kubernetes service-account authentication enabled");
+                            }
                             Some(auth_methods::kubernetes::router(state))
                         }
                         Err(e) => {
@@ -693,6 +605,7 @@ async fn main() -> Result<(), anyhow::Error> {
                         let state = auth_methods::oauth_device::DeviceFlowState {
                             manager,
                             token_manager: token_manager_for_auth_methods.clone(),
+                            signing_keys: signing_keys.clone(),
                         };
                         info!("OAuth2 device-flow authentication enabled");
                         Some(auth_methods::oauth_device::router(state))
@@ -720,24 +633,43 @@ async fn main() -> Result<(), anyhow::Error> {
     };
 
     // Build the HTTP router: health probes + tenant CRUD + API key endpoints
-    // + SCIM 2.0 provisioning + quota management endpoints.
+    // + quota management endpoints.
     //
     // Swagger UI is served at /swagger-ui (OpenAPI JSON at
     // /api-docs/openapi.json) for interactive API exploration.
-    // SCIM endpoints are excluded from the OpenAPI doc — they follow RFC 7644
-    // and are documented separately.
     use utoipa::OpenApi as _;
     use utoipa_swagger_ui::SwaggerUi;
 
-    // Business routes trust tenant-identity headers, so they require
-    // gateway-origin authentication (shared X-Gateway-Auth secret). Health
+    // Business routes authenticate each caller themselves: `resolve_identity`
+    // (the signed token), or the credential a login route exchanges. The
+    // `GatewayAuth` layer added below does nothing while VAULT_GATEWAY_SECRET
+    // is unset, as it is in Helm, so it is not what protects them. Health
     // probes and the Swagger docs are intentionally left open.
     // Fold optional auth-method routers into the protected route set.
     // Each is `Option<Router>` — absent when the feature is not configured.
-    let mut protected_routes: Router = tenant_handlers::router(tenant_store, admin_auth.clone())
-        .merge(api_keys::router(api_key_state, admin_auth.clone()))
-        .merge(quota_handlers::router(quota_state))
-        .merge(scim::router().with_state(scim_state));
+    let mut protected_routes: Router =
+        tenant_handlers::router(tenant_store.clone(), admin_auth.clone())
+            .merge(tenant_handlers::erase_router(
+                tenant_store,
+                admin_auth.clone(),
+                audit_client::AuditClient::new(
+                    &std::env::var("AUDIT_SERVICE_ENDPOINT")
+                        .unwrap_or_else(|_| "http://audit-service:50056".into()),
+                )
+                .map_err(|e| anyhow::anyhow!("AUDIT_SERVICE_ENDPOINT: {e}"))?,
+            ))
+            .merge(api_keys::router(api_key_state, admin_auth.clone()))
+            // Quotas are platform administration. They relied on the gateway
+            // secret alone, which is unset in Helm, so they were open to anyone
+            // who could reach the service.
+            //
+            // SCIM is not served. It stored users and groups, but nothing that
+            // issues tokens read them, so an IdP's group assignments granted
+            // nothing while the endpoints answered as if they had. It stays off
+            // until group membership feeds API-key policies.
+            .merge(quota_handlers::router(quota_state).layer(
+                axum::middleware::from_fn_with_state(admin_auth.clone(), api_keys::require_admin),
+            ));
 
     // Tenant invitations. Needs a database: an invitation is a durable,
     // single-use record, and an in-memory one would be silently forgotten on

@@ -19,7 +19,7 @@ Thirteen Rust services behind an OpenResty gateway, backed by PostgreSQL.
 |---|---|
 | `crypto-service` | Root KEK custody and the seal, tenant KEKs, DEKs, envelope encryption |
 | `secret-engine` | KV v2 secret storage, versioning, rotation; native and Vault-compatible mounts |
-| `identity-service` | Authentication (OIDC, Kubernetes, AWS IAM, Azure, LDAP, mTLS, device flow, SCIM, API keys) and tokens |
+| `identity-service` | Authentication (OIDC, Kubernetes, AWS IAM, Azure, LDAP, device flow, SCIM, API keys) and tokens |
 | `policy-engine` | Tenant-scoped ACL evaluation |
 | `transit-engine` | Encryption as a service — encrypt/decrypt/rewrap without storing the plaintext |
 | `pki-engine` | Certificate authority: issue, sign, revoke, CRL |

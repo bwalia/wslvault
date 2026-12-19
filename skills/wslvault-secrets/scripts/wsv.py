@@ -953,7 +953,7 @@ def cmd_rollback(a) -> None:
                                 f"this run; someone changed it since. Skipped (use --force).")
                 continue
             if e["prior_version"] is None:
-                # Created by this run: soft-delete (recoverable), optionally destroy.
+                # Created by this run: soft-delete (kept, unreadable), optionally destroy.
                 st, b = http("POST", f"{run['secrets']}/v1/secret/delete/{q(e['path'])}", h,
                              {"versions": [e["new_version"]]})
                 ok = st in (200, 204)
@@ -963,12 +963,19 @@ def cmd_rollback(a) -> None:
                                  {"versions": [e["new_version"]]})
                     ok, how = st in (200, 204), "destroyed"
             else:
+                # CAS: only over the version just checked, so a write landing
+                # in between is not replaced.
+                body = {"target_version": e["prior_version"]}
+                if cur is not None:
+                    body["cas"] = cur
                 st, b = http("POST", f"{run['secrets']}/v1/secret/rollback/{q(e['path'])}", h,
-                             {"target_version": e["prior_version"]})
+                             body)
                 ok, how = st in (200, 201), f"rolled back to v{e['prior_version']} content"
-                if not ok and st in (403, 404, 405):
-                    # Rollback endpoint is power_admin only. Restore by re-writing
-                    # the prior version's content, inside this process.
+                if not ok and st in (403, 405, 501):
+                    # Older servers refuse every rollback (403), and one without
+                    # a database can't do it (501). Restore
+                    # by re-writing the prior version's content, inside this process.
+                    # Not on 404: the server refuses a deleted version on purpose.
                     st2, prior = http("GET", f"{run['secrets']}/v1/secret/data/{q(e['path'])}"
                                       f"?version={e['prior_version']}", h)
                     if st2 == 200:

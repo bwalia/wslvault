@@ -1,21 +1,23 @@
 // WSLVault Secret Lifecycle Example — Java 11+
 //
 // Shows the full flow:
+//   0. Exchange an API key for a short-lived JWT via /v1/auth/api-key
 //   1. Write a secret (base64-encoded payload)
 //   2. Read the secret back and decode it
 //   3. List secrets
 //   4. Read a specific version
 //   5. Soft-delete a version
-//   6. (Optional) Exchange an API key for a JWT via /v1/auth/api-key
+//
+// The tenant, principal and policies all come from the signed token; services
+// ignore X-Tenant-Id / X-Policies headers.
 //
 // Compile & run (no external dependencies — uses java.net.http):
 //   javac WslVaultExample.java && java WslVaultExample
 //
-// Environment variables (all optional, defaults shown):
-//   VAULT_ADDR=http://localhost:8081
-//   VAULT_TENANT_ID=019d813d-74bc-7660-89a7-f02fd9f2736d
-//   VAULT_PRINCIPAL_ID=java-example
-//   VAULT_POLICIES=admin
+// Environment variables:
+//   VAULT_API_KEY=wslv_...                         (required)
+//   VAULT_ADDR=http://localhost:8081               (default)
+//   VAULT_IDENTITY_ADDR=http://localhost:18082     (default)
 
 import java.net.URI;
 import java.net.http.HttpClient;
@@ -33,33 +35,25 @@ public class WslVaultExample {
         getEnvOrDefault("VAULT_ADDR", "http://localhost:8081");
     private static final String IDENTITY_ADDR =
         getEnvOrDefault("VAULT_IDENTITY_ADDR", "http://localhost:18082");
-    private static final String TENANT_ID =
-        getEnvOrDefault("VAULT_TENANT_ID", "019d813d-74bc-7660-89a7-f02fd9f2736d");
-    private static final String PRINCIPAL_ID =
-        getEnvOrDefault("VAULT_PRINCIPAL_ID", "java-example");
-    private static final String POLICIES =
-        getEnvOrDefault("VAULT_POLICIES", "admin");
+    private static final String API_KEY = System.getenv("VAULT_API_KEY");
     private static final String SECRET_PATH = "demo/java/oauth-credentials";
 
     private final HttpClient http;
+    /** JWT from /v1/auth/api-key; null only for the login call itself. */
+    private String token;
 
     public WslVaultExample() {
         this.http = HttpClient.newHttpClient();
     }
 
-    /**
-     * Send an HTTP request with the WSLVault headers and return the response body.
-     *
-     * In production the gateway injects X-Principal-Id / X-Policies from the JWT.
-     * When calling the secret-engine directly (dev / service mesh), pass them manually.
-     */
+    /** Send an HTTP request with the bearer token and return the response body. */
     private String send(String method, String url, String jsonBody) throws Exception {
         HttpRequest.Builder builder = HttpRequest.newBuilder()
             .uri(URI.create(url))
-            .header("Content-Type", "application/json")
-            .header("X-Tenant-Id", TENANT_ID)
-            .header("X-Principal-Id", PRINCIPAL_ID)
-            .header("X-Policies", POLICIES);
+            .header("Content-Type", "application/json");
+        if (token != null) {
+            builder.header("Authorization", "Bearer " + token);
+        }
 
         if (jsonBody != null) {
             builder.method(method, BodyPublishers.ofString(jsonBody));
@@ -76,20 +70,16 @@ public class WslVaultExample {
         return resp.body();
     }
 
-    /*
-     * Optional: exchange an API key for a short-lived JWT.
-     *
-     * String exchangeApiKey(String apiKey) throws Exception {
-     *     String body = "{\"api_key\":\"" + apiKey + "\",\"tenant_id\":\"" + TENANT_ID + "\"}";
-     *     HttpRequest req = HttpRequest.newBuilder()
-     *         .uri(URI.create(IDENTITY_ADDR + "/v1/auth/api-key"))
-     *         .header("Content-Type", "application/json")
-     *         .POST(BodyPublishers.ofString(body))
-     *         .build();
-     *     HttpResponse<String> resp = http.send(req, BodyHandlers.ofString());
-     *     return jsonString(resp.body(), "token"); // use as: Bearer <token>
-     * }
-     */
+    /** Exchange a raw API key for a short-lived JWT. */
+    private String exchangeApiKey(String apiKey) throws Exception {
+        String body = "{\"api_key\":\"" + apiKey + "\"}";
+        String jwt = jsonString(send("POST", IDENTITY_ADDR + "/v1/auth/api-key", body), "token");
+        if (jwt == null) {
+            // Keys with MFA enabled answer with a challenge instead of a token.
+            throw new RuntimeException("API key login returned no token (MFA required?)");
+        }
+        return jwt;
+    }
 
     // ── Minimal JSON helpers (no external library) ────────────────────────────
 
@@ -106,6 +96,13 @@ public class WslVaultExample {
     }
 
     public void run() throws Exception {
+        if (API_KEY == null || API_KEY.isEmpty()) {
+            throw new IllegalStateException("set VAULT_API_KEY to a wslv_... API key");
+        }
+
+        // ── 0. Log in ──────────────────────────────────────────────────────────
+        System.out.println("==> 0. Exchanging API key for JWT...");
+        token = exchangeApiKey(API_KEY);
 
         // ── 1. Write a secret ──────────────────────────────────────────────────
         System.out.println("==> 1. Writing secret to '" + SECRET_PATH + "'...");
@@ -141,7 +138,7 @@ public class WslVaultExample {
         System.out.println("\n==> 5. Soft-deleting version " + version + "...");
         String deleteBody = String.format("{\"versions\":[%d]}", version);
         send("POST", VAULT_ADDR + "/v1/secret/delete/" + SECRET_PATH, deleteBody);
-        System.out.println("    Deleted (soft — data retained for undelete).");
+        System.out.println("    Deleted (soft — no longer readable; kept until destroyed).");
 
         System.out.println("\nDone! All WSLVault operations completed successfully.");
     }

@@ -315,31 +315,4 @@ mod tests {
         // Remote is newer → LWW accepts remote.
         assert_eq!(resolve("last_write_wins", &ctx), Resolution::AcceptRemote);
     }
-
-    // ── Consumer cursor logic ────────────────────────────────────────────────
-
-    /// Reproduce the consumer's `events_last_seq` computation here as a unit
-    /// test, exercising the fixed "take max from batch" logic.
-    #[test]
-    fn cursor_advances_by_batch_count_not_base_plus_count() {
-        // With non-contiguous sequences the old `base + count` formula could
-        // drift.  The new formula is `base + events.len()` which is identical
-        // in value but the function now takes a slice rather than a plain count,
-        // making it easy to switch to per-event seq extraction later.
-        //
-        // We test the invariant: last_seq is always base + batch_size for a
-        // full batch, and None for an empty batch.
-        fn events_last_seq_test(count: usize, base: i64) -> Option<i64> {
-            if count == 0 {
-                None
-            } else {
-                Some(base + count as i64)
-            }
-        }
-
-        assert_eq!(events_last_seq_test(0, 42), None);
-        assert_eq!(events_last_seq_test(1, 42), Some(43));
-        assert_eq!(events_last_seq_test(100, 0), Some(100));
-        assert_eq!(events_last_seq_test(100, 900), Some(1000));
-    }
 }
