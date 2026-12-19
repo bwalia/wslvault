@@ -14,14 +14,14 @@ The live app config is the `wslvault` entry in `bwalia/ring-promoter`
 restarts Ring Promoter. [`wslvault.yaml`](wslvault.yaml) is our copy: change
 both together.
 
-The marketing site at **https://www.wslvault.org/** is a separate RP app
-(`wslvault-www`) that uses the **github** deployer to dispatch
-`.github/workflows/pages.yml`.
+The website (`www/`) is a separate RP app, `wslvault-www`. It uses the
+**github** deployer to dispatch `.github/workflows/www-deploy.yml`, which
+deploys a Next.js server image to k3s1 in four rings (below).
 
 | File | What it is |
 |------|------------|
 | [`wslvault.yaml`](wslvault.yaml) | HA vault app (`deployer: k8sjob`) |
-| [`wslvault-www.yaml`](wslvault-www.yaml) | Marketing site app (`deployer: github`) |
+| [`wslvault-www.yaml`](wslvault-www.yaml) | Website app (`deployer: github`) |
 | [`rbac.yaml`](rbac.yaml) | RoleBindings for `ring-deploy-job` in every namespace a ring deploys |
 
 ## One-time bootstrap on k3s1
@@ -34,9 +34,9 @@ kubectl apply -f deploy/ring-promoter/rbac.yaml
 Change the `wslvault` entry in `bwalia/ring-promoter` `deploy/k8s/configmap.yaml`
 through a PR there: its deploy workflow applies the ConfigMap and rolls the pod.
 A ConfigMap edited on the cluster alone is overwritten by that repo's next
-deploy. **Do not** append `wslvault-www` until `RP_GITHUB_TOKEN` is
-on the Secret — RP validates github-deployer apps at startup and CrashLoops
-if that env is empty.
+deploy. The same goes for the `wslvault-www` entry, which
+[`wslvault-www.yaml`](wslvault-www.yaml) mirrors (added in
+bwalia/ring-promoter#263).
 
 CI seeds the `int` ring only while the repo variable `CI_SEED_RING_PROMOTER`
 is `true`. Set it only once Ring Promoter runs the config in
@@ -45,11 +45,13 @@ deploys wherever that layout points it. After switching the config, seed
 `int` once by hand (below), so every ring's card reflects a deploy made under
 the new layout.
 
-### GitHub token for www (required before registering `wslvault-www`)
+### GitHub token for www
 
-`wslvault-www` uses the github deployer. The control-plane Secret must carry
-a token that can `workflow_dispatch` on this repo **before** the app is in
-the ConfigMap:
+`wslvault-www` uses the github deployer, through `RP_GITHUB_TOKEN` on the
+control-plane Secret, which RP's other github-deployer apps share. RP refuses
+to start if a github-deployer app is configured and that variable is empty,
+so keep it set. It must be able to `workflow_dispatch` on this repo; if it
+can't, only this app's deploys fail. To replace it:
 
 ```sh
 # Fine-grained PAT or GitHub App token: actions:write, contents:read on bwalia/wslvault
@@ -85,29 +87,32 @@ kubectl rollout restart deploy/ring-promoter -n workstation-ring-promoter
 | `acc` | `wslvault-acc` | `environments/acc.values.yaml` | `https://acc-vault.workstation.co.uk/api/version` | no: `prod` needs the production password |
 | `prod` | `wslvault`, then `wslvault-b` | `regions/region-a.values.yaml`, `regions/region-b.values.yaml` | `https://vault-ha.workstation.co.uk/api/version` (region-b, upgraded last) | – |
 
-## Marketing site (`wslvault-www`)
+## Website (`wslvault-www`)
 
-**Every push to `main`** also runs `.github/workflows/pages.yml` directly, so
-https://www.wslvault.org/ stays current without waiting on Ring Promoter. The
-footer shows the published version tag (exact git tag, else `git describe`,
-else short SHA).
+1. A push to `main` that changes `www/`, `CHANGELOG.md`, the chart
+   (`deploy/helm/wslvault-www`) or the workflow runs
+   `.github/workflows/www-deploy.yml`. It builds
+   `docker.io/bwalia/wslvault-www:<sha12>` and seeds that tag into `int`. The
+   push deploys nothing by itself.
+2. Each seed or promotion dispatches the same workflow with
+   `TARGET_ENV=<ring>` and `IMAGE_TAG=<sha12>`. It runs on the in-cluster ARC
+   runner set (`arc-r-wslvault`, label `k3s-linux`) and `helm upgrade`s
+   `deploy/helm/wslvault-www` with the ring's values file.
+3. Health is `GET /api/health` on the ring's host, requiring the JSON
+   `version` field to equal the tag.
 
-Ring Promoter path (optional / tracked in the RP UI):
+| Ring | Namespace | Host | Auto-promote |
+|------|-----------|------|--------------|
+| `int` | `wslvault-www-int` | `int-www.wslvault.org` | yes, to `test` |
+| `test` | `wslvault-www-test` | `test-www.wslvault.org` | yes, to `acc` |
+| `acc` | `wslvault-www-acc` | `acc-www.wslvault.org` | no: `prod` needs the production password |
+| `prod` | `wslvault-www` | `www.wslvault.org` | – |
 
-1. Seed/promote dispatches `.github/workflows/pages.yml` with
-   `DEPLOY_BRANCH=<version>` and `ENV=www`.
-2. The workflow builds `www/`, writes `public/version.json` with that version,
-   and publishes to GitHub Pages.
-3. Health is `GET https://www.wslvault.org/version.json` with
-   `health_version_field: version`.
-
-| Ring | `target_env` | Health | Auto-promote |
-|------|--------------|--------|--------------|
-| `int` | `www` | `/version.json` | yes |
-| `test` | `www` | `/version.json` | no |
-
-There is a single live hostname; both rings deploy it. `int` auto-promotes to
-`test` (the next consecutive ring — RP cannot skip to `prod`).
+www.wslvault.org still serves GitHub Pages (`pages.yml`, now disabled) until
+the production cutover, so the `prod` card stays unhealthy until then. Don't
+promote to `prod` before it. The one-time cluster setup (RBAC, the deployer
+kubeconfig, the runner set, the per-namespace Secrets) is in
+[`www/README.md`](../../www/README.md#deploy-k3s1-ring-promoter).
 
 ## CI
 
@@ -123,20 +128,21 @@ POST https://rp.workstation.co.uk/api/apps/wslvault/seed?async=1
 
 ### www/ changes
 
-`.github/workflows/seed-www-ring-promoter.yml` seeds `wslvault-www` int with
-the commit SHA (or a dispatch input):
+The `seed-ring-promoter` job of `.github/workflows/www-deploy.yml` seeds `wslvault-www` int
+with the image tag it built:
 
 ```http
-POST https://rp.workstation.co.uk/api/apps/wslvault-www/seed?async=1
-{"ring":"int","version":"<sha>"}
+POST https://rp.workstation.co.uk/api/apps/wslvault-www/seed?async=true
+{"ring":"int","version":"<sha12>"}
 ```
 
 Repo secrets required:
 
 | Secret | Purpose |
 |--------|---------|
-| `RP_API_TOKEN` | Bearer token for `rp.workstation.co.uk` |
-| `RP_URL` | Optional override; defaults to `https://rp.workstation.co.uk` |
+| `RP_API_TOKEN` | Bearer token for `rp.workstation.co.uk`, used by both seeds |
+| `RP_URL` | Optional override for the vault seed only; defaults to `https://rp.workstation.co.uk`. The www seed always uses that address. |
+| `KUBE_CONFIG_DATA_K3S` | www only: kubeconfig for the `wslvault-www/deployer` ServiceAccount, used by the deploy job |
 
 Cluster secret (www only): `RP_GITHUB_TOKEN` on `workstation-ring-promoter/ring-promoter`.
 
@@ -150,7 +156,7 @@ curl --fail -sS -X POST 'https://rp.workstation.co.uk/api/apps/wslvault/seed?asy
   -d '{"ring":"int","version":"v1.0.N"}'
 curl --fail -sS -X POST 'https://rp.workstation.co.uk/api/apps/wslvault-www/seed?async=1' \
   -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
-  -d '{"ring":"int","version":"main"}'
+  -d '{"ring":"int","version":"<sha12>"}'   # a tag www-deploy.yml pushed
 ```
 
 Track: <https://rp.workstation.co.uk/?app=wslvault> ·
