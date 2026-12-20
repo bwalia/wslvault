@@ -108,9 +108,10 @@ kubectl rollout restart deploy/ring-promoter -n workstation-ring-promoter
 | `acc` | `wslvault-www-acc` | `acc-www.wslvault.org` | no: `prod` needs the production password |
 | `prod` | `wslvault-www` | `www.wslvault.org` | – |
 
-www.wslvault.org still serves GitHub Pages (`pages.yml`, now disabled) until
-the production cutover, so the `prod` card stays unhealthy until then. Don't
-promote to `prod` before it. The one-time cluster setup (RBAC, the deployer
+`prod` serves www.wslvault.org through the London edge nodes (vps005, then
+cloud003). Its deploy smoke-tests each node directly, with
+`Host: prod-edge.wslvault.org`, and Ring Promoter's health check reads
+`https://www.wslvault.org/api/health`. The one-time cluster setup (RBAC, the deployer
 kubeconfig, the runner set, the per-namespace Secrets) is in
 [`www/README.md`](../../www/README.md#deploy-k3s1-ring-promoter).
 

@@ -24,12 +24,12 @@ cf() {
   printf '%s' "$out"
 }
 
-# The zone is the longest parent of the name that Cloudflare holds
-# (workstation.co.uk, not co.uk).
+# The zone is the name itself (an apex such as wslvault.org), or else its
+# longest parent that Cloudflare holds (workstation.co.uk, not co.uk).
 zone='' z=$name
 while [ -z "$zone" ] && [[ $z == *.* ]]; do
-  z=${z#*.}
   zone=$(cf "$api/zones?name=$z" | jq -r '.result[0].id // empty')
+  [ -n "$zone" ] || z=${z#*.}
 done
 [ -n "$zone" ] || { echo "no Cloudflare zone holds $name" >&2; exit 1; }
 
