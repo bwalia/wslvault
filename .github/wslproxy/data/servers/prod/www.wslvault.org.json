@@ -9,6 +9,11 @@
   "rules": [
     "wslvault-www-prod-edge"
   ],
+  "proxy_timeouts": {
+    "connect_timeout": "3",
+    "send_timeout": "10",
+    "read_timeout": "10"
+  },
   "listens": [
     {
       "listen": "80"
