@@ -1,0 +1,45 @@
+{
+  "id": "wslvault-www-prod-edge",
+  "name": "wslvault-www-prod-edge",
+  "profile_id": "prod",
+  "priority": 1,
+  "version": 1,
+  "rules_tags": [
+    "wslvault-www",
+    "prod",
+    "edge"
+  ],
+  "match": {
+    "rules": {
+      "path": "/",
+      "path_key": "starts_with",
+      "jwt_token_validation": "equals"
+    },
+    "response": {
+      "code": 305,
+      "allow": false,
+      "auto_redirect_https": false,
+      "is_consul": false,
+      "strip_path": false,
+      "redirect_uri": "${ORIGIN_VPS005}",
+      "routing": {
+        "mode": "failover"
+      },
+      "backends": [
+        {
+          "address": "${ORIGIN_VPS005}",
+          "weight": 100,
+          "label": "vps005 (first choice): traefik-edge :80 (hostNetwork) -> wslvault-www pods on vps005 only (internalTrafficPolicy Local); Host prod-edge.wslvault.org"
+        },
+        {
+          "address": "${ORIGIN_CLOUD003}",
+          "weight": 100,
+          "label": "cloud003 (standby): traefik-edge :80 -> wslvault-www pods on cloud003 only; used when vps005 fails"
+        }
+      ]
+    }
+  },
+  "servers": [
+    "host:www.wslvault.org"
+  ]
+}

@@ -23,8 +23,9 @@ name: Edge (DNS and WSL Proxy)
 # failure there is a warning, so a standby outage does not block a deploy.
 #
 # Origins stay out of this public repository. A rule names the node it goes to,
-# as ${ORIGIN_VPS003}, and the import fills it from the WSLPROXY_ORIGIN_VPS003
-# secret.
+# as ${ORIGIN_<NODE>}, and the import fills it from the WSLPROXY_ORIGIN_<NODE>
+# secret (host:port): VPS003 (the non-prod rings), VPS005 and CLOUD003 (the
+# London edge nodes behind www.wslvault.org).
 
 on:
   push:
@@ -39,6 +40,8 @@ on:
       WSLPROXY_ADMIN_EMAIL: {required: true}
       WSLPROXY_ADMIN_PASSWORD: {required: true}
       WSLPROXY_ORIGIN_VPS003: {required: true}
+      WSLPROXY_ORIGIN_VPS005: {required: true}
+      WSLPROXY_ORIGIN_CLOUD003: {required: true}
   workflow_dispatch:
     inputs:
       dry_run:
@@ -97,16 +100,22 @@ jobs:
           EMAIL: ${{ secrets.WSLPROXY_ADMIN_EMAIL }}
           PW: ${{ secrets.WSLPROXY_ADMIN_PASSWORD }}
           ORIGIN_VPS003: ${{ secrets.WSLPROXY_ORIGIN_VPS003 }}
+          ORIGIN_VPS005: ${{ secrets.WSLPROXY_ORIGIN_VPS005 }}
+          ORIGIN_CLOUD003: ${{ secrets.WSLPROXY_ORIGIN_CLOUD003 }}
         run: |
           set -euo pipefail
           if [ "$DRY_RUN" != true ] && [ "$GITHUB_REF" != refs/heads/main ]; then
             echo "::error::only main may change the edges; use a dry run on $GITHUB_REF"; exit 1
           fi
-          for v in EMAIL PW ORIGIN_VPS003; do
+          for v in EMAIL PW ORIGIN_VPS003 ORIGIN_VPS005 ORIGIN_CLOUD003; do
             [ -n "${!v}" ] || { echo "::error::the secret behind $v is not set"; exit 1; }
           done
           fill() {
-            jq -s 'walk(if type == "string" then gsub("\\$\\{ORIGIN_VPS003\\}"; env.ORIGIN_VPS003) else . end)' "$@"
+            jq -s 'walk(if type == "string" then
+                gsub("\\$\\{ORIGIN_VPS003\\}"; env.ORIGIN_VPS003)
+                | gsub("\\$\\{ORIGIN_VPS005\\}"; env.ORIGIN_VPS005)
+                | gsub("\\$\\{ORIGIN_CLOUD003\\}"; env.ORIGIN_CLOUD003)
+              else . end)' "$@"
           }
           rules=$(fill "$DATA"/rules/prod/*.json)
           # config_status=true makes the edge write the vhost and serve it.

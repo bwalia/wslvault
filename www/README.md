@@ -39,12 +39,16 @@ covering multi-tenancy, KV secrets, transit, MFA, regions, audit, and the
 
 ## Domain
 
-Target setup (same as daybook.co.uk): `www.wslvault.org` is a Cloudflare CNAME
-(DNS only) to the wslproxy edge (`edge.pop0.uk`), which terminates TLS and sends
-it to the prod pods as `prod-edge.wslvault.org`; the edge redirects the apex
-`wslvault.org` to `www`. Until DNS is switched, both still point at GitHub Pages
-(the old static site, no blog). `www/CNAME` is only used by the manual
-`pages.yml`.
+Same setup as daybook.co.uk: `www.wslvault.org` is a Cloudflare CNAME (DNS
+only) to the wslproxy edge (`edge.pop0.uk`), which terminates TLS and sends it
+to the prod pods as `prod-edge.wslvault.org`: vps005 first, cloud003 if vps005
+fails (rule `wslvault-www-prod-edge`). The apex `wslvault.org` is a CNAME to
+the same edge, which redirects it to `www` with a 301, keeping the path (rule
+`wslvault-www-apex-redirect`). Both are declared in
+`.github/wslproxy/data/servers/prod/`, like the non-prod hosts below, and the
+rules name their nodes as `${ORIGIN_VPS005}` and `${ORIGIN_CLOUD003}` (repo
+secrets `WSLPROXY_ORIGIN_VPS005` and `WSLPROXY_ORIGIN_CLOUD003`, `host:port`).
+`www/CNAME` is only used by the manual `pages.yml`.
 
 ## Blog and contact form
 
@@ -91,10 +95,11 @@ and ACC: a vhost in `.github/wslproxy/data/servers/prod/` and a rule in
 traefik-edge (`${ORIGIN_VPS003}`). `.github/workflows/edge.yml` creates their
 Cloudflare CNAMEs (to `edge.pop0.uk`) and edge vhosts on the next merge to
 `main` that changes those files, and before every Ring Promoter seed, so its
-`CLOUDFLARE_API_TOKEN` must be able to edit the `wslvault.org` zone. Moving
-`www.wslvault.org` itself (and `prod-edge.wslvault.org`, and the apex redirect)
-is a separate change, once the prod ring is verified on the cluster: until
-then it stays on GitHub Pages.
+`CLOUDFLARE_API_TOKEN` must be able to edit the `wslvault.org` zone. The same
+workflow manages `www.wslvault.org` and the apex (see Domain). `edge-dns.sh`
+never deletes a record, so a name that holds other records (the apex's old
+GitHub Pages A records) has to be cleared by hand before it can take its
+CNAME.
 
 Copy `.env.example` to `.env.local` (dev) or set the same variables on the server:
 

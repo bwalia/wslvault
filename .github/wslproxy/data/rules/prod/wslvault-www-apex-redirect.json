@@ -1,0 +1,27 @@
+{
+  "id": "wslvault-www-apex-redirect",
+  "name": "wslvault-www-apex-redirect",
+  "profile_id": "prod",
+  "priority": 1,
+  "version": 1,
+  "rules_tags": [
+    "wslvault-www",
+    "prod",
+    "redirect"
+  ],
+  "match": {
+    "rules": {
+      "path": "/",
+      "path_key": "starts_with",
+      "jwt_token_validation": "equals"
+    },
+    "response": {
+      "code": 301,
+      "redirect_uri": "https://www.wslvault.org",
+      "redirect_preserve_uri": true
+    }
+  },
+  "servers": [
+    "host:wslvault.org"
+  ]
+}

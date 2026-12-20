@@ -522,6 +522,8 @@ jobs:
       WSLPROXY_ADMIN_EMAIL: ${{ secrets.WSLPROXY_ADMIN_EMAIL }}
       WSLPROXY_ADMIN_PASSWORD: ${{ secrets.WSLPROXY_ADMIN_PASSWORD }}
       WSLPROXY_ORIGIN_VPS003: ${{ secrets.WSLPROXY_ORIGIN_VPS003 }}
+      WSLPROXY_ORIGIN_VPS005: ${{ secrets.WSLPROXY_ORIGIN_VPS005 }}
+      WSLPROXY_ORIGIN_CLOUD003: ${{ secrets.WSLPROXY_ORIGIN_CLOUD003 }}
 
   # ─── seed Ring Promoter with the tagged version ────────────────────
   # Same pattern as jobshout: CI builds + tags, then seeds the int ring on
