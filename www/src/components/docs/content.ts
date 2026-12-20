@@ -6,7 +6,8 @@ import { DOCS_PAGES } from "./nav";
 
 // Build-time reads; `next build` runs in www/.
 const DOCS_DIR = path.join(process.cwd(), "content", "docs");
-// pages.yml checks out the whole repository, so the root CHANGELOG.md sits beside www/.
+// The root CHANGELOG.md sits beside www/: in a checkout, and in the image, whose
+// Dockerfile copies it to ../CHANGELOG.md.
 const CHANGELOG = path.join(process.cwd(), "..", "CHANGELOG.md");
 
 /** Valid /docs/<slug> link targets (the docs home is /docs). */

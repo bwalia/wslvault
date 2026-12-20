@@ -48,7 +48,8 @@ the same edge, which redirects it to `www` with a 301, keeping the path (rule
 `.github/wslproxy/data/servers/prod/`, like the non-prod hosts below, and the
 rules name their nodes as `${ORIGIN_VPS005}` and `${ORIGIN_CLOUD003}` (repo
 secrets `WSLPROXY_ORIGIN_VPS005` and `WSLPROXY_ORIGIN_CLOUD003`, `host:port`).
-`www/CNAME` is only used by the manual `pages.yml`.
+The site is no longer published to GitHub Pages: the repo's Pages site was
+unpublished on 20 December 2026, and its workflow and `CNAME` file removed.
 
 ## Blog and contact form
 
@@ -58,9 +59,9 @@ Both are scoped to one OpsAPI namespace (workspace), `wslvault`.
 ### Running it
 
 These routes need a server: `npm run build && npm start`, or the `Dockerfile`
-(standalone output). `npm run build:static` (GitHub Pages) **fails** while they
-exist, because a static export cannot hold route handlers or ISR, so the site
-runs as a Node server on k3s1 (next section) and `pages.yml` is manual only.
+(standalone output). `npm run build:static` (the old static export) **fails**
+while they exist, because a static export cannot hold route handlers or ISR, so
+the site runs as a Node server on k3s1 (next section).
 
 ### Deploy (k3s1, Ring Promoter)
 
