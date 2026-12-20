@@ -42,7 +42,7 @@ covering multi-tenancy, KV secrets, transit, MFA, regions, audit, and the
 Same setup as daybook.co.uk: `www.wslvault.org` is a Cloudflare CNAME (DNS
 only) to the wslproxy edge (`edge.pop0.uk`), which terminates TLS and sends it
 to the prod pods as `prod-edge.wslvault.org`: vps005 first, cloud003 if vps005
-fails (rule `wslvault-www-prod-edge`). The vhost's `proxy_timeouts` (connect 3 s, send and read 10 s, as daybook's) bound how long the edge waits for vps005 before retrying a request on cloud003: without them it waits up to 600 s, and a vps005 with no pod of its own accepts the connection and never answers. Three failed attempts in a row mark vps005 down for 30 s. The apex `wslvault.org` is a CNAME to
+fails (rule `wslvault-www-prod-edge`). The vhost's `proxy_timeouts` (connect 3 s, send and read 10 s, as daybook's) bound how long the edge waits for vps005 before retrying a request on cloud003: without them it waits up to 600 s, and a vps005 with no pod of its own accepts the connection and never answers. Three failed attempts in a row mark vps005 down for 30 s. The edge also probes `/api/health` on each backend every 10 s (3 s timeout, `routing.health_check_path`), with Host `prod-edge.wslvault.org` (each backend's `host_header`: without it the probe reaches traefik by IP, gets 404 and counts that as healthy), so it can mark vps005 down before a visitor's request is spent on it. The apex `wslvault.org` is a CNAME to
 the same edge, which redirects it to `www` with a 301, keeping the path (rule
 `wslvault-www-apex-redirect`). Both are declared in
 `.github/wslproxy/data/servers/prod/`, like the non-prod hosts below, and the
