@@ -97,9 +97,8 @@ Cloudflare CNAMEs (to `edge.pop0.uk`) and edge vhosts on the next merge to
 `main` that changes those files, and before every Ring Promoter seed, so its
 `CLOUDFLARE_API_TOKEN` must be able to edit the `wslvault.org` zone. The same
 workflow manages `www.wslvault.org` and the apex (see Domain). `edge-dns.sh`
-never deletes a record, so a name that holds other records (the apex's old
-GitHub Pages A records) has to be cleared by hand before it can take its
-CNAME.
+never deletes a record: a name that holds a record other than a CNAME has to
+be cleared by hand before it can take its CNAME.
 
 Copy `.env.example` to `.env.local` (dev) or set the same variables on the server:
 
