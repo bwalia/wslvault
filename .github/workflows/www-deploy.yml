@@ -185,7 +185,10 @@ jobs:
           if [ "$RING" = prod ]; then
             TARGETS="http://77.68.21.34 http://77.68.126.63"; HOST=prod-edge.wslvault.org
           else
-            TARGETS="http://$RELEASE.$NS.svc.cluster.local"; HOST="$RELEASE.$NS.svc.cluster.local"
+            # The public host, through the edge, as Ring Promoter's health check
+            # sees it. Not the in-cluster Service: these rings run on vps003, whose
+            # pod network the runners on the LAN nodes can't reach.
+            HOST="$RING-www.wslvault.org"; TARGETS="https://$HOST"
           fi
           for B in $TARGETS; do
           echo "== $B (Host: $HOST)"
