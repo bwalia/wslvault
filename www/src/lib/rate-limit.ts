@@ -28,11 +28,17 @@ export function rateLimit(key: string, limit: number, windowMs: number): { ok: b
 }
 
 /**
- * The client's IP as the reverse proxy in front of this server reports it.
- * Trust it only as far as that proxy overwrites X-Forwarded-For / X-Real-IP.
+ * The client's IP, for the rate limit. Every ring is reached through the edge
+ * proxy, which sets X-Real-IP to the address that connected to it, and then
+ * traefik-edge, which keeps X-Real-IP only from the edge's own IPs
+ * (forwardedHeaders.trustedIPs) and otherwise overwrites it with the caller's
+ * address. So X-Real-IP is not the client's to choose. Never the left of
+ * X-Forwarded-For: the client writes that. The fallback, the right-most
+ * X-Forwarded-For entry, is the one the nearest proxy added.
  */
 export function clientIp(headers: Headers): string {
-  const xff = headers.get("x-forwarded-for");
-  if (xff) return xff.split(",")[0].trim() || "unknown";
-  return headers.get("x-real-ip")?.trim() || "unknown";
+  const real = headers.get("x-real-ip")?.trim();
+  if (real) return real;
+  const xff = (headers.get("x-forwarded-for") ?? "").split(",").map((s) => s.trim()).filter(Boolean);
+  return xff.at(-1) ?? "unknown";
 }

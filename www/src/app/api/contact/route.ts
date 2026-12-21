@@ -6,8 +6,8 @@ import { OpsapiConfigError } from "@/lib/opsapi/config";
 import { clientIp, rateLimit } from "@/lib/rate-limit";
 
 /**
- * POST /api/contact: the contact form's server side. Validates, checks the
- * honeypot and a per-IP rate limit, then saves the lead in OpsAPI under the
+ * POST /api/contact: the contact form's server side. Checks the honeypot,
+ * validates, applies a per-IP rate limit, then saves the lead in OpsAPI under the
  * configured namespace (lib/opsapi/client.ts). The browser never talks to
  * OpsAPI, and never sees an OpsAPI error.
  */
@@ -50,6 +50,11 @@ export async function POST(req: Request) {
   // if it worked, store nothing.
   if (typeof body.website === "string" && body.website.trim() !== "") return ok();
 
+  const fields = normaliseContact(body);
+  const errors = validateContact(fields);
+  if (Object.keys(errors).length) return fail(422, "Please check the highlighted fields.", { fields: errors });
+
+  // Counted only once the message is valid, so fixing a typo doesn't use up a try.
   const limit = rateLimit(`contact:${clientIp(req.headers)}`, RATE_LIMIT, RATE_WINDOW_MS);
   if (!limit.ok) {
     return NextResponse.json(
@@ -57,10 +62,6 @@ export async function POST(req: Request) {
       { status: 429, headers: { "Retry-After": String(limit.retryAfter) } },
     );
   }
-
-  const fields = normaliseContact(body);
-  const errors = validateContact(fields);
-  if (Object.keys(errors).length) return fail(422, "Please check the highlighted fields.", { fields: errors });
 
   const utm: Record<string, string> = {};
   for (const k of UTM_KEYS) {

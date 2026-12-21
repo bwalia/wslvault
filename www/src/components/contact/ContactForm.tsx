@@ -154,7 +154,7 @@ export function ContactForm({ defaultSubject = "" }: { defaultSubject?: string }
           {sending ? <span className="spinner" aria-hidden="true" /> : null}
           {sending ? "Sending…" : "Send message"}
         </button>
-        <p className="form-note"><span aria-hidden="true">*</span> Required</p>
+        <p className="form-note"><span aria-hidden="true">*</span> Required. We use your details only to reply to your message.</p>
       </div>
     </form>
   );

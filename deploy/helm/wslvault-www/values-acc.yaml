@@ -5,8 +5,10 @@ replicaCount: 1
 environment: acc
 ingress:
   hosts: [acc-www.wslvault.org]
+# The int OpsAPI, like the int ring: the prod one would put test leads in the real CRM
+# (and notify the team), and test-/acc-opsapi have no wslvault workspace.
 opsapi:
-  url: https://opsapi.workstation.co.uk
+  url: https://int-opsapi.workstation.co.uk
 # On the edge node vps003, like WSLVault's own INT, TEST and ACC: the edge proxy sends this
 # ring's host to vps003's traefik-edge (${ORIGIN_VPS003} in .github/wslproxy/data/rules/prod/),
 # and the whole ring lives on that node.
