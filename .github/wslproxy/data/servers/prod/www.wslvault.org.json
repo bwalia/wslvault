@@ -14,6 +14,7 @@
     "send_timeout": "10",
     "read_timeout": "10"
   },
+  "retry_non_idempotent": false,
   "listens": [
     {
       "listen": "80"
