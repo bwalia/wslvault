@@ -8,31 +8,6 @@ use uuid::Uuid;
 
 use wslvault_core::VaultError;
 
-/// Copy `from`'s live passkeys to `to`, the key that replaces it.
-///
-/// Each keeps its credential id, user handle, label and counter, so the same
-/// authenticator signs in to the new key. The copies are announced with it,
-/// by the same trigger as a new passkey. Returns how many were copied.
-pub async fn carry(conn: &mut PgConnection, from: Uuid, to: Uuid) -> Result<u64, VaultError> {
-    let copied = sqlx::query(
-        "INSERT INTO shared.webauthn_credentials
-             (api_key_id, tenant_id, cred_id, user_handle, passkey, label, backup_eligible,
-              created_at, updated_at, last_used_at)
-         SELECT $2, tenant_id, cred_id, user_handle, passkey, label, backup_eligible,
-                created_at, updated_at, last_used_at
-           FROM shared.webauthn_credentials
-          WHERE api_key_id = $1 AND revoked_at IS NULL",
-    )
-    .bind(from)
-    .bind(to)
-    .execute(&mut *conn)
-    .await
-    .map_err(|e| VaultError::Database {
-        reason: format!("could not carry the passkeys: {e}"),
-    })?;
-    Ok(copied.rows_affected())
-}
-
 /// A live passkey of a key, as stored.
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct StoredPasskey {
@@ -92,8 +67,9 @@ pub async fn user_handle(
 /// now on, as confirming an authenticator does.
 ///
 /// The update comes first: it locks the key's row, so a rotation (which
-/// revokes that row and copies the key's passkeys) either finishes first, and
-/// this finds the key revoked, or waits for this and copies the new one.
+/// revokes that row) either finishes first, and this finds the key revoked,
+/// or waits for this. A credential id any key holds or held, in any tenant,
+/// is refused (WebAuthn §7.1): an authenticator of one's own can name any id.
 pub async fn add(conn: &mut PgConnection, p: &StoredPasskey) -> Result<(), VaultError> {
     let live = sqlx::query(
         "UPDATE shared.api_keys SET mfa_required = true
@@ -108,6 +84,17 @@ pub async fn add(conn: &mut PgConnection, p: &StoredPasskey) -> Result<(), Vault
         return Err(VaultError::ValidationError {
             field: "api_key".into(),
             reason: "the key has been revoked".into(),
+        });
+    }
+    let taken: bool = sqlx::query_scalar("SELECT shared.webauthn_credential_taken($1)")
+        .bind(&p.cred_id)
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(|e| db_err("check the credential id", e))?;
+    if taken {
+        return Err(VaultError::ValidationError {
+            field: "passkey".into(),
+            reason: "this passkey is already registered".into(),
         });
     }
     sqlx::query(
@@ -127,16 +114,16 @@ pub async fn add(conn: &mut PgConnection, p: &StoredPasskey) -> Result<(), Vault
     .map_err(|e| match e {
         sqlx::Error::Database(d) if d.is_unique_violation() => VaultError::ValidationError {
             field: "passkey".into(),
-            reason: "this passkey is already registered to the key".into(),
+            reason: "this passkey is already registered".into(),
         },
         other => db_err("store the passkey", other),
     })?;
     Ok(())
 }
 
-/// Rename a live passkey. Stamped after its previous label, so the rename
-/// wins in every region even where a peer's clock runs ahead. `false` if the
-/// key holds no such live passkey.
+/// Rename a live passkey. A trigger stamps `updated_at` after the previous
+/// label's, so the rename wins in every region even where a peer's clock runs
+/// ahead (059). `false` if the key holds no such live passkey.
 pub async fn rename(
     conn: &mut PgConnection,
     api_key_id: Uuid,
@@ -145,8 +132,7 @@ pub async fn rename(
 ) -> Result<bool, VaultError> {
     let done = sqlx::query(
         "UPDATE shared.webauthn_credentials
-            SET label = $3,
-                updated_at = GREATEST(clock_timestamp(), updated_at + interval '1 microsecond')
+            SET label = $3
           WHERE api_key_id = $1 AND cred_id = $2 AND revoked_at IS NULL",
     )
     .bind(api_key_id)
@@ -199,15 +185,16 @@ pub async fn record_use(
     Ok(())
 }
 
-/// The live passkeys with this credential id, of live keys of live tenants:
-/// a sign-in that names no key. Normally one; two only while a rotation's
-/// revocation has yet to reach this region.
+/// The live passkeys with this credential id and user handle, of live keys
+/// of live tenants: a sign-in that names no key. At most one, unless two
+/// regions registered the same id at once.
 ///
 /// The credential is what names the tenant, so the caller's connection is a
 /// declared cross-tenant one (`begin_cross_tenant`).
 pub async fn find_for_sign_in(
     conn: &mut PgConnection,
     cred_id: &[u8],
+    user_handle: Uuid,
 ) -> Result<Vec<StoredPasskey>, VaultError> {
     sqlx::query_as(
         "SELECT w.api_key_id, w.tenant_id, w.cred_id, w.user_handle, w.passkey, w.label,
@@ -215,11 +202,12 @@ pub async fn find_for_sign_in(
            FROM shared.webauthn_credentials w
            JOIN shared.api_keys k ON k.id = w.api_key_id
            JOIN system.tenants t ON t.id = w.tenant_id
-          WHERE w.cred_id = $1 AND w.revoked_at IS NULL
+          WHERE w.cred_id = $1 AND w.user_handle = $2 AND w.revoked_at IS NULL
             AND k.revoked_at IS NULL AND (k.expires_at IS NULL OR k.expires_at > now())
             AND t.deleted_at IS NULL",
     )
     .bind(cred_id)
+    .bind(user_handle)
     .fetch_all(&mut *conn)
     .await
     .map_err(|e| db_err("look up the passkey", e))
