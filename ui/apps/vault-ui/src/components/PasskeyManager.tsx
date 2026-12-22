@@ -50,11 +50,13 @@ function when(iso: string | null): string {
 /**
  * The passkeys of the key this session is signed in with.
  *
- * Unlike the authenticator app, which is enrolled by pasting a key, passkeys
- * belong to the session: adding one needs a sign-in in the last few minutes,
- * so a session left open on a shared machine cannot quietly add a stranger's
- * passkey. The server says when that is the case (`reauth_required`), and the
- * answer here is to sign in again and come straight back.
+ * Adding one takes that API key, as enrolling an authenticator app does: a
+ * passkey is a lasting way in, so a session token alone (left open on a shared
+ * machine, or stolen) must not be enough to add one. The key is sent once, to
+ * start the registration, and never stored. Removing one needs a sign-in in
+ * the last few minutes instead; the server says when that is missing
+ * (`reauth_required`), and the answer here is to sign in again and come
+ * straight back.
  */
 export function PasskeyManager({ onChange }: { onChange?: () => void }) {
   const { logout, returnAfterSignIn } = useAuth()
@@ -66,6 +68,7 @@ export function PasskeyManager({ onChange }: { onChange?: () => void }) {
 
   const [adding, setAdding] = useState(false)
   const [label, setLabel] = useState('')
+  const [apiKey, setApiKey] = useState('')
   const [busy, setBusy] = useState(false)
   const [message, setMessage] = useState('')
   const [needsSignIn, setNeedsSignIn] = useState(false)
@@ -81,6 +84,9 @@ export function PasskeyManager({ onChange }: { onChange?: () => void }) {
     if (err instanceof ApiError) {
       if (err.code === 'reauth_required') setNeedsSignIn(true)
       else if (err.isAuthError) logout()
+      else if (err.code === 'api_key_required')
+        setMessage('That is not the API key this session signed in with. Enter the key you signed in with.')
+      else if (err.code === 'not_an_api_key') setNeedsSignIn(true)
       else if (err.code === 'last_factor')
         setMessage(
           'This is the only way this key can sign in. Add another passkey (or an authenticator app) first, then remove this one.',
@@ -104,6 +110,7 @@ export function PasskeyManager({ onChange }: { onChange?: () => void }) {
       const started = await vaultMutate<{ challenge: string; options: unknown }>(
         api.identity.passkeyRegistration(),
         'POST',
+        { api_key: apiKey.trim() },
       )
       if (!started?.challenge) throw new Error('The server did not start the registration.')
       const credential = await createPasskey(started.options)
@@ -114,6 +121,8 @@ export function PasskeyManager({ onChange }: { onChange?: () => void }) {
       })
       setAdding(false)
       setLabel('')
+      // The key has done its job: don't keep a live credential in state.
+      setApiKey('')
       await changed()
     } catch (err) {
       fail(err, 'Could not add the passkey')
@@ -183,7 +192,7 @@ export function PasskeyManager({ onChange }: { onChange?: () => void }) {
             role="alert"
             className="flex flex-wrap items-center justify-between gap-3 p-3 rounded-lg border border-line bg-surface-2 text-sm text-ink"
           >
-            <span>For your security, sign in again to change your passkeys.</span>
+            <span>For your security, sign in again with your API key to change your passkeys.</span>
             <Button size="sm" onClick={signInAgain}>
               Sign in again
             </Button>
@@ -201,7 +210,7 @@ export function PasskeyManager({ onChange }: { onChange?: () => void }) {
         ) : error ? (
           <p className="text-sm text-ink-muted">
             {error.status === 403
-              ? 'Only a session signed in with an API key has passkeys.'
+              ? 'Passkeys belong to a session signed in with an API key. Sign in again with your API key to see them.'
               : 'Could not load this key’s passkeys.'}
           </p>
         ) : passkeys.length === 0 ? (
@@ -256,8 +265,21 @@ export function PasskeyManager({ onChange }: { onChange?: () => void }) {
               hint="So you can tell your passkeys apart. You can change it later."
               autoFocus
             />
+            <Input
+              label="API key"
+              type="password"
+              autoComplete="off"
+              placeholder="wslv_…"
+              value={apiKey}
+              onChange={e => setApiKey(e.target.value)}
+              hint="The key this session signed in with. Adding a passkey is authorised by it, so it has to be entered here. It is never stored."
+            />
             <div className="flex gap-2">
-              <Button onClick={() => void add()} loading={busy} disabled={!supported}>
+              <Button
+                onClick={() => void add()}
+                loading={busy}
+                disabled={!supported || !apiKey.trim() || busy}
+              >
                 <Fingerprint className="w-4 h-4" aria-hidden="true" />
                 Create passkey
               </Button>
@@ -265,6 +287,7 @@ export function PasskeyManager({ onChange }: { onChange?: () => void }) {
                 variant="ghost"
                 onClick={() => {
                   setAdding(false)
+                  setApiKey('')
                   setMessage('')
                 }}
               >
