@@ -28,6 +28,12 @@ pub struct StoredPasskey {
 const COLUMNS: &str = "api_key_id, tenant_id, cred_id, user_handle, passkey, label, \
                        backup_eligible, created_at, last_used_at";
 
+/// The most live passkeys one key may hold. Every login of the key carries
+/// all of them (the browser's list, the ceremony held in memory), and so does
+/// every replicated change of them, so the number has to stay small; two or
+/// three devices is the expected case.
+pub const MAX_PASSKEYS_PER_KEY: i64 = 20;
+
 fn db_err(what: &str, e: sqlx::Error) -> VaultError {
     VaultError::Database {
         reason: format!("could not {what}: {e}"),
@@ -98,7 +104,9 @@ pub async fn user_handle(
 ///
 /// The update comes first: it locks the key's row, so a rotation (which
 /// revokes that row) either finishes first, and this finds the key revoked,
-/// or waits for this. A credential id any key holds or held, in any tenant,
+/// or waits for this, and two adds count the key's passkeys one after the
+/// other: a key already holding [`MAX_PASSKEYS_PER_KEY`] is refused
+/// (`QuotaExceeded`). A credential id any key holds or held, in any tenant,
 /// is refused (WebAuthn §7.1): an authenticator of one's own can name any id.
 pub async fn add(conn: &mut PgConnection, p: &StoredPasskey) -> Result<(), VaultError> {
     let live = sqlx::query(
@@ -115,6 +123,18 @@ pub async fn add(conn: &mut PgConnection, p: &StoredPasskey) -> Result<(), Vault
             field: "api_key".into(),
             reason: "the key has been revoked".into(),
         });
+    }
+    let held: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM shared.webauthn_credentials
+          WHERE tenant_id = $1 AND api_key_id = $2 AND revoked_at IS NULL",
+    )
+    .bind(p.tenant_id)
+    .bind(p.api_key_id)
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(|e| db_err("count the key's passkeys", e))?;
+    if held >= MAX_PASSKEYS_PER_KEY {
+        return Err(VaultError::QuotaExceeded { reason: too_many() });
     }
     let taken: bool = sqlx::query_scalar("SELECT shared.webauthn_credential_taken($1)")
         .bind(&p.cred_id)
@@ -149,6 +169,13 @@ pub async fn add(conn: &mut PgConnection, p: &StoredPasskey) -> Result<(), Vault
         other => db_err("store the passkey", other),
     })?;
     Ok(())
+}
+
+/// Why a key is refused another passkey.
+pub fn too_many() -> String {
+    format!(
+        "this key already has {MAX_PASSKEYS_PER_KEY} passkeys: remove one before adding another"
+    )
 }
 
 /// Lock a live key's row, which adding a passkey also takes first, before a

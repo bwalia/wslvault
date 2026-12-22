@@ -492,6 +492,14 @@ fn parse_label(label: &str) -> Result<String, Response> {
     Ok(label.to_string())
 }
 
+fn too_many_passkeys() -> Response {
+    reply(
+        StatusCode::CONFLICT,
+        "too_many_passkeys",
+        &webauthn_store::too_many(),
+    )
+}
+
 fn passkey_not_found() -> Response {
     reply(
         StatusCode::NOT_FOUND,
@@ -610,6 +618,11 @@ pub async fn handle_register_start(
             return unavailable("could not read the key's passkeys", e)
         }
     };
+    // Refused here too, before anyone touches an authenticator; `add` counts
+    // again under the key's row lock.
+    if existing.len() as i64 >= webauthn_store::MAX_PASSKEYS_PER_KEY {
+        return too_many_passkeys();
+    }
     // Every passkey of a key shares one user handle: to a device the key is
     // one account. A rotation's new key starts with none, and a new handle.
     let user_handle = handle.unwrap_or_else(Uuid::new_v4);
@@ -736,6 +749,7 @@ pub async fn handle_register_finish(
                 warn!(key_id = %c.key, "passkey refused: {reason}");
                 ApiKeyError::KeyRevoked.into_response()
             }
+            wslvault_core::VaultError::QuotaExceeded { .. } => too_many_passkeys(),
             wslvault_core::VaultError::ValidationError { reason, .. } => {
                 reply(StatusCode::CONFLICT, "already_registered", &reason)
             }
@@ -1571,22 +1585,20 @@ mod flow_tests {
                 )
                 .await;
             assert_eq!(status, StatusCode::OK, "{body}");
-            let mut options: CreationChallengeResponse =
+            let options: CreationChallengeResponse =
                 serde_json::from_value(body["options"].clone()).unwrap();
-            let selection = options.public_key.authenticator_selection.as_mut().unwrap();
             assert_eq!(
-                selection.resident_key,
+                options
+                    .public_key
+                    .authenticator_selection
+                    .as_ref()
+                    .unwrap()
+                    .resident_key,
                 Some(ResidentKeyRequirement::Required)
             );
-            // The software authenticator cannot store a credential; a
-            // platform passkey always does.
-            selection.require_resident_key = false;
-            selection.resident_key = None;
             let user_handle = json!(b64(&options.public_key.user.id));
-            let credential = authenticator
-                .do_registration(Url::parse(ORIGIN).unwrap(), options)
-                .unwrap();
-            let id = serde_json::to_value(&credential.id).unwrap();
+            let credential = creation(authenticator, &body["options"]);
+            let id = credential["id"].clone();
             let (status, body) = self
                 .call(
                     "POST",
@@ -1652,6 +1664,21 @@ mod flow_tests {
             }
             c.commit().await.unwrap();
         }
+    }
+
+    /// What a software authenticator makes of the server's creation options.
+    fn creation(authenticator: &mut SoftPasskey, options: &Value) -> Value {
+        let mut options: CreationChallengeResponse =
+            serde_json::from_value(options.clone()).unwrap();
+        let selection = options.public_key.authenticator_selection.as_mut().unwrap();
+        // The software authenticator cannot store a credential; a platform
+        // passkey always does.
+        selection.require_resident_key = false;
+        selection.resident_key = None;
+        let credential = authenticator
+            .do_registration(Url::parse(ORIGIN).unwrap(), options)
+            .unwrap();
+        serde_json::to_value(credential).unwrap()
     }
 
     fn assertion(authenticator: &mut SoftPasskey, options: &Value) -> Value {
@@ -2058,6 +2085,147 @@ mod flow_tests {
             .await;
         assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
         assert_eq!(body["code"], "passkey_not_accepted");
+        h.cleanup().await;
+    }
+
+    /// A key holds at most `MAX_PASSKEYS_PER_KEY` live passkeys: refused when
+    /// a registration starts, and again when it finishes, counted under the
+    /// key's row lock, so a registration started with a place left can lose
+    /// it to one that finishes first.
+    #[tokio::test]
+    async fn a_key_holds_a_bounded_number_of_passkeys() {
+        let Some(h) = Harness::new().await else {
+            return;
+        };
+        let (_, api_key) = h.key("many").await;
+        let token = h.session(&api_key).await;
+        let max = webauthn_store::MAX_PASSKEYS_PER_KEY as usize;
+        for i in 0..max - 1 {
+            let mut device = SoftPasskey::new(true);
+            h.register(&mut device, &token, &api_key, &format!("Device {i}"))
+                .await;
+        }
+        let start = || {
+            h.call(
+                "POST",
+                "/v1/auth/passkeys/registration",
+                Some(&token),
+                Some(json!({ "api_key": api_key })),
+            )
+        };
+        let (status, started) = start().await;
+        assert_eq!(status, StatusCode::OK, "{started}");
+        let mut last = SoftPasskey::new(true);
+        h.register(&mut last, &token, &api_key, "Last").await;
+        let credential = creation(&mut SoftPasskey::new(true), &started["options"]);
+        let (status, body) = h
+            .call(
+                "POST",
+                "/v1/auth/passkeys",
+                Some(&token),
+                Some(json!({
+                    "challenge": started["challenge"],
+                    "label": "Late",
+                    "credential": credential,
+                })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["code"], "too_many_passkeys");
+
+        // A full key is refused before anyone touches an authenticator.
+        let (status, body) = start().await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["code"], "too_many_passkeys");
+
+        // Removing one makes room again.
+        let (_, listed) = h.call("GET", "/v1/auth/passkeys", Some(&token), None).await;
+        assert_eq!(listed["passkeys"].as_array().unwrap().len(), max);
+        let first = listed["passkeys"][0]["id"].as_str().unwrap();
+        let (status, body) = h
+            .call(
+                "DELETE",
+                &format!("/v1/auth/passkeys/{first}"),
+                Some(&token),
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+        h.register(&mut SoftPasskey::new(true), &token, &api_key, "Again")
+            .await;
+        h.cleanup().await;
+    }
+
+    /// One key's session can neither see, rename or remove another key's
+    /// passkeys, in its own tenant or another, nor finish a registration
+    /// the other key started.
+    #[tokio::test]
+    async fn a_session_reaches_only_its_own_keys_passkeys() {
+        let Some(h) = Harness::new().await else {
+            return;
+        };
+        let (_, owner_key) = h.key("owner").await;
+        let owner = h.session(&owner_key).await;
+        h.register(&mut SoftPasskey::new(true), &owner, &owner_key, "Owner's")
+            .await;
+        let (_, listed) = h.call("GET", "/v1/auth/passkeys", Some(&owner), None).await;
+        let id = listed["passkeys"][0]["id"].as_str().unwrap().to_string();
+
+        let (_, neighbour) = h.key("neighbour").await;
+        let (_, stranger) = h.key_in(h.other_tenant, "stranger", &["read".into()]).await;
+        for api_key in [neighbour, stranger] {
+            let token = h.session(&api_key).await;
+            let (status, body) = h.call("GET", "/v1/auth/passkeys", Some(&token), None).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body["passkeys"], json!([]));
+            let (status, body) = h
+                .call(
+                    "PATCH",
+                    &format!("/v1/auth/passkeys/{id}"),
+                    Some(&token),
+                    Some(json!({ "label": "Mine now" })),
+                )
+                .await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+            let (status, body) = h
+                .call(
+                    "DELETE",
+                    &format!("/v1/auth/passkeys/{id}"),
+                    Some(&token),
+                    None,
+                )
+                .await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+
+            let (status, started) = h
+                .call(
+                    "POST",
+                    "/v1/auth/passkeys/registration",
+                    Some(&owner),
+                    Some(json!({ "api_key": owner_key })),
+                )
+                .await;
+            assert_eq!(status, StatusCode::OK, "{started}");
+            let credential = creation(&mut SoftPasskey::new(true), &started["options"]);
+            let (status, body) = h
+                .call(
+                    "POST",
+                    "/v1/auth/passkeys",
+                    Some(&token),
+                    Some(json!({
+                        "challenge": started["challenge"],
+                        "label": "Planted",
+                        "credential": credential,
+                    })),
+                )
+                .await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+            assert_eq!(body["code"], "challenge_expired");
+        }
+        let (_, listed) = h.call("GET", "/v1/auth/passkeys", Some(&owner), None).await;
+        let passkeys = listed["passkeys"].as_array().unwrap();
+        assert_eq!(passkeys.len(), 1, "{listed}");
+        assert_eq!(passkeys[0]["label"], "Owner's");
         h.cleanup().await;
     }
 
