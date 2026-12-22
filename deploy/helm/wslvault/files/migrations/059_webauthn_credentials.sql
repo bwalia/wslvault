@@ -81,12 +81,14 @@ CREATE TABLE IF NOT EXISTS shared.webauthn_credentials (
 );
 
 COMMENT ON TABLE shared.webauthn_credentials IS
-    'Passkeys of API keys. Replicated inside api_key_upsert (059); the counter in passkey is per region.';
+    'Passkeys of API keys. Replicated inside api_key_upsert (059); '
+    'the counter in passkey is per region.';
 
 -- A sign-in without an API key looks the credential up by its id (and the
 -- user handle the authenticator returns).
 CREATE INDEX IF NOT EXISTS idx_webauthn_credentials_cred ON shared.webauthn_credentials (cred_id);
-CREATE INDEX IF NOT EXISTS idx_webauthn_credentials_tenant ON shared.webauthn_credentials (tenant_id);
+CREATE INDEX IF NOT EXISTS idx_webauthn_credentials_tenant
+    ON shared.webauthn_credentials (tenant_id);
 
 ALTER TABLE shared.webauthn_credentials ENABLE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS tenant_isolation_webauthn_credentials ON shared.webauthn_credentials;
@@ -238,13 +240,15 @@ CREATE TRIGGER trg_webauthn_credentials_touch
 
 -- Whether any key, in any tenant, holds (or held) this credential id. A
 -- registration asks before it stores one. SECURITY DEFINER, so it answers
--- across tenants under RLS too; it says only yes or no.
+-- across tenants under RLS too (and app.bypass_rls, should RLS ever be
+-- forced on its owner); it says only yes or no.
 CREATE OR REPLACE FUNCTION shared.webauthn_credential_taken(p_cred_id bytea)
 RETURNS boolean
 LANGUAGE sql
 STABLE
 SECURITY DEFINER
 SET search_path = pg_catalog
+SET app.bypass_rls = 'true'
 AS $$
     SELECT EXISTS (SELECT 1 FROM shared.webauthn_credentials WHERE cred_id = p_cred_id);
 $$;

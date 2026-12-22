@@ -1066,9 +1066,10 @@ async fn apply_api_key_upsert(
 ///
 /// A passkey this region does not hold is added. On one it holds, the label
 /// edited last wins (a tie goes to the greater label, compared bytewise,
-/// so both regions keep the same one whatever their collation), and revocation only moves one way. The `passkey` document
-/// is never overwritten: its signature counter is per region. A passkey the
-/// peer does not list is left alone.
+/// so both regions keep the same one whatever their collation), and
+/// revocation only moves one way. The `passkey` document is never
+/// overwritten: its signature counter is per region. A passkey the peer
+/// does not list is left alone.
 async fn apply_api_key_passkeys(
     pool: &mut PgConnection,
     key_id: &str,
