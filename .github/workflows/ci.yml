@@ -195,7 +195,8 @@ jobs:
       # superuser. A migration that needs more passes the step above, which
       # runs as one, and then fails every deploy: 059 did, on INT. So the
       # chart's copies are applied again as such an owner, each file in its
-      # own transaction, as migrate.sh applies them.
+      # own transaction, as migrate.sh applies them. With the application role
+      # present, so the migrations' grants to it run too.
       - name: Apply the chart's migrations as a non-superuser owner
         env:
           PGHOST: localhost
@@ -207,6 +208,7 @@ jobs:
           set -euo pipefail
           psql --no-psqlrc --set ON_ERROR_STOP=1 --quiet \
             -c "CREATE ROLE wslvault_owner LOGIN NOSUPERUSER NOBYPASSRLS PASSWORD 'ownerpassword'" \
+            -c "CREATE ROLE wslvault_app NOLOGIN NOSUPERUSER NOBYPASSRLS" \
             -c "CREATE DATABASE wslvault_owned OWNER wslvault_owner"
           export PGUSER=wslvault_owner PGPASSWORD=ownerpassword PGDATABASE=wslvault_owned
           for f in deploy/helm/wslvault/files/migrations/[0-9]*.sql; do
