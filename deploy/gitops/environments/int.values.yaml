@@ -103,6 +103,12 @@ gateway:
 identityService:
   replicaCount: 1
   publicUrl: "https://int-vault.workstation.co.uk"
+  # Passkeys are tried here first. The edge serves the console and the API on
+  # this one host, so it is the relying party. Kept at one replica: a passkey
+  # ceremony, like an MFA challenge, must return to the pod that started it.
+  webauthn:
+    rpId: int-vault.workstation.co.uk
+    rpName: WSLVault INT
 
 cryptoService:
   replicaCount: 1

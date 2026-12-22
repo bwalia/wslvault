@@ -95,10 +95,26 @@ Helm's `HTTP_PORT`/`GRPC_PORT` env vars are **ignored** by the binaries. Each bi
 5. `mfa_store::confirm` also sets `mfa_required`, and refuses a revoked key.
 6. Rotating a key (`POST /v1/api-keys/:id/rotate`) revokes it and creates its replacement in one transaction. The replacement takes over the confirmed authenticator (re-wrapped for its id), the recovery codes, the replay window and the lockout. It does not take the key's passkeys (059): a rotation replaces a key that may have leaked, and a passkey signs in without the key, so the holder registers them again from the new key's session. So rotating a key with an authenticator needs the crypto-service (503 `crypto_unavailable` when it is missing, sealed or unreachable; the old key stays live). A revoked key is not rotated (409 `key_revoked`, not 401: the console signs out on any 401). An authenticator that changed during the rotation answers 409 `enrolment_changed`, and nothing changed; rotate again. A pending enrolment is not carried. Peers get the carried enrolment with its replay window and lockout (055).
 7. Revoking or rotating a key ends its live sessions at once: every service with a database refuses each token whose `sub` is the key's id on its next request (see Verifying a request; agent-proxy does not, see Known issues). So after a rotation the holder must sign in with the new key. The console, rotating the key it is signed in with, pauses every fetch (`sessionHold`), shows the new key, and signs out when that window closes.
+8. Passkeys (059, `services/identity-service/src/passkeys.rs`) are on only where `VAULT_WEBAUTHN_RP_ID` is set (Helm `identityService.webauthn`, set on INT only) **and** per-tenant signing keys are configured. Off, their routes answer 404, `GET /v1/auth/passkey` included (200 `{enabled: true}` when on; the sign-in page asks it).
+   - A key that holds passkeys is held to them whether they are on or not. Off, it signs in with its authenticator if it has one; otherwise 503 `passkeys_disabled`, never the key alone. TOTP enrolment by pasted key is refused for it either way (below), and status counts its passkeys.
+   - A key's passkeys are a second factor, like its authenticator, and a key may hold both. The login challenge lists `methods` (`totp`, `passkey`) and, for `passkey`, the options for `navigator.credentials.get()`. `POST /v1/auth/mfa/passkey` `{challenge, credential}` finishes it.
+   - `POST /v1/auth/passkey/challenge`, then `POST /v1/auth/passkey`, signs in with a passkey alone. The credential names its key, by credential id and user handle, and the token is the key's, as an API-key login's is. A superuser key, or one carrying the platform-admin policy, is refused here (403 `passkey_needs_api_key`): a synced passkey is only as safe as the account it syncs through, so such a key uses its passkey after its API key.
+   - The caller's own passkeys are managed with the session token: `GET`/`POST /v1/auth/passkeys`, `POST /v1/auth/passkeys/registration`, `PATCH`/`DELETE /v1/auth/passkeys/:id` (hex credential id).
+     - Only a token identity signed with its own keys (EdDSA) is accepted, then the revocation check. HS256 gets 401: every service holds its secret, so any of them could forge a session, add a passkey, and sign in with it alone. It must also be an API key's session (`wslv_login`; otherwise 403 `not_an_api_key`): another login's `sub` can be chosen by its user (an LDAP username shaped like a key's id).
+     - Adding one (`POST /v1/auth/passkeys/registration` `{api_key}`) takes the session's own API key, as enrolling an authenticator does (otherwise 403 `api_key_required`): a stolen session token alone must not leave its thief a lasting way in. Removing one needs a sign-in within the last 5 minutes (the verified `iat`; otherwise 403 `reauth_required`). Refusals here are 403, not 401, so the console keeps the session.
+     - Adding one sets `mfa_required`. A credential id that any key holds or held is refused.
+     - Removing a passkey is a one-way revoke, replicated. Removing the only second factor of an `mfa_required` key is refused (409 `last_factor`).
+   - TOTP enrolment by pasted key is refused (409 `passkey_enrolled`) for a key with a live passkey: otherwise the key alone could add a factor that bypasses the passkey. The confirm checks again under the key's row lock. So a key with passkeys cannot add an authenticator app yet.
+   - Rotation leaves passkeys behind (6). A key whose only factor was passkeys comes out of a rotation with `mfa_required` and no factor. Its holder enrols an authenticator with the new key (4), then registers passkeys again.
+   - Each use is checked against the passkey's row, locked (`webauthn_store::lock_passkey`) until the use is stored, so two uses of one passkey are checked one after the other. A passkey removed since the login began no longer counts. A signature counter that does not move forward (a copied security key) revokes that passkey everywhere and answers 403 `passkey_revoked`, even when it is the key's last second factor: the key then has none, and its API key alone can enrol one again, as for a new key. Synced passkeys send no counter.
+   - A key holds at most 20 live passkeys (`webauthn_store::MAX_PASSKEYS_PER_KEY`; 409 `too_many_passkeys`), counted when a registration starts and again under the key's row lock when it finishes: every login carries all of them, and so does every replicated change. The count is per region: the applier takes a peer's passkeys without it, so a key filled in two regions at once can hold up to 40.
+   - Ceremonies are in-process like MFA challenges (120 s; at most 10,000 sign-ins, and 10,000 second factors and registrations, 10 per key), so they need one identity replica or session affinity. A login answered with a code releases its passkey half. Passkey use is logged, not audited, as TOTP is.
+   - Lock order: the `mfa_totp` row, then the key's row, then its passkey rows. Sign-in and the second factor lock only the passkey's row.
+   - Known gaps: starting a sign-in needs no credential and nothing rate-limits it, so a flood (about 80 a second) answers 503 `busy` to every passkey-only sign-in (key plus passkey still works). A holder of the API key can likewise fill its 10 places. A database error while verifying the session answers 401, as the admin gate's does. Removing a passkey does not end the sessions it signed in (up to 1 h). A passkey reaches the other regions by replication, so until it does, the API key alone can still enrol an authenticator there, and the applier then takes that enrolment everywhere. An identity from before passkeys has no such guard at all: before setting `webauthn.rpId` in a release with more than one region, every region's identity must run passkeys, and once any key holds one, don't roll identity back below it.
 
 ### JWT
 
-- Claims: `sub` (API key id), `tenant_id`, `policies[]`, `superuser`, `iss`, `aud`, `iat`, `exp`.
+- Claims: `sub` (API key id), `tenant_id`, `policies[]`, `superuser`, `iss`, `aud`, `iat`, `exp`, and on an API key's session (EdDSA only) `wslv_login: "api_key"` (`token::API_KEY_LOGIN`, stamped by `issue_for_tenant`).
 - **EdDSA**: per-tenant Ed25519 keys (`services/identity-service/src/signing_keys.rs`).
   - kid is `wslv-<uuidv7>`.
   - The private key is wrapped by crypto-service with AAD `wslvault:signing-key:{kid}`.
@@ -206,11 +222,13 @@ Both are transaction-scoped. **Commit writes explicitly.**
 - `api_key_store`
 - `mfa_store`
 - `quota_store::check_write_quota`
+- `webauthn_store`
 
 Everything else uses the raw pool.
 
 **Declared bypasses** (only add one when the operation truly spans tenants, never just to make code compile):
 - api key auth (`find_by_hash`)
+- passkey sign-in (`webauthn_store::find_for_sign_in`): the credential names the tenant
 - replication applier
 - rotation sweep (×2)
 - version cleanup

@@ -467,6 +467,32 @@ pub async fn issue(
     ttl_seconds: i64,
     superuser: bool,
 ) -> Result<(String, chrono::DateTime<chrono::Utc>), IssueError> {
+    issue_as(
+        token_manager,
+        keys,
+        subject,
+        tenant_id,
+        policies,
+        ttl_seconds,
+        superuser,
+        None,
+    )
+    .await
+}
+
+/// [`issue`], naming how the session signed in (`TokenClaims::login`) on a
+/// per-tenant (EdDSA) token. A legacy HS256 token never names it: nothing
+/// that requires it accepts HS256.
+pub async fn issue_as(
+    token_manager: &crate::token::TokenManager,
+    keys: Option<&SigningKeys>,
+    subject: &str,
+    tenant_id: &str,
+    policies: Vec<String>,
+    ttl_seconds: i64,
+    superuser: bool,
+    login: Option<&str>,
+) -> Result<(String, chrono::DateTime<chrono::Utc>), IssueError> {
     // Under either scheme, wherever tenants live in a database. First:
     // `signer_for` would otherwise mint a deleted tenant a key.
     if let Some(pool) = keys.map(|k| &k.pool).or(token_manager.tenant_pool.as_ref()) {
@@ -516,7 +542,7 @@ pub async fn issue(
     let key_tenant = (!superuser).then_some(tenant);
     let signer = keys.signer_for(key_tenant.as_ref()).await?;
     token_manager
-        .issue_token_with_key(
+        .issue_token_with_key_as(
             subject,
             tenant_id,
             policies,
@@ -524,6 +550,7 @@ pub async fn issue(
             &signer.encoding,
             SigningKeys::header(&signer.kid),
             superuser,
+            login,
         )
         .map_err(failed)
 }

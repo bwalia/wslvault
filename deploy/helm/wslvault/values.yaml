@@ -468,6 +468,19 @@ identityService:
   # bootstrap token (X-Admin-Token) is not policy-gated and can grant the
   # namespaced policy to the right keys.
   adminPolicy: ""
+  # -- Passkeys (WebAuthn): a key's second factor that cannot be phished,
+  # and sign-in without typing a key. Off while `rpId` is empty.
+  #
+  # `rpId` is the domain passkeys are bound to: the public host the console
+  # is served on, or a parent domain of it. A passkey works only on that
+  # domain and its subdomains, and changing `rpId` later strands every
+  # passkey registered under the old one. `origins` are the console's exact
+  # origins (scheme and host); empty means `https://<rpId>`.
+  webauthn:
+    rpId: ""
+    origins: []
+    # -- Name shown by the device's passkey prompt. Empty: "WSLVault".
+    rpName: ""
   # -- Base address tenant invitation links point at, e.g.
   # "https://vault.workstation.co.uk". Must be an address the recipient can
   # actually open; the service cannot infer it, and a wrong value produces

@@ -76,6 +76,21 @@ spec:
             # emit (database triggers read it); unset, they say 'unknown'.
             - name: REGION_ID
               value: {{ include "wslvault.regionId" $ | quote }}
+            {{- with .Values.identityService.webauthn }}
+            {{- if .rpId }}
+            # Passkeys. Unset, identity offers none and their routes are 404.
+            - name: VAULT_WEBAUTHN_RP_ID
+              value: {{ .rpId | quote }}
+            {{- with .origins }}
+            - name: VAULT_WEBAUTHN_ORIGINS
+              value: {{ join "," . | quote }}
+            {{- end }}
+            {{- with .rpName }}
+            - name: VAULT_WEBAUTHN_RP_NAME
+              value: {{ . | quote }}
+            {{- end }}
+            {{- end }}
+            {{- end }}
             - name: VAULT_HTTP_ADDR
               value: {{ printf "0.0.0.0:%v" .Values.identityService.httpPort | quote }}
             - name: VAULT_LISTEN_ADDR

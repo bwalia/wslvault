@@ -32,6 +32,7 @@ mod mailer;
 mod mfa;
 mod oidc;
 mod openapi;
+mod passkeys;
 mod quota_handlers;
 mod scim;
 mod signing_keys;
@@ -517,6 +518,30 @@ async fn main() -> Result<(), anyhow::Error> {
         wslvault_core::grpc_auth::check,
     );
 
+    // Passkeys: off unless VAULT_WEBAUTHN_RP_ID is set. A bad setting turns
+    // them off rather than stopping identity, which every login needs. They
+    // need per-tenant signing keys: a passkey is added by a session token,
+    // and an HS256 one can be forged by every service holding the secret.
+    let passkeys = match passkeys::Passkeys::from_env() {
+        Ok(Some(_)) if signing_keys.is_none() => {
+            error!(
+                "{} is set but per-tenant signing keys are not (needs DATABASE_URL and \
+                 CRYPTO_SERVICE_ENDPOINT): passkeys are DISABLED",
+                passkeys::RP_ID_ENV
+            );
+            None
+        }
+        Ok(Some(p)) => {
+            info!("passkeys enabled");
+            Some(p)
+        }
+        Ok(None) => None,
+        Err(e) => {
+            error!(error = %e, "invalid passkey configuration: passkeys are DISABLED");
+            None
+        }
+    };
+
     let api_key_state = api_keys::ApiKeyState {
         manager: api_key_manager,
         token_manager: token_manager_for_api_keys,
@@ -524,6 +549,7 @@ async fn main() -> Result<(), anyhow::Error> {
         mfa_pool: signing_key_pool.clone(),
         crypto: crypto_for_identity,
         challenges: mfa::ChallengeStore::new(),
+        passkeys,
     };
 
     // Build the quota management state.  Requires DATABASE_URL for the
