@@ -17,8 +17,11 @@ import {
   TapAgain,
   afterRequest,
   ceremonyError,
+  allowPrompt,
   createPasskey,
+  forgetPasskeyDevice,
   passkeysSupported,
+  rememberPasskeyDevice,
 } from '@/lib/webauthn'
 
 interface Passkey {
@@ -136,6 +139,9 @@ export function PasskeyManager({ onChange }: { onChange?: () => void }) {
           label: name,
           credential,
         })
+        // This browser holds a passkey here now: its sign-in page will ask
+        // for it by itself.
+        rememberPasskeyDevice()
         setAdding(false)
         setLabel('')
         // The key has done its job: don't keep a live credential in state.
@@ -192,6 +198,9 @@ export function PasskeyManager({ onChange }: { onChange?: () => void }) {
     setMessage('')
     try {
       await vaultMutate(api.identity.passkey(removing.id), 'DELETE')
+      // It may have been this browser's: stop opening the prompt by itself
+      // until a passkey signs in here again.
+      forgetPasskeyDevice()
       setRemoving(null)
       await changed()
     } catch (err) {
@@ -205,6 +214,8 @@ export function PasskeyManager({ onChange }: { onChange?: () => void }) {
   const signInAgain = () => {
     returnAfterSignIn('/mfa')
     logout()
+    // Signing straight back in is the point here: a passkey sign-in counts.
+    allowPrompt()
   }
 
   return (
@@ -318,7 +329,7 @@ export function PasskeyManager({ onChange }: { onChange?: () => void }) {
             />
             {resume && (
               <p className="text-sm text-ink-muted">
-                Your browser needs one more press to open the passkey prompt.
+                Press Continue to open your passkey prompt.
               </p>
             )}
             <div className="flex gap-2">

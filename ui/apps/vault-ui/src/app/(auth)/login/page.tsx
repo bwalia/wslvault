@@ -1,9 +1,23 @@
 'use client'
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { Eye, EyeOff, AlertCircle, ShieldCheck, KeyRound, Fingerprint } from 'lucide-react'
 import { useAuth, type MfaChallenge } from '@/contexts/AuthContext'
 import { api } from '@/lib/api'
-import { TapAgain, ceremonyError, passkeysSupported } from '@/lib/webauthn'
+import { ApiError } from '@/lib/fetcher'
+import {
+  TapAgain,
+  ceremonyError,
+  forgetPasskeyDevice,
+  passkeyDevice,
+  passkeysSupported,
+  promptQuiet,
+  quietPrompt,
+} from '@/lib/webauthn'
+
+/** Refusals that mean this browser's passkey cannot sign in alone: an
+ *  administrator's key, or a passkey no longer held. The page stops opening
+ *  the prompt by itself; the button still works. */
+const STOP_AUTO = new Set(['passkey_needs_api_key', 'passkey_not_accepted', 'passkey_revoked'])
 import { Button } from '@/components/ui/Button'
 import { motion } from 'framer-motion'
 import { panel } from '@/lib/motion'
@@ -11,7 +25,7 @@ import { VaultDoor } from '@/components/VaultDoor'
 import { OtpInput } from '@/components/ui/OtpInput'
 
 export default function LoginPage() {
-  const { login, verifyMfa, verifyPasskey, signInWithPasskey } = useAuth()
+  const { login, verifyMfa, verifyPasskey, signInWithPasskey, isAuthenticated } = useAuth()
   const [apiKey, setApiKey] = useState('')
   const [show, setShow] = useState(false)
   const [loading, setLoading] = useState(false)
@@ -20,6 +34,9 @@ export default function LoginPage() {
   const [pending, setPending] = useState<MfaChallenge | null>(null)
   /** Set when the browser wants one more click to show its passkey prompt. */
   const [resume, setResume] = useState<(() => Promise<void>) | null>(null)
+  /** Whether the page has opened (or should no longer open) the passkey
+   *  prompt by itself: once per page at most. */
+  const autoTried = useRef(false)
   const challenge = pending?.challenge ?? null
   /**
    * Whether this vault offers passkeys, and this browser can use them. Asked
@@ -59,8 +76,10 @@ export default function LoginPage() {
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault()
     setError('')
-    // A key sign-in replaces any passkey sign-in left waiting for a click.
+    // A key sign-in replaces any passkey sign-in left waiting for a click,
+    // and one the page would otherwise open by itself.
     setResume(null)
+    autoTried.current = true
     setLoading(true)
     try {
       const result = await login(apiKey)
@@ -70,6 +89,15 @@ export default function LoginPage() {
         setPending(result)
         if (result.methods.includes('passkey') && !result.methods.includes('totp') && !passkeysSupported()) {
           setError('This key signs in with a passkey, and this browser cannot use passkeys.')
+        } else if (
+          result.methods.includes('passkey') &&
+          result.passkeyOptions &&
+          passkeysSupported()
+        ) {
+          // Ask for the passkey straight away rather than waiting for a
+          // click. Where the browser will not open its prompt unasked, the
+          // refusal comes back at once and the button below is still there.
+          await answerWithPasskey(result)
         }
       }
     } catch (err) {
@@ -125,12 +153,12 @@ export default function LoginPage() {
   }
 
   /** Answer the login's challenge with a passkey. */
-  const answerWithPasskey = async () => {
-    if (!pending) return
+  const answerWithPasskey = async (answering: MfaChallenge | null = pending) => {
+    if (!answering) return
     setError('')
     setLoading(true)
     try {
-      await verifyPasskey(pending)
+      await verifyPasskey(answering)
     } catch (err) {
       const message = ceremonyError(err)
       if (err instanceof DOMException) {
@@ -147,29 +175,55 @@ export default function LoginPage() {
     }
   }
 
-  const passkeyFailed = (err: unknown) => {
+  const passkeyFailed = useCallback((err: unknown) => {
     if (err instanceof TapAgain) {
       const go = err.resume
       setResume(() => go)
       return
     }
+    if (err instanceof ApiError && err.code && STOP_AUTO.has(err.code)) forgetPasskeyDevice()
     const message = ceremonyError(err)
     if (message) setError(message)
-  }
+  }, [])
 
-  /** Sign in with a passkey alone. */
-  const passkeySignIn = async () => {
-    setError('')
-    setResume(null)
-    setLoading(true)
-    try {
-      await signInWithPasskey()
-    } catch (err) {
-      passkeyFailed(err)
-    } finally {
-      setLoading(false)
-    }
-  }
+  /** Sign in with a passkey alone. `auto`: the page opened the prompt, not a click. */
+  const passkeySignIn = useCallback(
+    async (auto = false) => {
+      setError('')
+      setResume(null)
+      setLoading(true)
+      try {
+        await signInWithPasskey()
+      } catch (err) {
+        // Dismissed (a refusal with no prompt shown is `TapAgain` instead):
+        // not by itself again, in this tab or any other, until a passkey
+        // signs in here again. Its passkey may be gone from this device, or
+        // the person at this browser may not be the one who added it.
+        if (auto && err instanceof DOMException) {
+          quietPrompt()
+          forgetPasskeyDevice()
+        }
+        passkeyFailed(err)
+      } finally {
+        setLoading(false)
+      }
+    },
+    [signInWithPasskey, passkeyFailed],
+  )
+
+  /**
+   * Open the passkey prompt as the page opens, on a browser that has signed
+   * in here with a passkey before: signing in is then one touch, as on an
+   * Apple or Google sign-in page. Once per page, and never after a sign-out
+   * or a dismissal in this tab. Where the browser will not open it unasked
+   * (Safari, at times), the one-press Continue button is left instead.
+   */
+  useEffect(() => {
+    if (isAuthenticated || !passkeysOn || autoTried.current) return
+    if (!passkeyDevice() || promptQuiet()) return
+    autoTried.current = true
+    void passkeySignIn(true)
+  }, [isAuthenticated, passkeysOn, passkeySignIn])
 
   /** The same sign-in, its prompt opened by this click. Nothing is awaited
    *  before `go()`, which would lose the click again. */
@@ -406,7 +460,7 @@ export default function LoginPage() {
                 {resume ? (
                   <>
                     <p className="text-sm text-ink-muted text-center">
-                      Your browser needs one more press to open the passkey prompt.
+                      Press Continue to open your passkey prompt.
                     </p>
                     <Button
                       type="button"
