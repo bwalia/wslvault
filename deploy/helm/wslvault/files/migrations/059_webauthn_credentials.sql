@@ -240,15 +240,17 @@ CREATE TRIGGER trg_webauthn_credentials_touch
 
 -- Whether any key, in any tenant, holds (or held) this credential id. A
 -- registration asks before it stores one. SECURITY DEFINER, so it answers
--- across tenants under RLS too (and app.bypass_rls, should RLS ever be
--- forced on its owner); it says only yes or no.
+-- across tenants under RLS too: it runs as the table's owner, whom RLS
+-- passes while it is not forced; it says only yes or no. (Not `SET
+-- app.bypass_rls` on the function: only a superuser may set a custom
+-- parameter there, and the migration runs as the owner. Forcing RLS will
+-- need this function's owner exempted.)
 CREATE OR REPLACE FUNCTION shared.webauthn_credential_taken(p_cred_id bytea)
 RETURNS boolean
 LANGUAGE sql
 STABLE
 SECURITY DEFINER
 SET search_path = pg_catalog
-SET app.bypass_rls = 'true'
 AS $$
     SELECT EXISTS (SELECT 1 FROM shared.webauthn_credentials WHERE cred_id = p_cred_id);
 $$;
