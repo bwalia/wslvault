@@ -1052,7 +1052,55 @@ async fn apply_api_key_upsert(
         apply_api_key_mfa(pool, &id, &tenant_id, mfa, event.created_at).await?;
     }
 
+    // Absent when the peer holds none, or predates 059. That removes nothing
+    // here either: a passkey is revoked, never deleted.
+    if let Some(passkeys) = event.payload.get("passkeys").filter(|p| !p.is_null()) {
+        apply_api_key_passkeys(pool, &id, &tenant_id, passkeys).await?;
+    }
+
     debug!(key_id = %id, key_prefix = %key_prefix, "replicated api key");
+    Ok(())
+}
+
+/// Merge a peer's passkeys for a key (059) into this region's.
+///
+/// A passkey this region does not hold is added. On one it holds, the label
+/// edited last wins (a tie goes to the greater label, so both regions keep
+/// the same one), and revocation only moves one way. The `passkey` document
+/// is never overwritten: its signature counter is per region. A passkey the
+/// peer does not list is left alone.
+async fn apply_api_key_passkeys(
+    pool: &mut PgConnection,
+    key_id: &str,
+    tenant_id: &str,
+    passkeys: &serde_json::Value,
+) -> anyhow::Result<()> {
+    if !passkeys.is_array() {
+        anyhow::bail!("invalid passkeys in api_key_upsert payload: not an array");
+    }
+    sqlx::query(
+        r#"
+        INSERT INTO shared.webauthn_credentials AS w
+            (api_key_id, tenant_id, cred_id, user_handle, passkey, label, backup_eligible,
+             created_at, updated_at, revoked_at)
+        SELECT $1::uuid, $2::uuid, decode(r.cred_id, 'hex'), r.user_handle, r.passkey, r.label,
+               r.backup_eligible, r.created_at, r.updated_at, r.revoked_at
+        FROM jsonb_to_recordset($3::jsonb) AS r(
+            cred_id text, user_handle uuid, passkey jsonb, label text, backup_eligible boolean,
+            created_at timestamptz, updated_at timestamptz, revoked_at timestamptz)
+        ON CONFLICT (api_key_id, cred_id) DO UPDATE SET
+            label      = CASE WHEN (EXCLUDED.updated_at, EXCLUDED.label) > (w.updated_at, w.label)
+                              THEN EXCLUDED.label ELSE w.label END,
+            updated_at = GREATEST(w.updated_at, EXCLUDED.updated_at),
+            revoked_at = COALESCE(w.revoked_at, EXCLUDED.revoked_at)
+        "#,
+    )
+    .bind(key_id)
+    .bind(tenant_id)
+    .bind(passkeys)
+    .execute(&mut *pool)
+    .await
+    .map_err(|e| anyhow::anyhow!("could not apply the key's passkeys: {e}"))?;
     Ok(())
 }
 
@@ -5622,5 +5670,230 @@ mod mfa_state_tests {
             "times a writer sets are kept"
         );
         assert_eq!(restarted, half, "a pending enrolment keeps its own");
+    }
+}
+
+#[cfg(test)]
+mod passkey_tests {
+    //! 059: a key's passkeys travel inside its api_key_upsert. Need Postgres;
+    //! skipped when DATABASE_URL is unset.
+    use super::*;
+
+    /// Seconds past 2030-03-17, as RFC 3339.
+    fn at(secs: i64) -> String {
+        chrono::DateTime::from_timestamp(1_900_000_000 + secs, 0)
+            .unwrap()
+            .to_rfc3339()
+    }
+
+    fn passkey(
+        cred: &str,
+        label: &str,
+        updated: i64,
+        revoked: Option<i64>,
+        counter: u32,
+    ) -> serde_json::Value {
+        serde_json::json!({
+            "cred_id": cred,
+            "user_handle": "33333333-3333-3333-3333-333333333333",
+            "passkey": { "cred": { "counter": counter } },
+            "label": label,
+            "backup_eligible": true,
+            "created_at": at(0),
+            "updated_at": at(updated),
+            "revoked_at": revoked.map(at),
+        })
+    }
+
+    /// A peer's api_key_upsert for `key`, carrying `passkeys` if not null.
+    fn upsert(
+        tenant: uuid::Uuid,
+        key: uuid::Uuid,
+        passkeys: serde_json::Value,
+    ) -> ReplicationEvent {
+        use base64::Engine as _;
+        let mut payload = serde_json::json!({
+            "id": key.to_string(),
+            "tenant_id": tenant.to_string(),
+            "name": "k",
+            "key_hash_b64": base64::engine::general_purpose::STANDARD.encode(key.as_bytes()),
+            "key_prefix": "wslv_pk",
+            "created_by": "test",
+            "updated_at": null,
+        });
+        if !passkeys.is_null() {
+            payload["passkeys"] = passkeys;
+        }
+        ReplicationEvent {
+            id: uuid::Uuid::now_v7(),
+            event_type: "api_key_upsert".into(),
+            source_region: "peer".into(),
+            payload,
+            vector_clock: serde_json::json!({}),
+            created_at: chrono::Utc::now(),
+            txid: None,
+            seq: None,
+        }
+    }
+
+    async fn pool() -> Option<DbPool> {
+        let url = std::env::var("DATABASE_URL").ok()?;
+        let config = wslvault_core::config::DatabaseConfig {
+            url,
+            ..Default::default()
+        };
+        Some(
+            DbPool::connect(&config)
+                .await
+                .expect("DATABASE_URL is set but unreachable"),
+        )
+    }
+
+    /// (label, counter, revoked) of each of the key's passkeys, by cred_id.
+    async fn held(pool: &DbPool, key: uuid::Uuid) -> Vec<(String, String, i64, bool)> {
+        let mut scope = pool.begin_cross_tenant("test read").await.unwrap();
+        let rows: Vec<(String, String, i64, bool)> = sqlx::query_as(
+            "SELECT encode(cred_id, 'hex'), label, (passkey->'cred'->>'counter')::bigint,
+                    revoked_at IS NOT NULL
+               FROM shared.webauthn_credentials WHERE api_key_id = $1 ORDER BY cred_id",
+        )
+        .bind(key)
+        .fetch_all(scope.conn())
+        .await
+        .unwrap();
+        scope.commit().await.unwrap();
+        rows
+    }
+
+    #[tokio::test]
+    async fn a_peers_passkeys_merge_without_undoing_anything_here() {
+        let Some(pool) = pool().await else {
+            return;
+        };
+        let (tenant, key) = (uuid::Uuid::now_v7(), uuid::Uuid::now_v7());
+        let mut setup = pool.begin_cross_tenant("test setup").await.unwrap();
+        sqlx::query(
+            "INSERT INTO system.tenants (id, slug, display_name, tier, root_key_id)
+             VALUES ($1, $2, 'passkey test', 'shared', 'test')",
+        )
+        .bind(tenant)
+        .bind(format!("passkey-{tenant}"))
+        .execute(setup.conn())
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO shared.api_keys (id, tenant_id, name, key_hash, key_prefix, created_by)
+             VALUES ($1, $2, 'k', $3, 'wslv_pk', 'test')",
+        )
+        .bind(key)
+        .bind(tenant)
+        .bind(key.as_bytes().to_vec())
+        .execute(setup.conn())
+        .await
+        .unwrap();
+        // Held here: labelled at 100, signed in with 7 times.
+        sqlx::query(
+            "INSERT INTO shared.webauthn_credentials
+                 (api_key_id, tenant_id, cred_id, user_handle, passkey, label, backup_eligible,
+                  updated_at)
+             VALUES ($1, $2, '\\xaa', '33333333-3333-3333-3333-333333333333',
+                     '{\"cred\":{\"counter\":7}}', 'Mac', true, $3::timestamptz)",
+        )
+        .bind(key)
+        .bind(tenant)
+        .bind(at(100))
+        .execute(setup.conn())
+        .await
+        .unwrap();
+        setup.commit().await.unwrap();
+        let apply = |passkeys: serde_json::Value| {
+            let event = upsert(tenant, key, passkeys);
+            let pool = pool.clone();
+            async move { apply_event(&pool, &event, "lww", "local").await }
+        };
+        let outbox = || async {
+            let mut scope = pool.begin_cross_tenant("test read").await.unwrap();
+            let n: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM system.replication_events
+                  WHERE event_type = 'api_key_upsert' AND payload->>'id' = $1",
+            )
+            .bind(key.to_string())
+            .fetch_one(scope.conn())
+            .await
+            .unwrap();
+            scope.commit().await.unwrap();
+            n
+        };
+        let announced = outbox().await;
+
+        // An older label and another counter for ours; a passkey we lack.
+        apply(serde_json::json!([
+            passkey("aa", "Old", 50, None, 99),
+            passkey("bb", "Phone", 10, None, 0),
+        ]))
+        .await
+        .unwrap();
+        let s = |c: &str, l: &str, n: i64, r: bool| (c.to_string(), l.to_string(), n, r);
+        assert_eq!(
+            held(&pool, key).await,
+            vec![s("aa", "Mac", 7, false), s("bb", "Phone", 0, false)],
+            "an older label loses, the counter here stays, a new passkey arrives"
+        );
+
+        apply(serde_json::json!([passkey("aa", "Work", 200, None, 99)]))
+            .await
+            .unwrap();
+        assert_eq!(held(&pool, key).await[0], s("aa", "Work", 7, false));
+
+        // A tie goes to the greater label, in both regions.
+        apply(serde_json::json!([passkey("aa", "Zed", 200, None, 99)]))
+            .await
+            .unwrap();
+        apply(serde_json::json!([passkey("aa", "Abe", 200, None, 99)]))
+            .await
+            .unwrap();
+        assert_eq!(held(&pool, key).await[0], s("aa", "Zed", 7, false));
+
+        // Revocation moves one way.
+        apply(serde_json::json!([passkey(
+            "aa",
+            "Zed",
+            200,
+            Some(300),
+            99
+        )]))
+        .await
+        .unwrap();
+        apply(serde_json::json!([passkey("aa", "Zed", 400, None, 99)]))
+            .await
+            .unwrap();
+        assert_eq!(held(&pool, key).await[0], s("aa", "Zed", 7, true));
+
+        // A peer listing none, or predating 059, removes nothing.
+        apply(serde_json::json!(null)).await.unwrap();
+        assert_eq!(held(&pool, key).await.len(), 2);
+
+        assert!(
+            apply(serde_json::json!({"aa": 1})).await.is_err(),
+            "a malformed list fails the event"
+        );
+        assert_eq!(
+            outbox().await,
+            announced,
+            "what the applier writes is not announced back"
+        );
+
+        let mut cleanup = pool.begin_cross_tenant("test cleanup").await.unwrap();
+        for sql in [
+            "DELETE FROM shared.api_keys WHERE tenant_id = $1",
+            "DELETE FROM system.tenants WHERE id = $1",
+        ] {
+            sqlx::query(sql)
+                .bind(tenant)
+                .execute(cleanup.conn())
+                .await
+                .unwrap();
+        }
+        cleanup.commit().await.unwrap();
     }
 }

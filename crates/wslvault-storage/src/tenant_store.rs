@@ -326,7 +326,7 @@ mod tests {
 
     /// One insert of a row naming tenant `$1` into each table an erasure
     /// empties, parents first. `$2` and `$3` are fresh ids.
-    const GUARDED: [(&str, &str); 18] = [
+    const GUARDED: [(&str, &str); 19] = [
         (
             "shared.secrets",
             "INSERT INTO shared.secrets (id, tenant_id, path, engine) VALUES ($2, $1, 'app/db', 'kv_v2')",
@@ -370,6 +370,12 @@ mod tests {
             "shared.mfa_recovery_codes",
             "INSERT INTO shared.mfa_recovery_codes (api_key_id, tenant_id, code_hash)
              VALUES ($3, $1, md5($3::text))",
+        ),
+        (
+            "shared.webauthn_credentials",
+            "INSERT INTO shared.webauthn_credentials
+             (api_key_id, tenant_id, cred_id, user_handle, passkey, label, backup_eligible)
+             VALUES ($3, $1, '\\x01', $2, '{}', 'k', true)",
         ),
         (
             "shared.tenant_invitations",

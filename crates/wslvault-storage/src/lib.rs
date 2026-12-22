@@ -19,3 +19,4 @@ pub mod secret_store;
 pub mod signing_key_store;
 pub mod tenant_scope;
 pub mod tenant_store;
+pub mod webauthn_store;
