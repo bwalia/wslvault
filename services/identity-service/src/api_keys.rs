@@ -1204,9 +1204,10 @@ impl ApiKeyManager {
                 .map_err(store_err)?;
         }
         // After the revoke, which holds the old key's row. A passkey
-        // registration takes that row (FOR SHARE) and checks the key is live
-        // before it inserts, so one in flight either commits first and is
-        // copied here, or waits and finds the key revoked.
+        // registration first updates that row (`webauthn_store::add` sets
+        // `mfa_required` where the key is not revoked), so one in flight
+        // either commits first and is copied here, or waits and finds the
+        // key revoked.
         let passkeys = webauthn_store::carry(scope.conn(), old_id, new.id)
             .await
             .map_err(store_err)?;
@@ -5038,7 +5039,7 @@ mod rotation_tests {
             "the revoked key keeps its rows"
         );
         let announced: Option<i64> = sqlx::query_scalar(
-            "SELECT jsonb_array_length(payload->'passkeys') FROM system.replication_events
+            "SELECT jsonb_array_length(payload->'passkeys')::bigint FROM system.replication_events
               WHERE event_type = 'api_key_upsert' AND payload->>'id' = $1",
         )
         .bind(new_id.to_string())
