@@ -13,6 +13,10 @@ export interface MfaState {
   confirmed_at?: string | null
   recovery_codes_total?: number
   recovery_codes_remaining?: number
+  /** Whether this vault offers passkeys. Missing from older servers. */
+  passkeys_enabled?: boolean
+  /** How many live passkeys this key holds. */
+  passkeys?: number
 }
 
 /**
@@ -77,6 +81,33 @@ export function MfaStatus({ onState }: { onState?: (s: MfaState) => void }) {
 
   const remaining = data.recovery_codes_remaining ?? 0
   const low = data.confirmed && remaining <= 2
+  const passkeys = data.passkeys ?? 0
+
+  // Passkeys alone: the key is protected, and has no codes to run low on.
+  if (!data.confirmed && passkeys > 0) {
+    return (
+      <Card className="border-accent-600/40">
+        <CardBody className="flex items-start gap-3">
+          <span className="shrink-0 w-9 h-9 rounded-lg bg-accent-600/12 text-accent-600 flex items-center justify-center">
+            <ShieldCheck className="w-[18px] h-[18px]" aria-hidden="true" />
+          </span>
+          <div className="min-w-0">
+            <p className="font-display font-semibold text-ink">
+              Two-factor authentication is on for this key
+            </p>
+            <p className="text-sm text-ink-muted mt-0.5 leading-relaxed">
+              Signing in with it asks for your passkey ({passkeys}{' '}
+              {passkeys === 1 ? 'passkey' : 'passkeys'}
+              {data.passkeys_enabled ? ' below' : ''}).
+              {passkeys === 1 && data.passkeys_enabled
+                ? ' Add a second one on another device, so losing this one does not lock you out.'
+                : ''}
+            </p>
+          </div>
+        </CardBody>
+      </Card>
+    )
+  }
 
   if (data.confirmed) {
     return (
@@ -101,8 +132,9 @@ export function MfaStatus({ onState }: { onState?: (s: MfaState) => void }) {
                     year: 'numeric',
                   })}. `
                 : ''}
-              Signing in with it asks for a code from your authenticator app. There is
-              nothing more to do here.
+              {passkeys > 0
+                ? 'Signing in with it asks for your passkey or a code from your authenticator app.'
+                : 'Signing in with it asks for a code from your authenticator app. There is nothing more to do here.'}
             </p>
             <p className="text-sm mt-2 flex items-center gap-1.5 text-ink-muted">
               <LifeBuoy className="w-4 h-4 shrink-0" aria-hidden="true" />

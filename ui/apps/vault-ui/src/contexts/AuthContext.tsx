@@ -14,6 +14,7 @@ import type { VaultDirection } from '@/components/VaultTransition'
 import { safeStorage, safeJsonParse } from '@/lib/safe'
 import { api } from '@/lib/api'
 import { ApiError } from '@/lib/fetcher'
+import { afterRequest, signWithPasskey } from '@/lib/webauthn'
 
 interface AuthState {
   token: string | null
@@ -28,6 +29,10 @@ interface AuthState {
 export interface MfaChallenge {
   challenge: string
   expiresInSeconds: number
+  /** The second factors the key can answer with: `totp`, `passkey`. */
+  methods: string[]
+  /** For `passkey`: the server's options for `navigator.credentials.get`. */
+  passkeyOptions: unknown
 }
 
 interface AuthContextType extends AuthState {
@@ -41,6 +46,17 @@ interface AuthContextType extends AuthState {
   login(apiKey: string): Promise<MfaChallenge | null>
   /** Complete a login by answering its challenge with a code. */
   verifyMfa(challenge: string, code: string): Promise<void>
+  /**
+   * Complete a login by answering its challenge with a passkey. Throws the
+   * browser's DOMException if the person dismisses the prompt, in which case
+   * the challenge is unspent and may be tried again.
+   */
+  verifyPasskey(challenge: MfaChallenge): Promise<void>
+  /** Sign in with a passkey alone: the passkey names the key. Throws
+   *  `TapAgain` when the browser wants another click to show its prompt. */
+  signInWithPasskey(): Promise<void>
+  /** Where to go after the next sign-in, instead of the dashboard. */
+  returnAfterSignIn(path: string): void
   /** Which end-of-session animation is running, if any. Rendered at the app
    *  root so it covers whichever layout the user happens to be in — sign-out
    *  starts from the dashboard, where the auth layout is not mounted. */
@@ -177,6 +193,24 @@ interface ChallengeResponse {
   mfa_required: true
   challenge: string
   expires_in_seconds: number
+  /** Missing from servers older than passkeys: they offer only codes. */
+  methods?: string[]
+  passkey?: unknown
+}
+
+/** Where to land after sign-in, set by a page that sent its user to sign in again. */
+const RETURN_KEY = 'vault_return_to'
+
+/** A same-site path only: never a URL, never `//host`. */
+function takeReturnPath(): string {
+  let path: string | null = null
+  try {
+    path = window.sessionStorage.getItem(RETURN_KEY)
+    window.sessionStorage.removeItem(RETURN_KEY)
+  } catch {
+    // Storage blocked: land on the dashboard.
+  }
+  return path && /^\/(?!\/)[A-Za-z0-9/_-]*$/.test(path) ? path : '/dashboard'
 }
 
 function isChallenge(body: unknown): body is ChallengeResponse {
@@ -289,8 +323,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         typeof window !== 'undefined' &&
         !window.matchMedia?.('(prefers-reduced-motion: reduce)').matches
 
+      const destination = takeReturnPath()
       if (!wantsMotion) {
-        router.push('/dashboard')
+        router.push(destination)
         return
       }
 
@@ -300,7 +335,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         // while the push was still in flight, uncovering the login form for a
         // few frames — the flash of the page you just left, right at the end
         // of an animation whose whole job is to hide the swap.
-        router.push('/dashboard')
+        router.push(destination)
         window.setTimeout(() => setVaultTransition(null), OVERLAP_MS)
       }, UNLOCK_ANIMATION_MS)
     },
@@ -325,8 +360,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }
 
     if (!res.ok) {
-      const err = (await res.json().catch(() => ({}))) as { message?: string }
-      throw new ApiError(err.message ?? 'Authentication failed', res.status)
+      const err = (await res.json().catch(() => ({}))) as { message?: string; code?: string }
+      throw new ApiError(err.message ?? 'Authentication failed', res.status, undefined, err.code)
     }
     return await res.json().catch(() => null)
   }, [])
@@ -339,7 +374,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       // challenge back rather than throwing: this is a step in the flow, not a
       // failure, and the caller needs it to complete the login.
       if (isChallenge(body)) {
-        return { challenge: body.challenge, expiresInSeconds: body.expires_in_seconds }
+        return {
+          challenge: body.challenge,
+          expiresInSeconds: body.expires_in_seconds,
+          methods: Array.isArray(body.methods) ? body.methods : ['totp'],
+          passkeyOptions: body.passkey ?? null,
+        }
       }
 
       establishSession(body as AuthResponse | null)
@@ -355,6 +395,46 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     },
     [postAuth, establishSession],
   )
+
+  const verifyPasskey = useCallback(
+    async (pending: MfaChallenge) => {
+      // The browser prompt first: if it is dismissed, nothing was sent and
+      // the challenge can be answered again.
+      const credential = await signWithPasskey(pending.passkeyOptions)
+      const body = await postAuth(api.identity.mfaPasskey(), {
+        challenge: pending.challenge,
+        credential,
+      })
+      establishSession(body as AuthResponse | null)
+    },
+    [postAuth, establishSession],
+  )
+
+  const signInWithPasskey = useCallback(async () => {
+    const started = (await postAuth(api.identity.passkeySignInStart(), {})) as {
+      challenge?: string
+      options?: unknown
+    } | null
+    if (!started?.challenge) {
+      throw new ApiError('Malformed response from identity-service', 502)
+    }
+    await afterRequest(async () => {
+      const credential = await signWithPasskey(started.options)
+      const body = await postAuth(api.identity.passkeySignIn(), {
+        challenge: started.challenge,
+        credential,
+      })
+      establishSession(body as AuthResponse | null)
+    })
+  }, [postAuth, establishSession])
+
+  const returnAfterSignIn = useCallback((path: string) => {
+    try {
+      window.sessionStorage.setItem(RETURN_KEY, path)
+    } catch {
+      // Storage blocked: the user lands on the dashboard instead.
+    }
+  }, [])
 
   // Log out the moment the token expires rather than waiting for the next
   // request to 401. Otherwise the UI keeps rendering as if authenticated and
@@ -387,8 +467,29 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const value = useMemo<AuthContextType>(() => {
     const sub = state.token ? jwtClaims(state.token)?.sub : null
     const principalId = typeof sub === 'string' ? sub : null
-    return { ...state, login, verifyMfa, logout, isAuthenticated, vaultTransition, principalId }
-  }, [state, login, verifyMfa, logout, isAuthenticated, vaultTransition])
+    return {
+      ...state,
+      login,
+      verifyMfa,
+      verifyPasskey,
+      signInWithPasskey,
+      returnAfterSignIn,
+      logout,
+      isAuthenticated,
+      vaultTransition,
+      principalId,
+    }
+  }, [
+    state,
+    login,
+    verifyMfa,
+    verifyPasskey,
+    signInWithPasskey,
+    returnAfterSignIn,
+    logout,
+    isAuthenticated,
+    vaultTransition,
+  ])
 
   if (!isMounted) return null
 

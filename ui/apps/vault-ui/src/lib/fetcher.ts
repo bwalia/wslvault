@@ -15,12 +15,15 @@
 export class ApiError extends Error {
   readonly status: number
   readonly detail?: string
+  /** The server's machine-readable `code`, where it sends one. */
+  readonly code?: string
 
-  constructor(message: string, status: number, detail?: string) {
+  constructor(message: string, status: number, detail?: string, code?: string) {
     super(message)
     this.name = 'ApiError'
     this.status = status
     this.detail = detail
+    this.code = code
   }
 
   /** Token missing/expired — the caller should send the user back to login. */
@@ -43,12 +46,18 @@ interface ErrorBody {
   message?: string
   error?: string
   reason?: string
+  code?: string
 }
 
 async function toApiError(res: Response): Promise<ApiError> {
   const body = (await res.json().catch(() => ({}))) as ErrorBody
   const message = body.message ?? body.error ?? body.reason ?? `Request failed (${res.status})`
-  return new ApiError(message, res.status, body.reason)
+  return new ApiError(
+    message,
+    res.status,
+    body.reason,
+    typeof body.code === 'string' ? body.code : undefined,
+  )
 }
 
 /**
