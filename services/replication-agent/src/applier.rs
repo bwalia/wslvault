@@ -1065,8 +1065,8 @@ async fn apply_api_key_upsert(
 /// Merge a peer's passkeys for a key (059) into this region's.
 ///
 /// A passkey this region does not hold is added. On one it holds, the label
-/// edited last wins (a tie goes to the greater label, so both regions keep
-/// the same one), and revocation only moves one way. The `passkey` document
+/// edited last wins (a tie goes to the greater label, compared bytewise,
+/// so both regions keep the same one whatever their collation), and revocation only moves one way. The `passkey` document
 /// is never overwritten: its signature counter is per region. A passkey the
 /// peer does not list is left alone.
 async fn apply_api_key_passkeys(
@@ -1089,7 +1089,8 @@ async fn apply_api_key_passkeys(
             cred_id text, user_handle uuid, passkey jsonb, label text, backup_eligible boolean,
             created_at timestamptz, updated_at timestamptz, revoked_at timestamptz)
         ON CONFLICT (api_key_id, cred_id) DO UPDATE SET
-            label      = CASE WHEN (EXCLUDED.updated_at, EXCLUDED.label) > (w.updated_at, w.label)
+            label      = CASE WHEN (EXCLUDED.updated_at, EXCLUDED.label COLLATE "C")
+                                     > (w.updated_at, w.label COLLATE "C")
                               THEN EXCLUDED.label ELSE w.label END,
             updated_at = GREATEST(w.updated_at, EXCLUDED.updated_at),
             revoked_at = COALESCE(w.revoked_at, EXCLUDED.revoked_at)

@@ -1132,14 +1132,13 @@ impl ApiKeyManager {
             }
         };
 
-        let passkeys_carried = Self::replace_in_db(pool, key_id, &row, carried).await?;
+        Self::replace_in_db(pool, key_id, &row, carried).await?;
 
         info!(
             old_key_id = %key_id,
             new_key_id = %row.id,
             tenant_id = %tenant_uuid,
             mfa_carried = enrolment.is_some(),
-            passkeys_carried,
             "api key rotated"
         );
         Ok(Self::create_response(raw_key, &record))
@@ -1147,15 +1146,18 @@ impl ApiKeyManager {
 
     /// Revoke `old_id` and insert `new` in one transaction, moving the old
     /// key's confirmed enrolment to it when `carried` holds it: the wrapped
-    /// secret as read, and the same secret wrapped for `new`. The old key's
-    /// live passkeys are copied to `new`; returns how many.
+    /// secret as read, and the same secret wrapped for `new`.
+    ///
+    /// Passkeys are not carried. A rotation replaces a key that may have
+    /// leaked, and a passkey signs in without the key: one registered by
+    /// whoever held the leaked key would sign in to its replacement (059).
     async fn replace_in_db(
         pool: &DbPool,
         old_id: Uuid,
         new: &api_key_store::ApiKeyRow,
         carried: Option<(String, String)>,
-    ) -> Result<u64, ApiKeyError> {
-        use wslvault_storage::{mfa_store, webauthn_store};
+    ) -> Result<(), ApiKeyError> {
+        use wslvault_storage::mfa_store;
 
         let mut scope = pool
             .begin_tenant(&TenantId(new.tenant_id))
@@ -1203,17 +1205,8 @@ impl ApiKeyManager {
                 .await
                 .map_err(store_err)?;
         }
-        // After the revoke, which holds the old key's row. A passkey
-        // registration first updates that row (`webauthn_store::add` sets
-        // `mfa_required` where the key is not revoked), so one in flight
-        // either commits first and is copied here, or waits and finds the
-        // key revoked.
-        let passkeys = webauthn_store::carry(scope.conn(), old_id, new.id)
-            .await
-            .map_err(store_err)?;
 
-        scope.commit().await.map_err(store_err)?;
-        Ok(passkeys)
+        scope.commit().await.map_err(store_err)
     }
 }
 
@@ -4954,11 +4947,10 @@ mod rotation_tests {
         cleanup.commit().await.unwrap();
     }
 
-    /// Rotation copies the key's live passkeys to the new key, in the event
-    /// that announces it, and needs no crypto-service for them. Needs
-    /// Postgres.
+    /// A rotation leaves the key's passkeys with the revoked key: the
+    /// replacement has none, and its event lists none. Needs Postgres.
     #[tokio::test]
-    async fn rotation_carries_the_live_passkeys() {
+    async fn a_rotation_leaves_the_passkeys_behind() {
         let Ok(url) = std::env::var("DATABASE_URL") else {
             return;
         };
@@ -4987,24 +4979,16 @@ mod rotation_tests {
             .await
             .unwrap();
         let mut scope = pool.begin_tenant(&TenantId(tenant)).await.unwrap();
-        for (cred, label, revoked) in [("\\xaa", "Mac", false), ("\\xbb", "Lost key", true)] {
-            sqlx::query(
-                "INSERT INTO shared.webauthn_credentials
-                     (api_key_id, tenant_id, cred_id, user_handle, passkey, label,
-                      backup_eligible, revoked_at)
-                 VALUES ($1, $2, $3::bytea, '33333333-3333-3333-3333-333333333333',
-                         '{\"cred\":{\"counter\":4}}', $4, true,
-                         CASE WHEN $5 THEN now() END)",
-            )
-            .bind(old.id)
-            .bind(tenant)
-            .bind(cred)
-            .bind(label)
-            .bind(revoked)
-            .execute(scope.conn())
-            .await
-            .unwrap();
-        }
+        sqlx::query(
+            "INSERT INTO shared.webauthn_credentials
+                 (api_key_id, tenant_id, cred_id, user_handle, passkey, label, backup_eligible)
+             VALUES ($1, $2, '\\xaa', gen_random_uuid(), '{\"cred\":{}}', 'Mac', true)",
+        )
+        .bind(old.id)
+        .bind(tenant)
+        .execute(scope.conn())
+        .await
+        .unwrap();
         scope.commit().await.unwrap();
 
         let (status, body) = rotate_route(&state, tenant, old.id).await;
@@ -5013,40 +4997,27 @@ mod rotation_tests {
 
         let mut scope = pool.begin_tenant(&TenantId(tenant)).await.unwrap();
         let held = |key: Uuid| {
-            sqlx::query_as::<_, (String, String, String, i64)>(
-                "SELECT encode(cred_id, 'hex'), user_handle::text, label,
-                        (passkey->'cred'->>'counter')::bigint
-                   FROM shared.webauthn_credentials
-                  WHERE api_key_id = $1 AND revoked_at IS NULL ORDER BY cred_id",
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM shared.webauthn_credentials
+                  WHERE api_key_id = $1 AND revoked_at IS NULL",
             )
             .bind(key)
         };
-        let carried = held(new_id).fetch_all(scope.conn()).await.unwrap();
-        let mac = (
-            "aa".to_string(),
-            "33333333-3333-3333-3333-333333333333".to_string(),
-            "Mac".to_string(),
-            4,
-        );
+        assert_eq!(held(new_id).fetch_one(scope.conn()).await.unwrap(), 0);
         assert_eq!(
-            carried,
-            vec![mac.clone()],
-            "only the live passkey, unchanged"
-        );
-        assert_eq!(
-            held(old.id).fetch_all(scope.conn()).await.unwrap(),
-            vec![mac],
+            held(old.id).fetch_one(scope.conn()).await.unwrap(),
+            1,
             "the revoked key keeps its rows"
         );
-        let announced: Option<i64> = sqlx::query_scalar(
-            "SELECT jsonb_array_length(payload->'passkeys')::bigint FROM system.replication_events
+        let announced: bool = sqlx::query_scalar(
+            "SELECT payload ? 'passkeys' FROM system.replication_events
               WHERE event_type = 'api_key_upsert' AND payload->>'id' = $1",
         )
         .bind(new_id.to_string())
         .fetch_one(scope.conn())
         .await
         .unwrap();
-        assert_eq!(announced, Some(1), "the new key's event carries the copy");
+        assert!(!announced, "the new key's event lists no passkeys");
         scope.commit().await.unwrap();
 
         let mut cleanup = pool.begin_cross_tenant("test cleanup").await.unwrap();

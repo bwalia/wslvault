@@ -14,11 +14,17 @@
 --     serialises it. Public keys are not secrets, so nothing is wrapped.
 --   * `user_handle` is the WebAuthn user id the authenticator stored at
 --     registration, and returns at a sign-in without an API key. It is a
---     random id, shared by every passkey of one key, and kept when the key
---     is rotated.
---   * A rotation copies the key's live passkeys to the replacement, as it
---     copies the TOTP authenticator (#159). The revoked key keeps its rows;
---     nothing signs in through a revoked key.
+--     random id, shared by every passkey of one key. A sign-in looks the
+--     credential up by its id and this handle together.
+--   * A credential id is registered once, on one key: identity asks
+--     shared.webauthn_credential_taken() first, across tenants (WebAuthn
+--     §7.1), so nobody can register another account's credential id.
+--   * A rotation does NOT carry passkeys, though it carries the TOTP
+--     authenticator (#159). Rotating is how a leaked key is replaced, and a
+--     passkey signs in without the key: one registered by whoever held the
+--     leaked key would sign in to its replacement. The revoked key keeps its
+--     rows; nothing signs in through a revoked key. The holder registers
+--     passkeys again from the new key's session.
 --   * A passkey is never deleted by the product: removing one sets
 --     revoked_at, which, like a key's, only moves one way.
 --   * They replicate inside the key's own api_key_upsert event, as the TOTP
@@ -29,8 +35,9 @@
 --     leaves the field out when it has none, so every existing key's events
 --     are unchanged.
 --   * The applier (services/replication-agent/src/applier.rs) adds a passkey
---     it does not hold. On one it holds, the newer label wins (updated_at)
---     and revocation moves one way. It never overwrites `passkey`: the
+--     it does not hold. On one it holds, the newer label wins (updated_at,
+--     which a trigger stamps whenever the label changes; a tie goes to the
+--     greater label, bytewise) and revocation moves one way. It never overwrites `passkey`: the
 --     signature counter in it is per region, as last_used_step was before
 --     055. A cloned hardware key is then caught per region, and synced
 --     passkeys (iCloud, Google) send no counter at all.
@@ -57,7 +64,9 @@ CREATE TABLE IF NOT EXISTS shared.webauthn_credentials (
     cred_id         BYTEA       NOT NULL CHECK (octet_length(cred_id) BETWEEN 1 AND 1023),
     user_handle     UUID        NOT NULL,
     -- The WebAuthn library's Passkey: public key, algorithm, counter, flags.
-    passkey         JSONB       NOT NULL,
+    -- An object: a JSON null would reach a peer as SQL NULL and park
+    -- every later event for the key.
+    passkey         JSONB       NOT NULL CHECK (jsonb_typeof(passkey) = 'object'),
     label           TEXT        NOT NULL CHECK (char_length(label) BETWEEN 1 AND 64),
     -- true: a synced passkey (iCloud Keychain, Google Password Manager).
     -- false: bound to one device, such as a security key.
@@ -74,7 +83,8 @@ CREATE TABLE IF NOT EXISTS shared.webauthn_credentials (
 COMMENT ON TABLE shared.webauthn_credentials IS
     'Passkeys of API keys. Replicated inside api_key_upsert (059); the counter in passkey is per region.';
 
--- A sign-in without an API key looks the credential up by its id alone.
+-- A sign-in without an API key looks the credential up by its id (and the
+-- user handle the authenticator returns).
 CREATE INDEX IF NOT EXISTS idx_webauthn_credentials_cred ON shared.webauthn_credentials (cred_id);
 CREATE INDEX IF NOT EXISTS idx_webauthn_credentials_tenant ON shared.webauthn_credentials (tenant_id);
 
@@ -202,9 +212,47 @@ BEGIN
     END IF;
 END $$;
 
+-- A rename is stamped with the time of the write, never earlier than the
+-- one it replaces, as 045 stamps a key's edits: it orders renames across
+-- regions. The applier sets updated_at itself.
+CREATE OR REPLACE FUNCTION system.trg_webauthn_credentials_touch()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+SET search_path = pg_catalog
+AS $$
+BEGIN
+    IF current_setting('app.replication_agent', true) = 'true' THEN
+        RETURN NEW;
+    END IF;
+    IF NEW.label IS DISTINCT FROM OLD.label THEN
+        NEW.updated_at := GREATEST(clock_timestamp(), OLD.updated_at + interval '1 microsecond');
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS trg_webauthn_credentials_touch ON shared.webauthn_credentials;
+CREATE TRIGGER trg_webauthn_credentials_touch
+    BEFORE UPDATE ON shared.webauthn_credentials
+    FOR EACH ROW EXECUTE FUNCTION system.trg_webauthn_credentials_touch();
+
+-- Whether any key, in any tenant, holds (or held) this credential id. A
+-- registration asks before it stores one. SECURITY DEFINER, so it answers
+-- across tenants under RLS too; it says only yes or no.
+CREATE OR REPLACE FUNCTION shared.webauthn_credential_taken(p_cred_id bytea)
+RETURNS boolean
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = pg_catalog
+AS $$
+    SELECT EXISTS (SELECT 1 FROM shared.webauthn_credentials WHERE cred_id = p_cred_id);
+$$;
+
+REVOKE EXECUTE ON FUNCTION shared.webauthn_credential_taken(bytea) FROM PUBLIC;
+
 -- A new passkey, a rename or a revocation announces the key, once per
--- transaction (042's emitter), at commit: a rotation's copies are in the
--- event the new key's insert announces.
+-- transaction (042's emitter), at commit.
 CREATE OR REPLACE FUNCTION system.trg_emit_webauthn_replication_event()
 RETURNS TRIGGER
 LANGUAGE plpgsql
@@ -278,4 +326,5 @@ BEGIN
     EXECUTE 'REVOKE EXECUTE ON FUNCTION system.reannounce_api_keys(text) FROM wslvault_app';
     -- DELETE for an erasure (051).
     GRANT SELECT, INSERT, UPDATE, DELETE ON shared.webauthn_credentials TO wslvault_app;
+    GRANT EXECUTE ON FUNCTION shared.webauthn_credential_taken(bytea) TO wslvault_app;
 END $$;
