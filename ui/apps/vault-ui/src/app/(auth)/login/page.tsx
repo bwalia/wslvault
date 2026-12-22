@@ -69,7 +69,9 @@ export default function LoginPage() {
         }
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Sign-in failed. Check the key and try again.')
+      setError(
+        (err instanceof Error && ceremonyError(err)) || 'Sign-in failed. Check the key and try again.',
+      )
     } finally {
       setLoading(false)
     }

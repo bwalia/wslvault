@@ -12,6 +12,8 @@
  * passed as sent; the server asks for none that carry binary values.
  */
 
+import { ApiError } from '@/lib/fetcher'
+
 type Json = Record<string, unknown>
 
 export function base64urlToBuffer(value: string): ArrayBuffer {
@@ -78,6 +80,20 @@ function requestOptions(options: unknown): PublicKeyCredentialRequestOptions {
   } as unknown as PublicKeyCredentialRequestOptions
 }
 
+/** The server's refusals that a person can act on, by `code`. */
+const REFUSALS: Record<string, string> = {
+  passkey_not_accepted: 'That passkey was not accepted.',
+  passkey_needs_api_key:
+    'This key has administrator rights, so a passkey alone cannot sign it in. Enter the API key, then confirm with your passkey.',
+  passkey_revoked:
+    'This passkey looks copied, so the vault has turned it off. Sign in with your API key and another passkey or your authenticator app.',
+  passkeys_disabled:
+    'This key signs in with a passkey, and passkeys are turned off on this vault. Ask an administrator.',
+  challenge_expired: 'That took too long. Try again.',
+  busy: 'The vault is busy. Try again in a moment.',
+  unavailable: 'Passkeys are unavailable right now. Try again shortly.',
+}
+
 /**
  * What a failed ceremony means to the person, or null when they cancelled.
  *
@@ -86,6 +102,7 @@ function requestOptions(options: unknown): PublicKeyCredentialRequestOptions {
  * probe which accounts a device holds. None of them is worth an alarm.
  */
 export function ceremonyError(err: unknown): string | null {
+  if (err instanceof ApiError && err.code && REFUSALS[err.code]) return REFUSALS[err.code]
   if (err instanceof DOMException) {
     switch (err.name) {
       case 'NotAllowedError':
