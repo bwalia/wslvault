@@ -13,6 +13,7 @@ path = "src/main.rs"
 [dependencies]
 wslvault-core = { path = "../../crates/wslvault-core" }
 wslvault-storage = { path = "../../crates/wslvault-storage" }
+webauthn-rs = { workspace = true }
 tokio = { workspace = true }
 tonic = { workspace = true }
 prost = { workspace = true }
@@ -51,6 +52,8 @@ utoipa-swagger-ui = { workspace = true }
 # Generates the RSA key the Azure login tests sign with, once per run, so no
 # key material is kept in the repository.
 rsa = { workspace = true }
+# A software passkey, to run real registrations and sign-ins in tests.
+webauthn-authenticator-rs = { workspace = true }
 
 [build-dependencies]
 tonic-build = { workspace = true }

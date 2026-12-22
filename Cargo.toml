@@ -57,6 +57,9 @@ hkdf = "0.12"
 argon2 = "0.5"
 rsa = { version = "0.9", features = ["sha2"] }
 p256 = { version = "0.13", features = ["ecdsa"] }
+# Passkeys (WebAuthn relying party). Pure Rust crypto, no OpenSSL.
+webauthn-rs = { version = "0.6.3", features = ["conditional-ui"] }
+webauthn-authenticator-rs = { version = "0.6.3", default-features = false, features = ["softpasskey"] }
 jsonwebtoken = "9.3"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["json", "env-filter"] }
