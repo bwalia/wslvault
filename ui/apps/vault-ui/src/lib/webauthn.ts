@@ -160,6 +160,15 @@ export function quietPrompt(): void {
   }
 }
 
+/** Undo `quietPrompt`: for a sign-out whose point is to sign straight back in. */
+export function allowPrompt(): void {
+  try {
+    window.sessionStorage.removeItem(QUIET_KEY)
+  } catch {
+    // Storage blocked: the prompt stays shut, and the button still works.
+  }
+}
+
 /** How soon a refusal must come to mean the browser showed no prompt at all:
  *  a person takes longer than this to dismiss one. */
 const UNSHOWN_MS = 800

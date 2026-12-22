@@ -25,7 +25,7 @@ import { VaultDoor } from '@/components/VaultDoor'
 import { OtpInput } from '@/components/ui/OtpInput'
 
 export default function LoginPage() {
-  const { login, verifyMfa, verifyPasskey, signInWithPasskey } = useAuth()
+  const { login, verifyMfa, verifyPasskey, signInWithPasskey, isAuthenticated } = useAuth()
   const [apiKey, setApiKey] = useState('')
   const [show, setShow] = useState(false)
   const [loading, setLoading] = useState(false)
@@ -34,6 +34,9 @@ export default function LoginPage() {
   const [pending, setPending] = useState<MfaChallenge | null>(null)
   /** Set when the browser wants one more click to show its passkey prompt. */
   const [resume, setResume] = useState<(() => Promise<void>) | null>(null)
+  /** Whether the page has opened (or should no longer open) the passkey
+   *  prompt by itself: once per page at most. */
+  const autoTried = useRef(false)
   const challenge = pending?.challenge ?? null
   /**
    * Whether this vault offers passkeys, and this browser can use them. Asked
@@ -73,8 +76,10 @@ export default function LoginPage() {
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault()
     setError('')
-    // A key sign-in replaces any passkey sign-in left waiting for a click.
+    // A key sign-in replaces any passkey sign-in left waiting for a click,
+    // and one the page would otherwise open by itself.
     setResume(null)
+    autoTried.current = true
     setLoading(true)
     try {
       const result = await login(apiKey)
@@ -191,8 +196,13 @@ export default function LoginPage() {
         await signInWithPasskey()
       } catch (err) {
         // Dismissed (a refusal with no prompt shown is `TapAgain` instead):
-        // not by itself again in this tab.
-        if (auto && err instanceof DOMException) quietPrompt()
+        // not by itself again, in this tab or any other, until a passkey
+        // signs in here again. Its passkey may be gone from this device, or
+        // the person at this browser may not be the one who added it.
+        if (auto && err instanceof DOMException) {
+          quietPrompt()
+          forgetPasskeyDevice()
+        }
         passkeyFailed(err)
       } finally {
         setLoading(false)
@@ -208,12 +218,12 @@ export default function LoginPage() {
    * or a dismissal in this tab. Where the browser will not open it unasked
    * (Safari, at times), the one-press Continue button is left instead.
    */
-  const autoTried = useRef(false)
   useEffect(() => {
-    if (!passkeysOn || autoTried.current || !passkeyDevice() || promptQuiet()) return
+    if (isAuthenticated || !passkeysOn || autoTried.current) return
+    if (!passkeyDevice() || promptQuiet()) return
     autoTried.current = true
     void passkeySignIn(true)
-  }, [passkeysOn, passkeySignIn])
+  }, [isAuthenticated, passkeysOn, passkeySignIn])
 
   /** The same sign-in, its prompt opened by this click. Nothing is awaited
    *  before `go()`, which would lose the click again. */
@@ -450,7 +460,7 @@ export default function LoginPage() {
                 {resume ? (
                   <>
                     <p className="text-sm text-ink-muted text-center">
-                      Your browser needs one more press to open the passkey prompt.
+                      Press Continue to open your passkey prompt.
                     </p>
                     <Button
                       type="button"
