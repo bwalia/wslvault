@@ -405,7 +405,7 @@ pub async fn handle_register_start(
     // so a device holds one entry for the account rather than one per key.
     let user_handle = handle.unwrap_or_else(Uuid::new_v4);
     let (key_name, slug, display) = names;
-    let exclude = existing.iter().map(|p| p.cred_id.clone().into()).collect();
+    let exclude = existing.iter().map(|p| p.cred_id.clone()).collect();
     let (mut options, reg) = match passkeys.webauthn.start_passkey_registration(
         user_handle,
         &format!("{key_name}@{slug}"),
@@ -1017,5 +1017,471 @@ mod tests {
             Passkeys::new("vault.example.com", "https://evil.example.net", "V").is_err(),
             "the origin must be the RP ID or under it"
         );
+    }
+}
+
+/// The whole flow through the router, with a software authenticator. Needs
+/// Postgres with the migrations applied; skipped when DATABASE_URL is unset.
+#[cfg(test)]
+mod flow_tests {
+    use super::*;
+    use crate::api_keys::{router, AdminAuth, ApiKeyCreateRequest, ApiKeyManager};
+    use crate::token::TokenManager;
+    use axum::body::Body;
+    use tower::ServiceExt;
+    use webauthn_authenticator_rs::{softpasskey::SoftPasskey, WebauthnAuthenticator};
+    use webauthn_rs_proto::ResidentKeyRequirement;
+    use wslvault_storage::pool::DbPool;
+
+    /// What every test here sets `VAULT_JWT_SECRET` to, so they do not race.
+    const SECRET: &str = "test-secret-that-is-at-least-32-bytes!!";
+    const ORIGIN: &str = "https://vault.example.com";
+
+    struct Harness {
+        pool: DbPool,
+        state: ApiKeyState,
+        tenant: Uuid,
+    }
+
+    impl Harness {
+        async fn new(enabled: bool) -> Option<Self> {
+            let url = std::env::var("DATABASE_URL").ok()?;
+            std::env::set_var("VAULT_JWT_SECRET", SECRET);
+            let config = wslvault_core::config::DatabaseConfig {
+                url,
+                ..Default::default()
+            };
+            let pool = DbPool::connect(&config).await.expect("connect");
+            let tenant = Uuid::now_v7();
+            let mut setup = pool.begin_cross_tenant("test setup").await.unwrap();
+            sqlx::query(
+                "INSERT INTO system.tenants (id, slug, display_name, tier, root_key_id)
+                 VALUES ($1, $2, 'Passkey Test', 'shared', 'test')",
+            )
+            .bind(tenant)
+            .bind(format!("pk-{tenant}"))
+            .execute(setup.conn())
+            .await
+            .unwrap();
+            setup.commit().await.unwrap();
+            let state = ApiKeyState {
+                manager: ApiKeyManager::with_pool(pool.clone()),
+                token_manager: TokenManager::new(SECRET.as_bytes()),
+                signing_keys: None,
+                mfa_pool: Some(pool.clone()),
+                crypto: None,
+                challenges: crate::mfa::ChallengeStore::new(),
+                passkeys: enabled
+                    .then(|| Passkeys::new("vault.example.com", ORIGIN, "WSLVault").unwrap()),
+            };
+            Some(Self {
+                pool,
+                state,
+                tenant,
+            })
+        }
+
+        async fn key(&self, name: &str) -> (Uuid, String) {
+            let created = self
+                .state
+                .manager
+                .create_key(
+                    ApiKeyCreateRequest {
+                        name: name.into(),
+                        tenant_id: self.tenant.to_string(),
+                        policies: Some(vec!["read".into()]),
+                        path_prefixes: None,
+                        expires_in_seconds: None,
+                        rate_limit_per_minute: None,
+                        is_superuser: false,
+                        mfa_required: false,
+                    },
+                    "op",
+                )
+                .await
+                .unwrap();
+            (created.id, created.key)
+        }
+
+        async fn call(
+            &self,
+            method: &str,
+            uri: &str,
+            token: Option<&str>,
+            body: Option<serde_json::Value>,
+        ) -> (StatusCode, serde_json::Value) {
+            let app = router(
+                self.state.clone(),
+                AdminAuth::new(TokenManager::new(SECRET.as_bytes()), None, "admin"),
+            );
+            let mut req = axum::http::Request::builder().method(method).uri(uri);
+            if let Some(t) = token {
+                req = req.header("authorization", format!("Bearer {t}"));
+            }
+            let req = match body {
+                Some(b) => req
+                    .header("content-type", "application/json")
+                    .body(Body::from(b.to_string())),
+                None => req.body(Body::empty()),
+            }
+            .unwrap();
+            let resp = app.oneshot(req).await.unwrap();
+            let status = resp.status();
+            let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            let json = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+            (status, json)
+        }
+
+        /// Sign in with the API key alone (it has no second factor yet).
+        async fn session(&self, api_key: &str) -> String {
+            let (status, body) = self
+                .call(
+                    "POST",
+                    "/v1/auth/api-key",
+                    None,
+                    Some(serde_json::json!({ "api_key": api_key })),
+                )
+                .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            body["token"].as_str().unwrap().to_string()
+        }
+
+        /// Register a passkey on the session's key. Returns the credential's
+        /// base64url id, as a browser names it, and the user handle.
+        async fn register(
+            &self,
+            authenticator: &mut SoftPasskey,
+            token: &str,
+            label: &str,
+        ) -> (serde_json::Value, serde_json::Value) {
+            let (status, body) = self
+                .call("POST", "/v1/auth/passkeys/registration", Some(token), None)
+                .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let mut options: CreationChallengeResponse =
+                serde_json::from_value(body["options"].clone()).unwrap();
+            let selection = options.public_key.authenticator_selection.as_mut().unwrap();
+            assert_eq!(
+                selection.resident_key,
+                Some(ResidentKeyRequirement::Required)
+            );
+            // The software authenticator cannot store a credential; a
+            // platform passkey always does.
+            selection.require_resident_key = false;
+            selection.resident_key = None;
+            let user_handle = serde_json::json!(base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .encode(&options.public_key.user.id));
+            let credential = authenticator
+                .do_registration(Url::parse(ORIGIN).unwrap(), options)
+                .unwrap();
+            let id = serde_json::to_value(&credential.id).unwrap();
+            let (status, body) = self
+                .call(
+                    "POST",
+                    "/v1/auth/passkeys",
+                    Some(token),
+                    Some(serde_json::json!({
+                        "challenge": body["challenge"],
+                        "label": label,
+                        "credential": credential,
+                    })),
+                )
+                .await;
+            assert_eq!(status, StatusCode::CREATED, "{body}");
+            (id, user_handle)
+        }
+
+        async fn cleanup(self) {
+            let mut c = self.pool.begin_cross_tenant("test cleanup").await.unwrap();
+            for sql in [
+                "DELETE FROM shared.api_keys WHERE tenant_id = $1",
+                "DELETE FROM system.tenants WHERE id = $1",
+            ] {
+                sqlx::query(sql)
+                    .bind(self.tenant)
+                    .execute(c.conn())
+                    .await
+                    .unwrap();
+            }
+            c.commit().await.unwrap();
+        }
+    }
+
+    fn assertion(
+        authenticator: &mut SoftPasskey,
+        options: &serde_json::Value,
+    ) -> serde_json::Value {
+        let options: RequestChallengeResponse = serde_json::from_value(options.clone()).unwrap();
+        let credential = authenticator
+            .do_authentication(Url::parse(ORIGIN).unwrap(), options)
+            .unwrap();
+        serde_json::to_value(credential).unwrap()
+    }
+
+    /// The same session token, issued `secs` earlier.
+    fn aged(token: &str, secs: i64) -> String {
+        let payload = token.split('.').nth(1).unwrap();
+        let mut claims: serde_json::Value = serde_json::from_slice(
+            &base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(payload)
+                .unwrap(),
+        )
+        .unwrap();
+        claims["iat"] = (claims["iat"].as_i64().unwrap() - secs).into();
+        jsonwebtoken::encode(
+            &jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256),
+            &claims,
+            &jsonwebtoken::EncodingKey::from_secret(SECRET.as_bytes()),
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_passkey_is_registered_and_then_required() {
+        let Some(h) = Harness::new(true).await else {
+            return;
+        };
+        let (key_id, api_key) = h.key("laptop").await;
+        let token = h.session(&api_key).await;
+
+        // Adding one needs a recent sign-in.
+        let (status, body) = h
+            .call(
+                "POST",
+                "/v1/auth/passkeys/registration",
+                Some(&aged(&token, 600)),
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+        assert_eq!(body["code"], "reauth_required");
+
+        let mut laptop = SoftPasskey::new(true);
+        let (laptop_id, _) = h.register(&mut laptop, &token, "Laptop").await;
+
+        // The key now needs a second factor, and the passkey is offered.
+        let (status, body) = h
+            .call(
+                "POST",
+                "/v1/auth/api-key",
+                None,
+                Some(serde_json::json!({ "api_key": api_key })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["mfa_required"], true);
+        assert_eq!(body["methods"], serde_json::json!(["passkey"]));
+        let allowed = &body["passkey"]["publicKey"]["allowCredentials"];
+        assert_eq!(allowed.as_array().unwrap().len(), 1);
+        assert_eq!(allowed[0]["id"], laptop_id);
+
+        let challenge = body["challenge"].clone();
+        let credential = assertion(&mut laptop, &body["passkey"]);
+        let finish = serde_json::json!({ "challenge": challenge, "credential": credential });
+        let (status, body) = h
+            .call("POST", "/v1/auth/mfa/passkey", None, Some(finish.clone()))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["tenant_id"], h.tenant.to_string());
+        let token = body["token"].as_str().unwrap().to_string();
+
+        // Single use.
+        let (status, _) = h
+            .call("POST", "/v1/auth/mfa/passkey", None, Some(finish))
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        // A signature that does not verify is refused, and spends the login.
+        let (_, body) = h
+            .call(
+                "POST",
+                "/v1/auth/api-key",
+                None,
+                Some(serde_json::json!({ "api_key": api_key })),
+            )
+            .await;
+        let mut forged = assertion(&mut laptop, &body["passkey"]);
+        forged["response"]["signature"] = serde_json::json!("MEUCIQDvAAAA");
+        let (status, refused) = h
+            .call(
+                "POST",
+                "/v1/auth/mfa/passkey",
+                None,
+                Some(serde_json::json!({ "challenge": body["challenge"], "credential": forged })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{refused}");
+        assert_eq!(refused["code"], "passkey_not_accepted");
+        let (status, _) = h
+            .call(
+                "POST",
+                "/v1/auth/mfa/totp",
+                None,
+                Some(serde_json::json!({ "challenge": body["challenge"], "code": "123456" })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "the challenge is spent");
+
+        // The API key alone cannot add an authenticator app beside it.
+        let (status, body) = h
+            .call(
+                "POST",
+                "/v1/auth/mfa/totp/enroll",
+                None,
+                Some(serde_json::json!({ "api_key": api_key })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["code"], "passkey_enrolled");
+
+        let (status, body) = h
+            .call("GET", "/v1/auth/mfa/totp/status", Some(&token), None)
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["passkeys"], 1);
+        assert_eq!(body["passkeys_enabled"], true);
+
+        // A second one, then sign in with it and nothing else.
+        let mut phone = SoftPasskey::new(true);
+        let (phone_id, user_handle) = h.register(&mut phone, &token, "Phone").await;
+        let (status, body) = h
+            .call("POST", "/v1/auth/passkey/challenge", None, None)
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(body["options"].get("mediation").is_none());
+        let mut options = body["options"].clone();
+        // A platform passkey finds itself; the software one must be told.
+        options["publicKey"]["allowCredentials"] =
+            serde_json::json!([{ "type": "public-key", "id": phone_id }]);
+        let mut credential = assertion(&mut phone, &options);
+        credential["response"]["userHandle"] = user_handle.clone();
+        let (status, body) = h
+            .call(
+                "POST",
+                "/v1/auth/passkey",
+                None,
+                Some(
+                    serde_json::json!({ "challenge": body["challenge"], "credential": credential }),
+                ),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["tenant_id"], h.tenant.to_string());
+
+        // A handle that is not the passkey's finds nothing.
+        let (_, body) = h
+            .call("POST", "/v1/auth/passkey/challenge", None, None)
+            .await;
+        let mut options = body["options"].clone();
+        options["publicKey"]["allowCredentials"] =
+            serde_json::json!([{ "type": "public-key", "id": phone_id }]);
+        let mut credential = assertion(&mut phone, &options);
+        credential["response"]["userHandle"] = serde_json::json!(
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(Uuid::new_v4().as_bytes())
+        );
+        let (status, _) = h
+            .call(
+                "POST",
+                "/v1/auth/passkey",
+                None,
+                Some(
+                    serde_json::json!({ "challenge": body["challenge"], "credential": credential }),
+                ),
+            )
+            .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        // Listed, renamed, removed; the last factor stays.
+        let (status, body) = h.call("GET", "/v1/auth/passkeys", Some(&token), None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let listed = body["passkeys"].as_array().unwrap().clone();
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0]["label"], "Laptop");
+        assert!(listed[0].get("passkey").is_none(), "no key material");
+        let laptop_hex = listed[0]["id"].as_str().unwrap().to_string();
+        let phone_hex = listed[1]["id"].as_str().unwrap().to_string();
+
+        let (status, body) = h
+            .call(
+                "PATCH",
+                &format!("/v1/auth/passkeys/{laptop_hex}"),
+                Some(&token),
+                Some(serde_json::json!({ "label": "Work laptop" })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+
+        let (status, body) = h
+            .call(
+                "DELETE",
+                &format!("/v1/auth/passkeys/{laptop_hex}"),
+                Some(&aged(&token, 600)),
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+        let (status, body) = h
+            .call(
+                "DELETE",
+                &format!("/v1/auth/passkeys/{laptop_hex}"),
+                Some(&token),
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+        let (status, body) = h
+            .call(
+                "DELETE",
+                &format!("/v1/auth/passkeys/{phone_hex}"),
+                Some(&token),
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["code"], "last_factor");
+
+        // A credential id is registered once, across every key and tenant.
+        let mut scope = h.pool.begin_tenant(&TenantId(h.tenant)).await.unwrap();
+        let mut row = webauthn_store::list(scope.conn(), key_id)
+            .await
+            .unwrap()
+            .remove(0);
+        drop(scope);
+        let (other, _) = h.key("other").await;
+        row.api_key_id = other;
+        let mut scope = h.pool.begin_tenant(&TenantId(h.tenant)).await.unwrap();
+        let refused = webauthn_store::add(scope.conn(), &row).await;
+        assert!(
+            matches!(refused, Err(wslvault_core::VaultError::ValidationError { ref field, .. }) if field == "passkey"),
+            "{refused:?}"
+        );
+        drop(scope);
+
+        h.cleanup().await;
+    }
+
+    #[tokio::test]
+    async fn switched_off_the_routes_are_not_there() {
+        let Some(h) = Harness::new(false).await else {
+            return;
+        };
+        let (_, api_key) = h.key("laptop").await;
+        let token = h.session(&api_key).await;
+        for (method, uri) in [
+            ("GET", "/v1/auth/passkeys"),
+            ("POST", "/v1/auth/passkeys/registration"),
+            ("POST", "/v1/auth/passkey/challenge"),
+        ] {
+            let (status, body) = h.call(method, uri, Some(&token), None).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{uri}: {body}");
+        }
+        let (status, body) = h
+            .call("GET", "/v1/auth/mfa/totp/status", Some(&token), None)
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["passkeys_enabled"], false);
+        h.cleanup().await;
     }
 }

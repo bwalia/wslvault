@@ -2738,6 +2738,30 @@ pub async fn handle_mfa_enroll(
         Err(e) => return e.into_response(),
     };
 
+    // Refused before anything is made. Confirm checks again, under the key's
+    // row lock, for a passkey added while this enrolment is pending.
+    if let Some(pool) = state.mfa_pool.as_ref().filter(|_| state.passkeys.is_some()) {
+        let held = async {
+            let mut scope = mfa_scope(pool, &validated.tenant_id).await?;
+            holds_passkey(&state, scope.conn(), validated.key_id)
+                .await
+                .map_err(|e| e.to_string())
+        }
+        .await;
+        match held {
+            Ok(false) => {}
+            Ok(true) => return passkey_holds_the_key(),
+            Err(e) => {
+                error!(error = %e, "could not read the key's passkeys");
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(serde_json::json!({ "message": "MFA is temporarily unavailable" })),
+                )
+                    .into_response();
+            }
+        }
+    }
+
     let (Some(pool), Some(crypto)) = (state.mfa_pool.as_ref(), state.crypto.as_ref()) else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -2801,19 +2825,6 @@ pub async fn handle_mfa_enroll(
                 .into_response();
         }
     };
-
-    match holds_passkey(&state, scope.conn(), validated.key_id).await {
-        Ok(false) => {}
-        Ok(true) => return passkey_holds_the_key(),
-        Err(e) => {
-            error!(error = %e, "could not read the key's passkeys");
-            return (
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(serde_json::json!({ "message": "MFA is temporarily unavailable" })),
-            )
-                .into_response();
-        }
-    }
 
     if let Err(e) = wslvault_storage::mfa_store::upsert_pending(
         scope.conn(),
