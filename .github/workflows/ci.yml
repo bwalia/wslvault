@@ -191,6 +191,29 @@ jobs:
             psql --no-psqlrc --set ON_ERROR_STOP=1 --quiet -f "$f"
           done
 
+      # The deploy's migrate Job runs as the database's owner, who is not a
+      # superuser. A migration that needs more passes the step above, which
+      # runs as one, and then fails every deploy: 059 did, on INT. So the
+      # chart's copies are applied again as such an owner, each file in its
+      # own transaction, as migrate.sh applies them.
+      - name: Apply the chart's migrations as a non-superuser owner
+        env:
+          PGHOST: localhost
+          PGPORT: "5432"
+          PGUSER: wslvault
+          PGDATABASE: wslvault_test
+          PGPASSWORD: testpassword
+        run: |
+          set -euo pipefail
+          psql --no-psqlrc --set ON_ERROR_STOP=1 --quiet \
+            -c "CREATE ROLE wslvault_owner LOGIN NOSUPERUSER NOBYPASSRLS PASSWORD 'ownerpassword'" \
+            -c "CREATE DATABASE wslvault_owned OWNER wslvault_owner"
+          export PGUSER=wslvault_owner PGPASSWORD=ownerpassword PGDATABASE=wslvault_owned
+          for f in deploy/helm/wslvault/files/migrations/[0-9]*.sql; do
+            echo "applying $f"
+            psql --no-psqlrc --set ON_ERROR_STOP=1 --quiet --single-transaction -f "$f"
+          done
+
       - name: Run tests
         env:
           DATABASE_URL: postgres://wslvault:testpassword@localhost:5432/wslvault_test

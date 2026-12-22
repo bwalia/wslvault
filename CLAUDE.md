@@ -247,7 +247,7 @@ transit keys are wrapped by crypto-service (AAD `wslvault:transit-key:{tenant}:{
   - Never use `middleware::TenantContext`. It trusts raw headers; it is dead code and a foot-gun.
 - **Every new DB call** goes through a `ScopedTx`, following the RLS pattern above.
 - **Don't swallow errors.** The dominant bug class here is reporting success while doing nothing: a trait returns `Option`/`Vec`/`()`, so the Postgres impl logs and drops the error. Return `Result`. Postgres paths run only in prod; in-memory paths are the only ones with tests.
-- **New migration**: give it the next `NNN_` number and put it in **both** migration dirs. Helm's `migrate.sh` keeps a ledger in `system.schema_migrations`. Every pod that uses the database waits in an init container until the ledger holds every migration in the chart, and the old pods keep serving until then (a failed Job holds the rollout: `deploy/gitops/README.md`), so a migration must keep the previous release's code working. Don't add `FORCE ROW LEVEL SECURITY` yet.
+- **New migration**: give it the next `NNN_` number and put it in **both** migration dirs. Helm's `migrate.sh` keeps a ledger in `system.schema_migrations`. Every pod that uses the database waits in an init container until the ledger holds every migration in the chart, and the old pods keep serving until then (a failed Job holds the rollout: `deploy/gitops/README.md`), so a migration must keep the previous release's code working. `migrate.sh` runs as the database's owner, **not a superuser**, so a migration must not need one: for example, no `SET app.*` (a custom parameter) on a function, which is what failed 059 on INT. Test Suite applies the chart's copies as such an owner. Don't add `FORCE ROW LEVEL SECURITY` yet.
 - **Secrets**: never read or print `.env.local` (from `scripts/gen-local-secrets.sh`) or `.local-login` (from `scripts/seed-local.sh`).
 - **Commits**: don't commit or push unless asked. Branch off `main`.
 
@@ -294,7 +294,7 @@ Stable, MSRV 1.94. rustfmt `max_width = 100`.
 
 Run `postgres:16-alpine` and pipe each file through `psql -v ON_ERROR_STOP=1`.
 
-The `POSTGRES_USER` role is superuser with bypassrls, so **test RLS as a separate non-superuser role**.
+The `POSTGRES_USER` role is superuser with bypassrls, so **test RLS as a separate non-superuser role**, and apply new migrations as a non-superuser database owner, as the deploy does.
 
 ### UI
 
