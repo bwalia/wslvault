@@ -1,7 +1,9 @@
 //! Passkeys (WebAuthn credentials) of API keys — `shared.webauthn_credentials` (059).
 //!
 //! Only public keys are stored: a passkey's private key never leaves the
-//! authenticator. Each function takes the caller's scoped connection.
+//! authenticator. Each function takes the caller's scoped connection, and
+//! names the tenant as well as the key: RLS is not enforced yet (CLAUDE.md),
+//! so the tenant filter is what keeps one tenant's scope off another's rows.
 
 use sqlx::PgConnection;
 use uuid::Uuid;
@@ -35,28 +37,56 @@ fn db_err(what: &str, e: sqlx::Error) -> VaultError {
 /// The key's live passkeys, oldest first.
 pub async fn list(
     conn: &mut PgConnection,
+    tenant_id: Uuid,
     api_key_id: Uuid,
 ) -> Result<Vec<StoredPasskey>, VaultError> {
     sqlx::query_as(&format!(
         "SELECT {COLUMNS} FROM shared.webauthn_credentials
-          WHERE api_key_id = $1 AND revoked_at IS NULL ORDER BY created_at, cred_id"
+          WHERE tenant_id = $1 AND api_key_id = $2 AND revoked_at IS NULL
+          ORDER BY created_at, cred_id"
     ))
+    .bind(tenant_id)
     .bind(api_key_id)
     .fetch_all(&mut *conn)
     .await
     .map_err(|e| db_err("read the passkeys", e))
 }
 
+/// One live passkey of the key, locked until the caller's transaction ends:
+/// a sign-in verifies against it and stores its new counter, so two sign-ins
+/// with one passkey are checked one after the other. `None` if the key holds
+/// no such live passkey (removed since the sign-in began, say).
+pub async fn lock_passkey(
+    conn: &mut PgConnection,
+    tenant_id: Uuid,
+    api_key_id: Uuid,
+    cred_id: &[u8],
+) -> Result<Option<StoredPasskey>, VaultError> {
+    sqlx::query_as(&format!(
+        "SELECT {COLUMNS} FROM shared.webauthn_credentials
+          WHERE tenant_id = $1 AND api_key_id = $2 AND cred_id = $3 AND revoked_at IS NULL
+          FOR UPDATE"
+    ))
+    .bind(tenant_id)
+    .bind(api_key_id)
+    .bind(cred_id)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(|e| db_err("lock the passkey", e))
+}
+
 /// The user handle the key's passkeys share, revoked ones included, if it
 /// has any.
 pub async fn user_handle(
     conn: &mut PgConnection,
+    tenant_id: Uuid,
     api_key_id: Uuid,
 ) -> Result<Option<Uuid>, VaultError> {
     sqlx::query_scalar(
         "SELECT user_handle FROM shared.webauthn_credentials
-          WHERE api_key_id = $1 ORDER BY created_at LIMIT 1",
+          WHERE tenant_id = $1 AND api_key_id = $2 ORDER BY created_at LIMIT 1",
     )
+    .bind(tenant_id)
     .bind(api_key_id)
     .fetch_optional(&mut *conn)
     .await
@@ -146,15 +176,17 @@ pub async fn lock_key(
 /// ahead (059). `false` if the key holds no such live passkey.
 pub async fn rename(
     conn: &mut PgConnection,
+    tenant_id: Uuid,
     api_key_id: Uuid,
     cred_id: &[u8],
     label: &str,
 ) -> Result<bool, VaultError> {
     let done = sqlx::query(
         "UPDATE shared.webauthn_credentials
-            SET label = $3
-          WHERE api_key_id = $1 AND cred_id = $2 AND revoked_at IS NULL",
+            SET label = $4
+          WHERE tenant_id = $1 AND api_key_id = $2 AND cred_id = $3 AND revoked_at IS NULL",
     )
+    .bind(tenant_id)
     .bind(api_key_id)
     .bind(cred_id)
     .bind(label)
@@ -168,13 +200,15 @@ pub async fn rename(
 /// live passkey.
 pub async fn revoke(
     conn: &mut PgConnection,
+    tenant_id: Uuid,
     api_key_id: Uuid,
     cred_id: &[u8],
 ) -> Result<bool, VaultError> {
     let done = sqlx::query(
         "UPDATE shared.webauthn_credentials SET revoked_at = now()
-          WHERE api_key_id = $1 AND cred_id = $2 AND revoked_at IS NULL",
+          WHERE tenant_id = $1 AND api_key_id = $2 AND cred_id = $3 AND revoked_at IS NULL",
     )
+    .bind(tenant_id)
     .bind(api_key_id)
     .bind(cred_id)
     .execute(&mut *conn)
@@ -184,25 +218,28 @@ pub async fn revoke(
 }
 
 /// Store a sign-in: the passkey document with its new counter, and when.
-/// Neither is announced to other regions.
+/// Neither is announced to other regions. `false` if the passkey is no
+/// longer live: the sign-in must then fail.
 pub async fn record_use(
     conn: &mut PgConnection,
+    tenant_id: Uuid,
     api_key_id: Uuid,
     cred_id: &[u8],
     passkey: Option<&serde_json::Value>,
-) -> Result<(), VaultError> {
-    sqlx::query(
+) -> Result<bool, VaultError> {
+    let done = sqlx::query(
         "UPDATE shared.webauthn_credentials
-            SET passkey = COALESCE($3, passkey), last_used_at = now()
-          WHERE api_key_id = $1 AND cred_id = $2",
+            SET passkey = COALESCE($4, passkey), last_used_at = now()
+          WHERE tenant_id = $1 AND api_key_id = $2 AND cred_id = $3 AND revoked_at IS NULL",
     )
+    .bind(tenant_id)
     .bind(api_key_id)
     .bind(cred_id)
     .bind(passkey)
     .execute(&mut *conn)
     .await
     .map_err(|e| db_err("record the passkey's use", e))?;
-    Ok(())
+    Ok(done.rows_affected() == 1)
 }
 
 /// The live passkeys with this credential id and user handle, of live keys
@@ -237,13 +274,15 @@ pub async fn find_for_sign_in(
 /// key's name and its tenant's slug and display name.
 pub async fn account_names(
     conn: &mut PgConnection,
+    tenant_id: Uuid,
     api_key_id: Uuid,
 ) -> Result<Option<(String, String, String)>, VaultError> {
     sqlx::query_as(
         "SELECT k.name, t.slug, t.display_name
            FROM shared.api_keys k JOIN system.tenants t ON t.id = k.tenant_id
-          WHERE k.id = $1",
+          WHERE k.tenant_id = $1 AND k.id = $2",
     )
+    .bind(tenant_id)
     .bind(api_key_id)
     .fetch_optional(&mut *conn)
     .await

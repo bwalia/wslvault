@@ -7,16 +7,29 @@
 //! browser binds every signature to this site, so a passkey cannot be
 //! phished the way a code can.
 //!
-//! Off unless `VAULT_WEBAUTHN_RP_ID` is set. Every route here then answers
-//! 404, and a key's passkeys count for nothing at login.
+//! Off unless `VAULT_WEBAUTHN_RP_ID` is set and per-tenant signing keys are
+//! configured; every route here then answers 404. A key that holds passkeys
+//! is held to them whether they are on or not: switched off, such a key
+//! signs in with its authenticator if it has one, and is otherwise refused
+//! (503), never let in on the API key alone.
+//!
+//! A superuser key, or one carrying the platform-admin policy, never signs
+//! in with a passkey alone: a synced passkey is only as safe as the account
+//! it syncs through. Its passkeys are its second factor, after the API key.
 //!
 //! Routes (all under `/v1/auth`, which the ingress sends to identity):
+//! - `GET /passkey`: whether passkeys are on (200) or not (404).
 //! - `POST /passkey/challenge`, `POST /passkey`: sign in with a passkey alone.
 //! - `POST /mfa/passkey`: a passkey as the second factor after an API key.
 //! - `GET /passkeys`, `POST /passkeys/registration`, `POST /passkeys`,
-//!   `PATCH`/`DELETE /passkeys/:id`: the caller's own passkeys, by session.
+//!   `PATCH`/`DELETE /passkeys/:id`: the caller's own passkeys, by a session
+//!   token this service signed with its own keys (EdDSA; HS256 is refused).
 
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{hash_map::Entry, BTreeMap, HashMap},
+    sync::Arc,
+    time::Duration,
+};
 
 use axum::{
     extract::{Path, State},
@@ -24,19 +37,18 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
-use base64::Engine as _;
 use serde::Deserialize;
 use tokio::sync::Mutex;
 use tracing::{error, info, warn};
 use uuid::Uuid;
 use webauthn_rs::prelude::{
-    CreationChallengeResponse, DiscoverableAuthentication, Passkey, PasskeyAuthentication,
-    PasskeyRegistration, PublicKeyCredential, RegisterPublicKeyCredential,
+    AuthenticationResult, CreationChallengeResponse, DiscoverableAuthentication, Passkey,
+    PasskeyAuthentication, PasskeyRegistration, PublicKeyCredential, RegisterPublicKeyCredential,
     RequestChallengeResponse, Url, Webauthn, WebauthnBuilder, WebauthnError,
 };
 use webauthn_rs_proto::ResidentKeyRequirement;
 use wslvault_core::types::tenant::TenantId;
-use wslvault_storage::{api_key_store, webauthn_store};
+use wslvault_storage::{api_key_store, tenant_scope::ScopedTx, webauthn_store};
 
 use crate::api_keys::{finish_login, ApiKeyError, ApiKeyState};
 
@@ -45,14 +57,19 @@ pub const ORIGINS_ENV: &str = "VAULT_WEBAUTHN_ORIGINS";
 pub const RP_NAME_ENV: &str = "VAULT_WEBAUTHN_RP_NAME";
 
 /// How long a started ceremony waits for the browser. Matches the MFA
-/// challenge it may belong to.
+/// challenge it may belong to, and is the timeout the browser is given.
 const CEREMONY_TTL_SECONDS: i64 = 120;
 
-/// Ceremonies held at once, of each kind. Starting a sign-in needs no
-/// credential, so those are bounded on their own: a flood of them cannot
-/// crowd out the second factor of a login that has passed its key check, or
-/// a registration. Past the bound a start answers 503 until some expire.
+/// Ceremonies held at once, of each kind: sign-ins, and the rest. Starting a
+/// sign-in needs no credential, so those are bounded on their own: a flood of
+/// them cannot crowd out the second factor of a login that has passed its key
+/// check, or a registration. Past the bound a start answers 503 until some
+/// expire.
 const MAX_CEREMONIES: usize = 10_000;
+
+/// Second factors and registrations held at once for one key, so that one
+/// leaked key or session cannot fill the store for everyone else.
+const MAX_CEREMONIES_PER_KEY: usize = 10;
 
 /// Adding or removing a passkey needs a session this young, so a stolen
 /// session token cannot quietly add the thief's passkey hours later.
@@ -69,13 +86,119 @@ enum Ceremony {
         state: PasskeyRegistration,
     },
     /// Keyed by the login's MFA challenge.
-    SecondFactor(PasskeyAuthentication),
+    SecondFactor {
+        key_id: Uuid,
+        state: PasskeyAuthentication,
+    },
     SignIn(DiscoverableAuthentication),
+}
+
+impl Ceremony {
+    /// The key it belongs to; `None` for a sign-in, which names none yet.
+    fn key(&self) -> Option<Uuid> {
+        match self {
+            Self::Register { key_id, .. } | Self::SecondFactor { key_id, .. } => Some(*key_id),
+            Self::SignIn(_) => None,
+        }
+    }
 }
 
 struct Held {
     ceremony: Ceremony,
     expires_at: i64,
+    seq: u64,
+}
+
+/// The ceremonies in flight, with what bounds them. Each operation costs
+/// O(log n): expired ceremonies are dropped in the order they expire.
+#[derive(Default)]
+struct Ceremonies {
+    held: HashMap<String, Held>,
+    /// `(expires_at, seq)` → id.
+    expiry: BTreeMap<(i64, u64), String>,
+    seq: u64,
+    sign_ins: usize,
+    others: usize,
+    per_key: HashMap<Uuid, usize>,
+}
+
+impl Ceremonies {
+    /// `false` if its kind, or its key, has too many in flight.
+    fn hold(&mut self, id: String, ceremony: Ceremony, now: i64) -> bool {
+        self.expire(now);
+        let key = ceremony.key();
+        let full = match key {
+            None => self.sign_ins >= MAX_CEREMONIES,
+            Some(k) => {
+                self.others >= MAX_CEREMONIES
+                    || self
+                        .per_key
+                        .get(&k)
+                        .is_some_and(|n| *n >= MAX_CEREMONIES_PER_KEY)
+            }
+        };
+        if full || self.held.contains_key(&id) {
+            return false;
+        }
+        self.added(key);
+        self.seq += 1;
+        let expires_at = now + CEREMONY_TTL_SECONDS;
+        self.expiry.insert((expires_at, self.seq), id.clone());
+        self.held.insert(
+            id,
+            Held {
+                ceremony,
+                expires_at,
+                seq: self.seq,
+            },
+        );
+        true
+    }
+
+    /// Single use: taking removes it.
+    fn take(&mut self, id: &str, now: i64) -> Option<Ceremony> {
+        let held = self.held.remove(id)?;
+        self.expiry.remove(&(held.expires_at, held.seq));
+        self.removed(held.ceremony.key());
+        (held.expires_at > now).then_some(held.ceremony)
+    }
+
+    fn expire(&mut self, now: i64) {
+        while let Some(next) = self.expiry.first_entry() {
+            if next.key().0 > now {
+                break;
+            }
+            let id = next.remove();
+            if let Some(held) = self.held.remove(&id) {
+                self.removed(held.ceremony.key());
+            }
+        }
+    }
+
+    fn added(&mut self, key: Option<Uuid>) {
+        match key {
+            None => self.sign_ins += 1,
+            Some(k) => {
+                self.others += 1;
+                *self.per_key.entry(k).or_default() += 1;
+            }
+        }
+    }
+
+    fn removed(&mut self, key: Option<Uuid>) {
+        match key {
+            None => self.sign_ins -= 1,
+            Some(k) => {
+                self.others -= 1;
+                if let Entry::Occupied(mut n) = self.per_key.entry(k) {
+                    *n.get_mut() -= 1;
+                    if *n.get() == 0 {
+                        n.remove();
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// The relying party, and the ceremonies in flight.
@@ -86,7 +209,7 @@ struct Held {
 #[derive(Clone)]
 pub struct Passkeys {
     webauthn: Arc<Webauthn>,
-    ceremonies: Arc<Mutex<HashMap<String, Held>>>,
+    ceremonies: Arc<Mutex<Ceremonies>>,
 }
 
 impl Passkeys {
@@ -124,7 +247,8 @@ impl Passkeys {
         };
         let mut builder = WebauthnBuilder::new(rp_id, first)
             .map_err(|e| format!("{RP_ID_ENV}={rp_id:?} does not suit {first}: {e}"))?
-            .rp_name(rp_name);
+            .rp_name(rp_name)
+            .timeout(Duration::from_secs(CEREMONY_TTL_SECONDS as u64));
         for url in rest {
             builder = builder.append_allowed_origin(url);
         }
@@ -137,41 +261,27 @@ impl Passkeys {
         })
     }
 
-    /// `false` if too many ceremonies of its kind are in flight.
+    /// `false` if too many ceremonies of its kind, or of its key, are in
+    /// flight.
     async fn hold(&self, id: String, ceremony: Ceremony) -> bool {
         let now = chrono::Utc::now().timestamp();
-        let public = matches!(ceremony, Ceremony::SignIn(_));
-        let mut held = self.ceremonies.lock().await;
-        held.retain(|_, h| h.expires_at > now);
-        let alike = held
-            .values()
-            .filter(|h| matches!(h.ceremony, Ceremony::SignIn(_)) == public)
-            .count();
-        if alike >= MAX_CEREMONIES {
-            return false;
-        }
-        held.insert(
-            id,
-            Held {
-                ceremony,
-                expires_at: now + CEREMONY_TTL_SECONDS,
-            },
-        );
-        true
+        self.ceremonies.lock().await.hold(id, ceremony, now)
     }
 
     /// Single use: taking removes it.
     async fn take(&self, id: &str) -> Option<Ceremony> {
-        let held = self.ceremonies.lock().await.remove(id)?;
-        (held.expires_at > chrono::Utc::now().timestamp()).then_some(held.ceremony)
+        let now = chrono::Utc::now().timestamp();
+        self.ceremonies.lock().await.take(id, now)
     }
 
-    /// Start the passkey half of an MFA login over the key's `passkeys`,
-    /// under the login's `challenge`. The options for the browser, or `None`
-    /// if it could not start; the login can still take a code.
+    /// Start the passkey half of key `key_id`'s MFA login over its
+    /// `passkeys`, under the login's `challenge`. The options for the
+    /// browser, or `None` if it could not start; the login can still take a
+    /// code.
     pub(crate) async fn start_second_factor(
         &self,
         challenge: &str,
+        key_id: Uuid,
         passkeys: &[Passkey],
     ) -> Option<RequestChallengeResponse> {
         let (options, state) = match self.webauthn.start_passkey_authentication(passkeys) {
@@ -182,10 +292,13 @@ impl Passkeys {
             }
         };
         if !self
-            .hold(challenge.to_string(), Ceremony::SecondFactor(state))
+            .hold(
+                challenge.to_string(),
+                Ceremony::SecondFactor { key_id, state },
+            )
             .await
         {
-            warn!("too many passkey ceremonies in flight; offering codes only");
+            warn!(%key_id, "too many passkey ceremonies in flight; offering no passkey");
             return None;
         }
         Some(options)
@@ -246,6 +359,18 @@ fn not_accepted() -> Response {
     )
 }
 
+fn challenge_expired(message: &str) -> Response {
+    reply(StatusCode::FORBIDDEN, "challenge_expired", message)
+}
+
+fn busy() -> Response {
+    reply(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "busy",
+        "too many passkey requests in flight; try again shortly",
+    )
+}
+
 /// What a passkey looks like to its owner. Never the public key itself:
 /// nothing needs it.
 fn view(p: &webauthn_store::StoredPasskey) -> serde_json::Value {
@@ -262,16 +387,60 @@ fn view(p: &webauthn_store::StoredPasskey) -> serde_json::Value {
 // The caller
 // ---------------------------------------------------------------------------
 
-/// The caller's API key and tenant, from the session token. Only an API
-/// key's session has passkeys: the token's subject is the key's id.
-async fn caller(headers: &HeaderMap) -> Result<(Uuid, Uuid), Response> {
-    let identity = wslvault_core::auth::resolve_identity(headers)
-        .await
-        .map_err(|e| reply(StatusCode::UNAUTHORIZED, "unauthenticated", &e.to_string()))?;
-    let key = Uuid::parse_str(&identity.principal_id);
-    let tenant = Uuid::parse_str(identity.tenant_id.trim());
-    match (key, tenant) {
-        (Ok(k), Ok(t)) => Ok((k, t)),
+/// Who is managing passkeys: an API key's session.
+struct Caller {
+    key: Uuid,
+    tenant: Uuid,
+    /// When the session signed in (`iat`).
+    issued_at: i64,
+}
+
+impl Caller {
+    /// Whether the session signed in within the last `window` seconds.
+    fn signed_in_within(&self, window: i64, now: i64) -> bool {
+        self.issued_at <= now + 60 && now - self.issued_at <= window
+    }
+}
+
+fn unauthenticated(message: &str) -> Response {
+    reply(StatusCode::UNAUTHORIZED, "unauthenticated", message)
+}
+
+/// The caller, from a session token this service signed with its own
+/// per-tenant keys (EdDSA), and that is not revoked. HS256 is refused here:
+/// every service holds its secret, so any of them could forge a session for
+/// any key, add a passkey to it, and then sign in with that passkey alone.
+/// Only an API key's session has passkeys: the token's subject is the key's
+/// id.
+async fn caller(state: &ApiKeyState, headers: &HeaderMap) -> Result<Caller, Response> {
+    let Some(keys) = state.signing_keys.as_ref() else {
+        // `main` turns passkeys off without them; this is not reached.
+        return Err(unavailable(
+            "passkeys need per-tenant signing keys",
+            "none configured",
+        ));
+    };
+    let Some(token) = wslvault_core::auth::extract_token(headers) else {
+        return Err(unauthenticated("sign in first"));
+    };
+    let claims = keys.verify(&token).await.map_err(|e| {
+        warn!(error = %e, "passkey management refused a session token");
+        unauthenticated("the session is not valid; sign in again")
+    })?;
+    match wslvault_core::auth::is_token_revoked(&token, &claims.tenant_id, &claims.sub).await {
+        Ok(false) => {}
+        Ok(true) => return Err(unauthenticated("the session has ended; sign in again")),
+        Err(e) => return Err(unavailable("revocation lookup failed", e.0)),
+    }
+    match (
+        Uuid::parse_str(&claims.sub),
+        Uuid::parse_str(claims.tenant_id.trim()),
+    ) {
+        (Ok(key), Ok(tenant)) => Ok(Caller {
+            key,
+            tenant,
+            issued_at: claims.iat,
+        }),
         _ => Err(not_an_api_key()),
     }
 }
@@ -284,31 +453,11 @@ fn not_an_api_key() -> Response {
     )
 }
 
-/// Whether the session token in `headers` was issued within the last
-/// `window` seconds. Reads the token `resolve_identity` verified (the same
-/// header, by the same rule), so a second, unverified token cannot vouch for
-/// it.
-fn signed_in_within(headers: &HeaderMap, window: i64, now: i64) -> bool {
-    wslvault_core::auth::extract_token(headers)
-        .and_then(|t| issued_at(&t))
-        .is_some_and(|iat| iat <= now + 60 && now - iat <= window)
-}
-
-/// The `iat` claim of a JWT, unverified: the caller verified it.
-fn issued_at(token: &str) -> Option<i64> {
-    let payload = token.split('.').nth(1)?;
-    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(payload.trim_end_matches('='))
-        .ok()?;
-    serde_json::from_slice::<serde_json::Value>(&bytes)
-        .ok()?
-        .get("iat")?
-        .as_i64()
-}
-
+/// 403, not 401: the console signs out on any 401, and this session is
+/// still good for everything else.
 fn reauth_required() -> Response {
     reply(
-        StatusCode::UNAUTHORIZED,
+        StatusCode::FORBIDDEN,
         "reauth_required",
         "sign in again to change your passkeys",
     )
@@ -344,27 +493,42 @@ fn parse_cred_id(id: &str) -> Result<Vec<u8>, Response> {
         .ok_or_else(passkey_not_found)
 }
 
+async fn tenant_scope(state: &ApiKeyState, tenant: Uuid) -> Result<ScopedTx<'_>, Response> {
+    let Some(pool) = state.mfa_pool.as_ref() else {
+        return Err(unavailable("passkeys need a database", "no pool"));
+    };
+    pool.begin_tenant(&TenantId(tenant))
+        .await
+        .map_err(|e| unavailable("could not open the tenant scope", e))
+}
+
 // ---------------------------------------------------------------------------
 // Managing one's own passkeys
 // ---------------------------------------------------------------------------
+
+/// `GET /v1/auth/passkey` — whether passkeys are on here, so the sign-in
+/// page offers them only then.
+pub async fn handle_available(State(state): State<ApiKeyState>) -> Response {
+    if state.passkeys.is_none() {
+        return disabled();
+    }
+    (StatusCode::OK, Json(serde_json::json!({ "enabled": true }))).into_response()
+}
 
 /// `GET /v1/auth/passkeys` — the caller's live passkeys.
 pub async fn handle_list(State(state): State<ApiKeyState>, headers: HeaderMap) -> Response {
     if state.passkeys.is_none() {
         return disabled();
     }
-    let (key, tenant) = match caller(&headers).await {
+    let c = match caller(&state, &headers).await {
         Ok(c) => c,
         Err(r) => return r,
     };
-    let Some(pool) = state.mfa_pool.as_ref() else {
-        return unavailable("passkeys need a database", "no pool");
-    };
-    let mut scope = match pool.begin_tenant(&TenantId(tenant)).await {
+    let mut scope = match tenant_scope(&state, c.tenant).await {
         Ok(s) => s,
-        Err(e) => return unavailable("could not open the tenant scope", e),
+        Err(r) => return r,
     };
-    match webauthn_store::list(scope.conn(), key).await {
+    match webauthn_store::list(scope.conn(), c.tenant, c.key).await {
         Ok(list) => (
             StatusCode::OK,
             Json(serde_json::json!({ "passkeys": list.iter().map(view).collect::<Vec<_>>() })),
@@ -383,34 +547,27 @@ pub async fn handle_register_start(
     let Some(passkeys) = state.passkeys.as_ref() else {
         return disabled();
     };
-    let (key_id, tenant) = match caller(&headers).await {
+    let c = match caller(&state, &headers).await {
         Ok(c) => c,
         Err(r) => return r,
     };
-    if !signed_in_within(
-        &headers,
-        REAUTH_WINDOW_SECONDS,
-        chrono::Utc::now().timestamp(),
-    ) {
+    if !c.signed_in_within(REAUTH_WINDOW_SECONDS, chrono::Utc::now().timestamp()) {
         return reauth_required();
     }
-    let Some(pool) = state.mfa_pool.as_ref() else {
-        return unavailable("passkeys need a database", "no pool");
-    };
-    let mut scope = match pool.begin_tenant(&TenantId(tenant)).await {
+    let mut scope = match tenant_scope(&state, c.tenant).await {
         Ok(s) => s,
-        Err(e) => return unavailable("could not open the tenant scope", e),
+        Err(r) => return r,
     };
-    let key = match api_key_store::find_by_id(scope.conn(), key_id, tenant).await {
-        Ok(Some(k)) if k.revoked_at.is_none() => k,
+    match api_key_store::find_by_id(scope.conn(), c.key, c.tenant).await {
+        Ok(Some(k)) if k.revoked_at.is_none() => {}
         Ok(Some(_)) => return ApiKeyError::KeyRevoked.into_response(),
         // A service account's subject is a UUID too, but no key's id.
         Ok(None) => return not_an_api_key(),
         Err(e) => return unavailable("API key lookup failed", e),
-    };
-    let names = webauthn_store::account_names(scope.conn(), key_id).await;
-    let existing = webauthn_store::list(scope.conn(), key_id).await;
-    let handle = webauthn_store::user_handle(scope.conn(), key_id).await;
+    }
+    let names = webauthn_store::account_names(scope.conn(), c.tenant, c.key).await;
+    let existing = webauthn_store::list(scope.conn(), c.tenant, c.key).await;
+    let handle = webauthn_store::user_handle(scope.conn(), c.tenant, c.key).await;
     drop(scope);
     let (names, existing, handle) = match (names, existing, handle) {
         (Ok(Some(n)), Ok(e), Ok(h)) => (n, e, h),
@@ -419,8 +576,8 @@ pub async fn handle_register_start(
             return unavailable("could not read the key's passkeys", e)
         }
     };
-    // Every passkey of a key shares one user handle, kept across rotations,
-    // so a device holds one entry for the account rather than one per key.
+    // Every passkey of a key shares one user handle: to a device the key is
+    // one account. A rotation's new key starts with none, and a new handle.
     let user_handle = handle.unwrap_or_else(Uuid::new_v4);
     let (key_name, slug, display) = names;
     let exclude = existing.iter().map(|p| p.cred_id.clone()).collect();
@@ -437,17 +594,13 @@ pub async fn handle_register_start(
 
     let id = Uuid::new_v4().to_string();
     let ceremony = Ceremony::Register {
-        key_id: key.id,
-        tenant_id: tenant,
+        key_id: c.key,
+        tenant_id: c.tenant,
         user_handle,
         state: reg,
     };
     if !passkeys.hold(id.clone(), ceremony).await {
-        return reply(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "busy",
-            "too many passkey requests in flight; try again shortly",
-        );
+        return busy();
     }
     (
         StatusCode::OK,
@@ -485,7 +638,7 @@ pub async fn handle_register_finish(
     let Some(passkeys) = state.passkeys.as_ref() else {
         return disabled();
     };
-    let (key_id, tenant) = match caller(&headers).await {
+    let c = match caller(&state, &headers).await {
         Ok(c) => c,
         Err(r) => return r,
     };
@@ -500,18 +653,10 @@ pub async fn handle_register_finish(
         state: reg,
     }) = passkeys.take(&req.challenge).await
     else {
-        return reply(
-            StatusCode::FORBIDDEN,
-            "challenge_expired",
-            "the registration expired; start again",
-        );
+        return challenge_expired("the registration expired; start again");
     };
-    if (started_by, tenant_id) != (key_id, tenant) {
-        return reply(
-            StatusCode::FORBIDDEN,
-            "challenge_expired",
-            "the registration expired; start again",
-        );
+    if (started_by, tenant_id) != (c.key, c.tenant) {
+        return challenge_expired("the registration expired; start again");
     }
     let passkey = match passkeys
         .webauthn
@@ -519,7 +664,7 @@ pub async fn handle_register_finish(
     {
         Ok(p) => p,
         Err(e) => {
-            warn!(key_id = %key_id, error = %e, "passkey registration refused");
+            warn!(key_id = %c.key, error = %e, "passkey registration refused");
             return reply(
                 StatusCode::BAD_REQUEST,
                 "registration_failed",
@@ -532,8 +677,8 @@ pub async fn handle_register_finish(
         Err(e) => return unavailable("could not serialise a passkey", e),
     };
     let row = webauthn_store::StoredPasskey {
-        api_key_id: key_id,
-        tenant_id: tenant,
+        api_key_id: c.key,
+        tenant_id: c.tenant,
         cred_id: passkey.cred_id().to_vec(),
         user_handle,
         // Synced passkeys (iCloud Keychain, Google Password Manager) are
@@ -547,17 +692,14 @@ pub async fn handle_register_finish(
         last_used_at: None,
     };
 
-    let Some(pool) = state.mfa_pool.as_ref() else {
-        return unavailable("passkeys need a database", "no pool");
-    };
-    let mut scope = match pool.begin_tenant(&TenantId(tenant)).await {
+    let mut scope = match tenant_scope(&state, c.tenant).await {
         Ok(s) => s,
-        Err(e) => return unavailable("could not open the tenant scope", e),
+        Err(r) => return r,
     };
     if let Err(e) = webauthn_store::add(scope.conn(), &row).await {
         return match e {
             wslvault_core::VaultError::ValidationError { field, reason } if field == "api_key" => {
-                warn!(key_id = %key_id, "passkey refused: {reason}");
+                warn!(key_id = %c.key, "passkey refused: {reason}");
                 ApiKeyError::KeyRevoked.into_response()
             }
             wslvault_core::VaultError::ValidationError { reason, .. } => {
@@ -569,7 +711,7 @@ pub async fn handle_register_finish(
     if let Err(e) = scope.commit().await {
         return unavailable("could not store a passkey", e);
     }
-    info!(key_id = %key_id, tenant_id = %tenant, cred_id = %hex::encode(&row.cred_id),
+    info!(key_id = %c.key, tenant_id = %c.tenant, cred_id = %hex::encode(&row.cred_id),
         synced = row.backup_eligible, "passkey added; the key now needs a second factor");
     (
         StatusCode::CREATED,
@@ -593,7 +735,7 @@ pub async fn handle_rename(
     if state.passkeys.is_none() {
         return disabled();
     }
-    let (key, tenant) = match caller(&headers).await {
+    let c = match caller(&state, &headers).await {
         Ok(c) => c,
         Err(r) => return r,
     };
@@ -601,14 +743,11 @@ pub async fn handle_rename(
         (Ok(l), Ok(c)) => (l, c),
         (Err(r), _) | (_, Err(r)) => return r,
     };
-    let Some(pool) = state.mfa_pool.as_ref() else {
-        return unavailable("passkeys need a database", "no pool");
-    };
-    let mut scope = match pool.begin_tenant(&TenantId(tenant)).await {
+    let mut scope = match tenant_scope(&state, c.tenant).await {
         Ok(s) => s,
-        Err(e) => return unavailable("could not open the tenant scope", e),
+        Err(r) => return r,
     };
-    match webauthn_store::rename(scope.conn(), key, &cred_id, &label).await {
+    match webauthn_store::rename(scope.conn(), c.tenant, c.key, &cred_id, &label).await {
         Ok(true) => match scope.commit().await {
             Ok(()) => StatusCode::NO_CONTENT.into_response(),
             Err(e) => unavailable("could not rename a passkey", e),
@@ -629,43 +768,36 @@ pub async fn handle_remove(
     if state.passkeys.is_none() {
         return disabled();
     }
-    let (key, tenant) = match caller(&headers).await {
+    let c = match caller(&state, &headers).await {
         Ok(c) => c,
         Err(r) => return r,
     };
-    if !signed_in_within(
-        &headers,
-        REAUTH_WINDOW_SECONDS,
-        chrono::Utc::now().timestamp(),
-    ) {
+    if !c.signed_in_within(REAUTH_WINDOW_SECONDS, chrono::Utc::now().timestamp()) {
         return reauth_required();
     }
     let cred_id = match parse_cred_id(&id) {
         Ok(c) => c,
         Err(r) => return r,
     };
-    let Some(pool) = state.mfa_pool.as_ref() else {
-        return unavailable("passkeys need a database", "no pool");
-    };
-    let mut scope = match pool.begin_tenant(&TenantId(tenant)).await {
+    let mut scope = match tenant_scope(&state, c.tenant).await {
         Ok(s) => s,
-        Err(e) => return unavailable("could not open the tenant scope", e),
+        Err(r) => return r,
     };
     // The key's row first, as adding a passkey and a TOTP confirm take it:
     // two removals of a key's last two passkeys cannot both see the other.
-    let mfa_required = match webauthn_store::lock_key(scope.conn(), key, tenant).await {
+    let mfa_required = match webauthn_store::lock_key(scope.conn(), c.key, c.tenant).await {
         Ok(Some(m)) => m,
         Ok(None) => return ApiKeyError::KeyRevoked.into_response(),
         Err(e) => return unavailable("API key lookup failed", e),
     };
-    let live = match webauthn_store::list(scope.conn(), key).await {
+    let live = match webauthn_store::list(scope.conn(), c.tenant, c.key).await {
         Ok(l) => l,
         Err(e) => return unavailable("could not read the key's passkeys", e),
     };
     if !live.iter().any(|p| p.cred_id == cred_id) {
         return passkey_not_found();
     }
-    let totp = match wslvault_storage::mfa_store::find(scope.conn(), key).await {
+    let totp = match wslvault_storage::mfa_store::find(scope.conn(), c.key).await {
         Ok(e) => e.is_some_and(|e| e.is_active()),
         Err(e) => return unavailable("could not read the key's authenticator", e),
     };
@@ -677,7 +809,7 @@ pub async fn handle_remove(
              app first",
         );
     }
-    match webauthn_store::revoke(scope.conn(), key, &cred_id).await {
+    match webauthn_store::revoke(scope.conn(), c.tenant, c.key, &cred_id).await {
         Ok(true) => {}
         Ok(false) => return passkey_not_found(),
         Err(e) => return unavailable("could not remove a passkey", e),
@@ -685,7 +817,7 @@ pub async fn handle_remove(
     if let Err(e) = scope.commit().await {
         return unavailable("could not remove a passkey", e);
     }
-    info!(key_id = %key, cred_id = %id, "passkey removed");
+    info!(key_id = %c.key, cred_id = %id, "passkey removed");
     StatusCode::NO_CONTENT.into_response()
 }
 
@@ -699,43 +831,91 @@ pub struct Assertion {
     pub credential: PublicKeyCredential,
 }
 
-/// The stored passkey `result` proved, updated with its counter. A counter
-/// that went backwards is refused by the library; see `compromised`.
+/// What a verified signature does to the stored passkey.
+enum Use {
+    /// Its new document (counter, backup state), if anything changed.
+    Fresh(Option<serde_json::Value>),
+    /// Its counter did not move forward since it was stored: a copy of the
+    /// key is probably in use beside the original.
+    Copied,
+}
+
+/// Check `result` against the passkey as stored now (locked by the caller),
+/// as the library checks it against the passkey it was given: a signature
+/// counter, once in use, must move forward. Synced passkeys keep it at 0.
 fn counted(
     stored: &webauthn_store::StoredPasskey,
-    result: &webauthn_rs::prelude::AuthenticationResult,
-) -> Option<serde_json::Value> {
-    let mut passkey: Passkey = serde_json::from_value(stored.passkey.clone()).ok()?;
+    result: &AuthenticationResult,
+) -> Result<Use, String> {
+    let mut passkey: Passkey =
+        serde_json::from_value(stored.passkey.clone()).map_err(|e| e.to_string())?;
+    // The library keeps the counter to itself; it is stored at `cred.counter`.
+    let before = stored.passkey["cred"]["counter"]
+        .as_u64()
+        .ok_or("the stored passkey has no counter")?;
+    let now = u64::from(result.counter());
+    if (now > 0 || before > 0) && now <= before {
+        return Ok(Use::Copied);
+    }
     match passkey.update_credential(result) {
-        Some(true) => serde_json::to_value(&passkey).ok(),
-        _ => None,
+        Some(true) => serde_json::to_value(&passkey)
+            .map(|v| Use::Fresh(Some(v)))
+            .map_err(|e| e.to_string()),
+        Some(false) => Ok(Use::Fresh(None)),
+        None => Err("the stored passkey is not the one that signed".into()),
     }
 }
 
-/// A hardware key whose counter went backwards has probably been cloned:
-/// revoke the passkey everywhere and refuse.
-async fn compromised(
-    pool: &wslvault_storage::pool::DbPool,
-    tenant: Uuid,
-    key: Uuid,
-    cred_id: &[u8],
-) -> Response {
+/// A passkey whose counter went backwards has probably been copied: revoke
+/// it everywhere, in `scope` (which may hold its row), and refuse.
+async fn compromised(mut scope: ScopedTx<'_>, tenant: Uuid, key: Uuid, cred_id: &[u8]) -> Response {
     error!(key_id = %key, cred_id = %hex::encode(cred_id),
-        "passkey counter went backwards: it may have been cloned; revoking it");
-    let revoked = async {
-        let mut scope = pool.begin_tenant(&TenantId(tenant)).await?;
-        webauthn_store::revoke(scope.conn(), key, cred_id).await?;
-        scope.commit().await
-    }
-    .await;
+        "passkey counter went backwards: it may have been copied; revoking it");
+    let revoked = match webauthn_store::revoke(scope.conn(), tenant, key, cred_id).await {
+        Ok(_) => scope.commit().await,
+        Err(e) => Err(e),
+    };
     if let Err(e) = revoked {
-        error!(key_id = %key, error = %e, "could not revoke a passkey that may be cloned");
+        return unavailable("could not revoke a passkey that may be copied", e);
     }
     reply(
         StatusCode::FORBIDDEN,
         "passkey_revoked",
         "this passkey looks copied and has been turned off; sign in another way",
     )
+}
+
+/// Store the use of the passkey `result` proved, locked as `stored`, and
+/// commit. `Err` is the response to give instead of a token.
+async fn record(
+    mut scope: ScopedTx<'_>,
+    stored: &webauthn_store::StoredPasskey,
+    result: &AuthenticationResult,
+) -> Result<(), Response> {
+    let (tenant, key) = (stored.tenant_id, stored.api_key_id);
+    let document = match counted(stored, result) {
+        Ok(Use::Fresh(d)) => d,
+        Ok(Use::Copied) => return Err(compromised(scope, tenant, key, &stored.cred_id).await),
+        Err(e) => return Err(unavailable("could not update a passkey", e)),
+    };
+    match webauthn_store::record_use(
+        scope.conn(),
+        tenant,
+        key,
+        &stored.cred_id,
+        document.as_ref(),
+    )
+    .await
+    {
+        Ok(true) => {}
+        // It is locked, so this is not reached; refused if it were.
+        Ok(false) => return Err(not_accepted()),
+        Err(e) => return Err(unavailable("could not record a passkey's use", e)),
+    }
+    scope
+        .commit()
+        .await
+        .map_err(|e| unavailable("could not record a passkey's use", e))
 }
 
 /// `POST /v1/auth/mfa/passkey` — finish an API-key login with a passkey
@@ -750,25 +930,28 @@ pub async fn handle_mfa_passkey(
     // Both halves are single use, so neither can be replayed.
     let pending = state.challenges.take(&req.challenge).await;
     let ceremony = passkeys.take(&req.challenge).await;
-    let (Some(pending), Some(Ceremony::SecondFactor(ceremony))) = (pending, ceremony) else {
-        return reply(
-            StatusCode::FORBIDDEN,
-            "challenge_expired",
-            "challenge is unknown or expired",
-        );
+    let (
+        Some(pending),
+        Some(Ceremony::SecondFactor {
+            key_id,
+            state: ceremony,
+        }),
+    ) = (pending, ceremony)
+    else {
+        return challenge_expired("challenge is unknown or expired");
     };
-    let Some(pool) = state.mfa_pool.as_ref() else {
-        return unavailable("passkeys need a database", "no pool");
-    };
+    if key_id != pending.api_key_id {
+        return challenge_expired("challenge is unknown or expired");
+    }
     let Ok(tenant) = Uuid::parse_str(pending.tenant_id.trim()) else {
         return unavailable("a challenge names no tenant", &pending.tenant_id);
     };
-    let mut scope = match pool.begin_tenant(&TenantId(tenant)).await {
+    let mut scope = match tenant_scope(&state, tenant).await {
         Ok(s) => s,
-        Err(e) => return unavailable("could not open the tenant scope", e),
+        Err(r) => return r,
     };
     // The key as it is now, as the code path reads it.
-    let key = match api_key_store::find_by_id(scope.conn(), pending.api_key_id, tenant).await {
+    let key = match api_key_store::find_by_id(scope.conn(), key_id, tenant).await {
         Ok(Some(k)) if k.revoked_at.is_none() => k,
         Ok(_) => return ApiKeyError::KeyRevoked.into_response(),
         Err(e) => return unavailable("API key lookup failed", e),
@@ -776,41 +959,35 @@ pub async fn handle_mfa_passkey(
     if key.expires_at.is_some_and(|t| chrono::Utc::now() > t) {
         return ApiKeyError::KeyExpired.into_response();
     }
-    let live = match webauthn_store::list(scope.conn(), key.id).await {
-        Ok(l) => l,
-        Err(e) => return unavailable("could not read the key's passkeys", e),
-    };
+    // Checked against the passkeys as they were when the login began.
     let result = match passkeys
         .webauthn
         .finish_passkey_authentication(&req.credential, &ceremony)
     {
         Ok(r) => r,
         Err(WebauthnError::CredentialPossibleCompromise) => {
-            drop(scope);
-            return compromised(pool, tenant, key.id, req.credential.raw_id.as_ref()).await;
+            let cred_id = req.credential.raw_id.as_ref();
+            return compromised(scope, tenant, key.id, cred_id).await;
         }
         Err(e) => {
             warn!(key_id = %key.id, error = %e, "passkey second factor refused");
             return not_accepted();
         }
     };
-    // Removed since the login started: it no longer counts.
-    let Some(stored) = live.iter().find(|p| p.cred_id[..] == result.cred_id()[..]) else {
-        warn!(key_id = %key.id, "passkey second factor refused: the passkey was removed");
-        return not_accepted();
-    };
-    if let Err(e) = webauthn_store::record_use(
-        scope.conn(),
-        key.id,
-        &stored.cred_id,
-        counted(stored, &result).as_ref(),
-    )
-    .await
-    {
-        return unavailable("could not record a passkey's use", e);
-    }
-    if let Err(e) = scope.commit().await {
-        return unavailable("could not record a passkey's use", e);
+    // Then against the passkey as it is now, locked: removed since, it no
+    // longer counts; used since (by another login), its counter must still
+    // have moved forward.
+    let stored =
+        match webauthn_store::lock_passkey(scope.conn(), tenant, key.id, result.cred_id()).await {
+            Ok(Some(s)) => s,
+            Ok(None) => {
+                warn!(key_id = %key.id, "passkey second factor refused: the passkey was removed");
+                return not_accepted();
+            }
+            Err(e) => return unavailable("could not read the passkey", e),
+        };
+    if let Err(r) = record(scope, &stored, &result).await {
+        return r;
     }
     finish_login(
         &state,
@@ -821,6 +998,15 @@ pub async fn handle_mfa_passkey(
         "passkey",
     )
     .await
+}
+
+/// A superuser key, or one carrying the platform-admin policy. Such a key
+/// never signs in with a passkey alone.
+fn privileged(key: &api_key_store::ApiKeyRow) -> bool {
+    key.is_superuser
+        || key
+            .policies
+            .contains(&wslvault_core::auth::admin_policy_name())
 }
 
 /// `POST /v1/auth/passkey/challenge` — start signing in with a passkey alone.
@@ -837,11 +1023,7 @@ pub async fn handle_sign_in_start(State(state): State<ApiKeyState>) -> Response 
     options.mediation = None;
     let id = Uuid::new_v4().to_string();
     if !passkeys.hold(id.clone(), Ceremony::SignIn(ceremony)).await {
-        return reply(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "busy",
-            "too many sign-ins in flight; try again shortly",
-        );
+        return busy();
     }
     (
         StatusCode::OK,
@@ -860,11 +1042,7 @@ pub async fn handle_sign_in(
         return disabled();
     };
     let Some(Ceremony::SignIn(ceremony)) = passkeys.take(&req.challenge).await else {
-        return reply(
-            StatusCode::FORBIDDEN,
-            "challenge_expired",
-            "the sign-in expired; start again",
-        );
+        return challenge_expired("the sign-in expired; start again");
     };
     let Ok((user_handle, cred_id)) = passkeys
         .webauthn
@@ -889,8 +1067,8 @@ pub async fn handle_sign_in(
         Ok(f) => f,
         Err(e) => return unavailable("could not look up a passkey", e),
     };
-    let stored = match found.as_slice() {
-        [one] => one.clone(),
+    let (key_id, tenant) = match found.as_slice() {
+        [one] => (one.api_key_id, one.tenant_id),
         [] => {
             warn!(cred_id = %hex::encode(cred_id), "passkey sign-in: no live key holds this passkey");
             return not_accepted();
@@ -903,6 +1081,27 @@ pub async fn handle_sign_in(
                 "passkey sign-in: more than one live key holds this passkey; refusing");
             return not_accepted();
         }
+    };
+
+    let mut scope = match tenant_scope(&state, tenant).await {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    // Read again in the tenant's own scope, as every login reads its key.
+    let key = match api_key_store::find_by_id(scope.conn(), key_id, tenant).await {
+        Ok(Some(k)) if k.revoked_at.is_none() => k,
+        Ok(_) => return ApiKeyError::KeyRevoked.into_response(),
+        Err(e) => return unavailable("API key lookup failed", e),
+    };
+    if key.expires_at.is_some_and(|t| chrono::Utc::now() > t) {
+        return ApiKeyError::KeyExpired.into_response();
+    }
+    // Verified against the passkey as it is now, locked until the use is
+    // stored: two sign-ins with one passkey are checked one after the other.
+    let stored = match webauthn_store::lock_passkey(scope.conn(), tenant, key.id, cred_id).await {
+        Ok(Some(s)) if s.user_handle == user_handle => s,
+        Ok(_) => return not_accepted(),
+        Err(e) => return unavailable("could not read the passkey", e),
     };
     let Ok(passkey) = serde_json::from_value::<Passkey>(stored.passkey.clone()) else {
         return unavailable(
@@ -917,45 +1116,30 @@ pub async fn handle_sign_in(
     ) {
         Ok(r) => r,
         Err(WebauthnError::CredentialPossibleCompromise) => {
-            return compromised(pool, stored.tenant_id, stored.api_key_id, &stored.cred_id).await;
+            return compromised(scope, tenant, key.id, &stored.cred_id).await;
         }
         Err(e) => {
-            warn!(key_id = %stored.api_key_id, error = %e, "passkey sign-in refused");
+            warn!(key_id = %key.id, error = %e, "passkey sign-in refused");
             return not_accepted();
         }
     };
-
-    let mut scope = match pool.begin_tenant(&TenantId(stored.tenant_id)).await {
-        Ok(s) => s,
-        Err(e) => return unavailable("could not open the tenant scope", e),
-    };
-    // Read again in the tenant's own scope, as every login reads its key.
-    let key =
-        match api_key_store::find_by_id(scope.conn(), stored.api_key_id, stored.tenant_id).await {
-            Ok(Some(k)) if k.revoked_at.is_none() => k,
-            Ok(_) => return ApiKeyError::KeyRevoked.into_response(),
-            Err(e) => return unavailable("API key lookup failed", e),
-        };
-    if key.expires_at.is_some_and(|t| chrono::Utc::now() > t) {
-        return ApiKeyError::KeyExpired.into_response();
+    // After the signature, so a stranger cannot learn which passkeys are a
+    // privileged key's.
+    if privileged(&key) {
+        warn!(key_id = %key.id, "a privileged key tried to sign in with a passkey alone");
+        return reply(
+            StatusCode::FORBIDDEN,
+            "passkey_needs_api_key",
+            "this key is privileged: sign in with the API key, then confirm with your passkey",
+        );
     }
-    if let Err(e) = webauthn_store::record_use(
-        scope.conn(),
-        key.id,
-        &stored.cred_id,
-        counted(&stored, &result).as_ref(),
-    )
-    .await
-    {
-        return unavailable("could not record a passkey's use", e);
-    }
-    if let Err(e) = scope.commit().await {
-        return unavailable("could not record a passkey's use", e);
+    if let Err(r) = record(scope, &stored, &result).await {
+        return r;
     }
     finish_login(
         &state,
         key.id,
-        &stored.tenant_id.to_string(),
+        &tenant.to_string(),
         key.policies,
         key.is_superuser,
         "passkey",
@@ -967,47 +1151,21 @@ pub async fn handle_sign_in(
 mod tests {
     use super::*;
 
-    fn bearer(payload: serde_json::Value) -> HeaderMap {
-        let b64 = |v: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(v);
-        let token = format!(
-            "{}.{}.sig",
-            b64(br#"{"alg":"HS256"}"#),
-            b64(payload.to_string().as_bytes())
-        );
-        let mut headers = HeaderMap::new();
-        headers.insert("authorization", format!("Bearer {token}").parse().unwrap());
-        headers
-    }
-
     #[test]
     fn only_a_recent_sign_in_counts() {
         let now = 1_900_000_000;
-        let at = |iat: i64| bearer(serde_json::json!({ "iat": iat }));
-        assert!(signed_in_within(&at(now - 10), 300, now));
-        assert!(signed_in_within(&at(now - 300), 300, now));
-        assert!(!signed_in_within(&at(now - 301), 300, now));
+        let at = |issued_at: i64| Caller {
+            key: Uuid::nil(),
+            tenant: Uuid::nil(),
+            issued_at,
+        };
+        assert!(at(now - 10).signed_in_within(300, now));
+        assert!(at(now - 300).signed_in_within(300, now));
+        assert!(!at(now - 301).signed_in_within(300, now));
         assert!(
-            !signed_in_within(&at(now + 3600), 300, now),
+            !at(now + 3600).signed_in_within(300, now),
             "a token from the future"
         );
-        assert!(!signed_in_within(&bearer(serde_json::json!({})), 300, now));
-        assert!(!signed_in_within(&HeaderMap::new(), 300, now));
-    }
-
-    /// `resolve_identity` verifies `X-Vault-Token` when both are sent, so
-    /// that is the token whose age counts.
-    #[test]
-    fn the_age_is_read_from_the_verified_header() {
-        let now = 1_900_000_000;
-        let mut headers = bearer(serde_json::json!({ "iat": now }));
-        let old = bearer(serde_json::json!({ "iat": now - 3600 }));
-        let old_token = old["authorization"]
-            .to_str()
-            .unwrap()
-            .trim_start_matches("Bearer ")
-            .to_string();
-        headers.insert("x-vault-token", old_token.parse().unwrap());
-        assert!(!signed_in_within(&headers, 300, now));
     }
 
     #[test]
@@ -1036,33 +1194,118 @@ mod tests {
             "the origin must be the RP ID or under it"
         );
     }
+
+    /// One key cannot fill the store; places come back when a ceremony is
+    /// taken or expires, and an expired one is not given out.
+    #[test]
+    fn ceremonies_are_bounded_per_key_and_expire() {
+        let passkeys =
+            Passkeys::new("vault.example.com", "https://vault.example.com", "V").unwrap();
+        let register = |key_id: Uuid| {
+            let (_, state) = passkeys
+                .webauthn
+                .start_passkey_registration(Uuid::new_v4(), "a", "a", None)
+                .unwrap();
+            Ceremony::Register {
+                key_id,
+                tenant_id: Uuid::nil(),
+                user_handle: Uuid::nil(),
+                state,
+            }
+        };
+        let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+        let mut store = Ceremonies::default();
+        for i in 0..MAX_CEREMONIES_PER_KEY {
+            assert!(store.hold(format!("a{i}"), register(a), 0));
+        }
+        assert!(
+            !store.hold("a-more".into(), register(a), 0),
+            "one key is bounded"
+        );
+        assert!(store.hold("b".into(), register(b), 0), "another key is not");
+
+        assert!(store.take("a0", 1).is_some());
+        assert!(store.take("a0", 1).is_none(), "single use");
+        assert!(
+            store.hold("a-again".into(), register(a), 1),
+            "its place is free"
+        );
+        assert!(
+            !store.hold("a-again".into(), register(a), 1),
+            "an id is held once"
+        );
+
+        assert!(
+            store.take("a1", CEREMONY_TTL_SECONDS).is_none(),
+            "expired: not given out"
+        );
+        let later = CEREMONY_TTL_SECONDS + 1;
+        for i in 0..MAX_CEREMONIES_PER_KEY {
+            assert!(store.hold(format!("late{i}"), register(a), later));
+        }
+        assert_eq!(store.held.len(), MAX_CEREMONIES_PER_KEY, "the rest expired");
+        assert_eq!(store.expiry.len(), MAX_CEREMONIES_PER_KEY);
+        assert_eq!(store.others, MAX_CEREMONIES_PER_KEY);
+        assert_eq!(store.per_key.len(), 1);
+        assert_eq!(store.sign_ins, 0);
+    }
 }
 
-/// The whole flow through the router, with a software authenticator. Needs
-/// Postgres with the migrations applied; skipped when DATABASE_URL is unset.
+/// The whole flow through the router, with a software authenticator and
+/// sessions signed as in production (EdDSA, keys wrapped by a fake
+/// crypto-service). Needs Postgres with the migrations applied; skipped when
+/// DATABASE_URL is unset.
 #[cfg(test)]
 mod flow_tests {
     use super::*;
     use crate::api_keys::{router, AdminAuth, ApiKeyCreateRequest, ApiKeyManager};
+    use crate::signing_keys::SigningKeys;
     use crate::token::TokenManager;
     use axum::body::Body;
+    use base64::Engine as _;
+    use serde_json::{json, Value};
     use tower::ServiceExt;
     use webauthn_authenticator_rs::{softpasskey::SoftPasskey, WebauthnAuthenticator};
-    use webauthn_rs_proto::ResidentKeyRequirement;
     use wslvault_storage::pool::DbPool;
 
     /// What every test here sets `VAULT_JWT_SECRET` to, so they do not race.
     const SECRET: &str = "test-secret-that-is-at-least-32-bytes!!";
     const ORIGIN: &str = "https://vault.example.com";
 
+    fn b64(bytes: &[u8]) -> String {
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+    }
+
+    fn claims_of(token: &str) -> Value {
+        let payload = token.split('.').nth(1).unwrap();
+        serde_json::from_slice(
+            &base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(payload)
+                .unwrap(),
+        )
+        .unwrap()
+    }
+
+    /// The same claims under the shared HS256 secret, as any service holding
+    /// it could sign them.
+    fn hs256(token: &str) -> String {
+        jsonwebtoken::encode(
+            &jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256),
+            &claims_of(token),
+            &jsonwebtoken::EncodingKey::from_secret(SECRET.as_bytes()),
+        )
+        .unwrap()
+    }
+
     struct Harness {
         pool: DbPool,
         state: ApiKeyState,
         tenant: Uuid,
+        other_tenant: Uuid,
     }
 
     impl Harness {
-        async fn new(enabled: bool) -> Option<Self> {
+        async fn new() -> Option<Self> {
             let url = std::env::var("DATABASE_URL").ok()?;
             std::env::set_var("VAULT_JWT_SECRET", SECRET);
             let config = wslvault_core::config::DatabaseConfig {
@@ -1070,44 +1313,57 @@ mod flow_tests {
                 ..Default::default()
             };
             let pool = DbPool::connect(&config).await.expect("connect");
-            let tenant = Uuid::now_v7();
+            let mut tenants = Vec::new();
             let mut setup = pool.begin_cross_tenant("test setup").await.unwrap();
-            sqlx::query(
-                "INSERT INTO system.tenants (id, slug, display_name, tier, root_key_id)
-                 VALUES ($1, $2, 'Passkey Test', 'shared', 'test')",
-            )
-            .bind(tenant)
-            .bind(format!("pk-{tenant}"))
-            .execute(setup.conn())
-            .await
-            .unwrap();
+            for _ in 0..2 {
+                let tenant = Uuid::now_v7();
+                sqlx::query(
+                    "INSERT INTO system.tenants (id, slug, display_name, tier, root_key_id)
+                     VALUES ($1, $2, 'Passkey Test', 'shared', 'test')",
+                )
+                .bind(tenant)
+                .bind(format!("pk-{tenant}"))
+                .execute(setup.conn())
+                .await
+                .unwrap();
+                tenants.push(tenant);
+            }
             setup.commit().await.unwrap();
+            let keys = SigningKeys::new(pool.clone(), crate::crypto_client::fake().await);
             let state = ApiKeyState {
                 manager: ApiKeyManager::with_pool(pool.clone()),
                 token_manager: TokenManager::new(SECRET.as_bytes()),
-                signing_keys: None,
+                signing_keys: Some(keys),
                 mfa_pool: Some(pool.clone()),
                 crypto: None,
                 challenges: crate::mfa::ChallengeStore::new(),
-                passkeys: enabled
-                    .then(|| Passkeys::new("vault.example.com", ORIGIN, "WSLVault").unwrap()),
+                passkeys: Some(Passkeys::new("vault.example.com", ORIGIN, "WSLVault").unwrap()),
             };
             Some(Self {
                 pool,
                 state,
-                tenant,
+                tenant: tenants[0],
+                other_tenant: tenants[1],
             })
         }
 
-        async fn key(&self, name: &str) -> (Uuid, String) {
+        /// The same service with passkeys switched off.
+        fn switched_off(&self) -> ApiKeyState {
+            ApiKeyState {
+                passkeys: None,
+                ..self.state.clone()
+            }
+        }
+
+        async fn key_in(&self, tenant: Uuid, name: &str, policies: &[String]) -> (Uuid, String) {
             let created = self
                 .state
                 .manager
                 .create_key(
                     ApiKeyCreateRequest {
                         name: name.into(),
-                        tenant_id: self.tenant.to_string(),
-                        policies: Some(vec!["read".into()]),
+                        tenant_id: tenant.to_string(),
+                        policies: Some(policies.to_vec()),
                         path_prefixes: None,
                         expires_in_seconds: None,
                         rate_limit_per_minute: None,
@@ -1121,15 +1377,20 @@ mod flow_tests {
             (created.id, created.key)
         }
 
-        async fn call(
+        async fn key(&self, name: &str) -> (Uuid, String) {
+            self.key_in(self.tenant, name, &["read".into()]).await
+        }
+
+        async fn call_as(
             &self,
+            state: &ApiKeyState,
             method: &str,
             uri: &str,
             token: Option<&str>,
-            body: Option<serde_json::Value>,
-        ) -> (StatusCode, serde_json::Value) {
+            body: Option<Value>,
+        ) -> (StatusCode, Value) {
             let app = router(
-                self.state.clone(),
+                state.clone(),
                 AdminAuth::new(TokenManager::new(SECRET.as_bytes()), None, "admin"),
             );
             let mut req = axum::http::Request::builder().method(method).uri(uri);
@@ -1148,22 +1409,50 @@ mod flow_tests {
             let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
                 .await
                 .unwrap();
-            let json = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+            let json = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
             (status, json)
+        }
+
+        async fn call(
+            &self,
+            method: &str,
+            uri: &str,
+            token: Option<&str>,
+            body: Option<Value>,
+        ) -> (StatusCode, Value) {
+            self.call_as(&self.state, method, uri, token, body).await
+        }
+
+        /// `POST /v1/auth/api-key`.
+        async fn login(&self, api_key: &str) -> (StatusCode, Value) {
+            self.call(
+                "POST",
+                "/v1/auth/api-key",
+                None,
+                Some(json!({ "api_key": api_key })),
+            )
+            .await
         }
 
         /// Sign in with the API key alone (it has no second factor yet).
         async fn session(&self, api_key: &str) -> String {
-            let (status, body) = self
-                .call(
-                    "POST",
-                    "/v1/auth/api-key",
-                    None,
-                    Some(serde_json::json!({ "api_key": api_key })),
-                )
-                .await;
+            let (status, body) = self.login(api_key).await;
             assert_eq!(status, StatusCode::OK, "{body}");
-            body["token"].as_str().unwrap().to_string()
+            let token = body["token"].as_str().unwrap().to_string();
+            let header = jsonwebtoken::decode_header(&token).unwrap();
+            assert_eq!(header.alg, jsonwebtoken::Algorithm::EdDSA);
+            token
+        }
+
+        /// The same session, signed `secs` earlier.
+        async fn aged(&self, token: &str, secs: i64) -> String {
+            let mut claims = claims_of(token);
+            claims["iat"] = (claims["iat"].as_i64().unwrap() - secs).into();
+            let tenant = Uuid::parse_str(claims["tenant_id"].as_str().unwrap()).unwrap();
+            let keys = self.state.signing_keys.as_ref().unwrap();
+            let signer = keys.signer_for(Some(&tenant)).await.unwrap();
+            jsonwebtoken::encode(&SigningKeys::header(&signer.kid), &claims, &signer.encoding)
+                .unwrap()
         }
 
         /// Register a passkey on the session's key. Returns the credential's
@@ -1173,7 +1462,7 @@ mod flow_tests {
             authenticator: &mut SoftPasskey,
             token: &str,
             label: &str,
-        ) -> (serde_json::Value, serde_json::Value) {
+        ) -> (Value, Value) {
             let (status, body) = self
                 .call("POST", "/v1/auth/passkeys/registration", Some(token), None)
                 .await;
@@ -1189,8 +1478,7 @@ mod flow_tests {
             // platform passkey always does.
             selection.require_resident_key = false;
             selection.resident_key = None;
-            let user_handle = serde_json::json!(base64::engine::general_purpose::URL_SAFE_NO_PAD
-                .encode(&options.public_key.user.id));
+            let user_handle = json!(b64(&options.public_key.user.id));
             let credential = authenticator
                 .do_registration(Url::parse(ORIGIN).unwrap(), options)
                 .unwrap();
@@ -1200,7 +1488,7 @@ mod flow_tests {
                     "POST",
                     "/v1/auth/passkeys",
                     Some(token),
-                    Some(serde_json::json!({
+                    Some(json!({
                         "challenge": body["challenge"],
                         "label": label,
                         "credential": credential,
@@ -1211,26 +1499,58 @@ mod flow_tests {
             (id, user_handle)
         }
 
+        /// Sign in with the passkey `id` alone.
+        async fn sign_in(
+            &self,
+            authenticator: &mut SoftPasskey,
+            id: &Value,
+            user_handle: &Value,
+        ) -> (StatusCode, Value) {
+            let (status, body) = self
+                .call("POST", "/v1/auth/passkey/challenge", None, None)
+                .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert!(body["options"].get("mediation").is_none());
+            let mut options = body["options"].clone();
+            // A platform passkey finds itself; the software one must be told.
+            options["publicKey"]["allowCredentials"] = json!([{ "type": "public-key", "id": id }]);
+            let mut credential = assertion(authenticator, &options);
+            credential["response"]["userHandle"] = user_handle.clone();
+            self.call(
+                "POST",
+                "/v1/auth/passkey",
+                None,
+                Some(json!({ "challenge": body["challenge"], "credential": credential })),
+            )
+            .await
+        }
+
+        async fn sql(&self, sql: &str, id: Uuid) {
+            let mut c = self.pool.begin_cross_tenant("test").await.unwrap();
+            sqlx::query(sql).bind(id).execute(c.conn()).await.unwrap();
+            c.commit().await.unwrap();
+        }
+
         async fn cleanup(self) {
             let mut c = self.pool.begin_cross_tenant("test cleanup").await.unwrap();
-            for sql in [
-                "DELETE FROM shared.api_keys WHERE tenant_id = $1",
-                "DELETE FROM system.tenants WHERE id = $1",
-            ] {
-                sqlx::query(sql)
-                    .bind(self.tenant)
-                    .execute(c.conn())
-                    .await
-                    .unwrap();
+            for tenant in [self.tenant, self.other_tenant] {
+                for sql in [
+                    "DELETE FROM shared.api_keys WHERE tenant_id = $1",
+                    "DELETE FROM system.tenant_signing_keys WHERE tenant_id = $1",
+                    "DELETE FROM system.tenants WHERE id = $1",
+                ] {
+                    sqlx::query(sql)
+                        .bind(tenant)
+                        .execute(c.conn())
+                        .await
+                        .unwrap();
+                }
             }
             c.commit().await.unwrap();
         }
     }
 
-    fn assertion(
-        authenticator: &mut SoftPasskey,
-        options: &serde_json::Value,
-    ) -> serde_json::Value {
+    fn assertion(authenticator: &mut SoftPasskey, options: &Value) -> Value {
         let options: RequestChallengeResponse = serde_json::from_value(options.clone()).unwrap();
         let credential = authenticator
             .do_authentication(Url::parse(ORIGIN).unwrap(), options)
@@ -1238,66 +1558,56 @@ mod flow_tests {
         serde_json::to_value(credential).unwrap()
     }
 
-    /// The same session token, issued `secs` earlier.
-    fn aged(token: &str, secs: i64) -> String {
-        let payload = token.split('.').nth(1).unwrap();
-        let mut claims: serde_json::Value = serde_json::from_slice(
-            &base64::engine::general_purpose::URL_SAFE_NO_PAD
-                .decode(payload)
-                .unwrap(),
-        )
-        .unwrap();
-        claims["iat"] = (claims["iat"].as_i64().unwrap() - secs).into();
-        jsonwebtoken::encode(
-            &jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256),
-            &claims,
-            &jsonwebtoken::EncodingKey::from_secret(SECRET.as_bytes()),
-        )
-        .unwrap()
-    }
-
     #[tokio::test]
     async fn a_passkey_is_registered_and_then_required() {
-        let Some(h) = Harness::new(true).await else {
+        let Some(h) = Harness::new().await else {
             return;
         };
+        let (status, body) = h.call("GET", "/v1/auth/passkey", None, None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["enabled"], true);
+
         let (key_id, api_key) = h.key("laptop").await;
         let token = h.session(&api_key).await;
 
-        // Adding one needs a recent sign-in.
+        // Adding one needs a recent sign-in: 403, so the console keeps the
+        // session.
         let (status, body) = h
             .call(
                 "POST",
                 "/v1/auth/passkeys/registration",
-                Some(&aged(&token, 600)),
+                Some(&h.aged(&token, 600).await),
                 None,
             )
             .await;
-        assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
         assert_eq!(body["code"], "reauth_required");
+
+        // A session under the shared secret is refused: any service could
+        // have signed it.
+        for (method, uri) in [
+            ("POST", "/v1/auth/passkeys/registration"),
+            ("GET", "/v1/auth/passkeys"),
+        ] {
+            let (status, body) = h.call(method, uri, Some(&hs256(&token)), None).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{uri}: {body}");
+        }
 
         let mut laptop = SoftPasskey::new(true);
         let (laptop_id, _) = h.register(&mut laptop, &token, "Laptop").await;
 
         // The key now needs a second factor, and the passkey is offered.
-        let (status, body) = h
-            .call(
-                "POST",
-                "/v1/auth/api-key",
-                None,
-                Some(serde_json::json!({ "api_key": api_key })),
-            )
-            .await;
+        let (status, body) = h.login(&api_key).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["mfa_required"], true);
-        assert_eq!(body["methods"], serde_json::json!(["passkey"]));
+        assert_eq!(body["methods"], json!(["passkey"]));
         let allowed = &body["passkey"]["publicKey"]["allowCredentials"];
         assert_eq!(allowed.as_array().unwrap().len(), 1);
         assert_eq!(allowed[0]["id"], laptop_id);
 
         let challenge = body["challenge"].clone();
         let credential = assertion(&mut laptop, &body["passkey"]);
-        let finish = serde_json::json!({ "challenge": challenge, "credential": credential });
+        let finish = json!({ "challenge": challenge, "credential": credential });
         let (status, body) = h
             .call("POST", "/v1/auth/mfa/passkey", None, Some(finish.clone()))
             .await;
@@ -1311,23 +1621,21 @@ mod flow_tests {
             .await;
         assert_eq!(status, StatusCode::FORBIDDEN);
 
-        // A signature that does not verify is refused, and spends the login.
-        let (_, body) = h
-            .call(
-                "POST",
-                "/v1/auth/api-key",
-                None,
-                Some(serde_json::json!({ "api_key": api_key })),
-            )
-            .await;
+        // A signature with one byte changed is refused, and spends the login.
+        let (_, body) = h.login(&api_key).await;
         let mut forged = assertion(&mut laptop, &body["passkey"]);
-        forged["response"]["signature"] = serde_json::json!("MEUCIQDvAAAA");
+        let mut signature = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(forged["response"]["signature"].as_str().unwrap())
+            .unwrap();
+        let middle = signature.len() / 2;
+        signature[middle] ^= 0x01;
+        forged["response"]["signature"] = json!(b64(&signature));
         let (status, refused) = h
             .call(
                 "POST",
                 "/v1/auth/mfa/passkey",
                 None,
-                Some(serde_json::json!({ "challenge": body["challenge"], "credential": forged })),
+                Some(json!({ "challenge": body["challenge"], "credential": forged })),
             )
             .await;
         assert_eq!(status, StatusCode::UNAUTHORIZED, "{refused}");
@@ -1337,7 +1645,7 @@ mod flow_tests {
                 "POST",
                 "/v1/auth/mfa/totp",
                 None,
-                Some(serde_json::json!({ "challenge": body["challenge"], "code": "123456" })),
+                Some(json!({ "challenge": body["challenge"], "code": "123456" })),
             )
             .await;
         assert_eq!(status, StatusCode::FORBIDDEN, "the challenge is spent");
@@ -1348,14 +1656,21 @@ mod flow_tests {
                 "POST",
                 "/v1/auth/mfa/totp/enroll",
                 None,
-                Some(serde_json::json!({ "api_key": api_key })),
+                Some(json!({ "api_key": api_key })),
             )
             .await;
         assert_eq!(status, StatusCode::CONFLICT, "{body}");
         assert_eq!(body["code"], "passkey_enrolled");
 
+        // Status goes through `resolve_identity`, which reads EdDSA from a
+        // JWKS URL this test has none of; the HS256 twin stands in.
         let (status, body) = h
-            .call("GET", "/v1/auth/mfa/totp/status", Some(&token), None)
+            .call(
+                "GET",
+                "/v1/auth/mfa/totp/status",
+                Some(&hs256(&token)),
+                None,
+            )
             .await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["passkeys"], 1);
@@ -1364,51 +1679,13 @@ mod flow_tests {
         // A second one, then sign in with it and nothing else.
         let mut phone = SoftPasskey::new(true);
         let (phone_id, user_handle) = h.register(&mut phone, &token, "Phone").await;
-        let (status, body) = h
-            .call("POST", "/v1/auth/passkey/challenge", None, None)
-            .await;
-        assert_eq!(status, StatusCode::OK, "{body}");
-        assert!(body["options"].get("mediation").is_none());
-        let mut options = body["options"].clone();
-        // A platform passkey finds itself; the software one must be told.
-        options["publicKey"]["allowCredentials"] =
-            serde_json::json!([{ "type": "public-key", "id": phone_id }]);
-        let mut credential = assertion(&mut phone, &options);
-        credential["response"]["userHandle"] = user_handle.clone();
-        let (status, body) = h
-            .call(
-                "POST",
-                "/v1/auth/passkey",
-                None,
-                Some(
-                    serde_json::json!({ "challenge": body["challenge"], "credential": credential }),
-                ),
-            )
-            .await;
+        let (status, body) = h.sign_in(&mut phone, &phone_id, &user_handle).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["tenant_id"], h.tenant.to_string());
 
         // A handle that is not the passkey's finds nothing.
-        let (_, body) = h
-            .call("POST", "/v1/auth/passkey/challenge", None, None)
-            .await;
-        let mut options = body["options"].clone();
-        options["publicKey"]["allowCredentials"] =
-            serde_json::json!([{ "type": "public-key", "id": phone_id }]);
-        let mut credential = assertion(&mut phone, &options);
-        credential["response"]["userHandle"] = serde_json::json!(
-            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(Uuid::new_v4().as_bytes())
-        );
-        let (status, _) = h
-            .call(
-                "POST",
-                "/v1/auth/passkey",
-                None,
-                Some(
-                    serde_json::json!({ "challenge": body["challenge"], "credential": credential }),
-                ),
-            )
-            .await;
+        let stranger = json!(b64(Uuid::new_v4().as_bytes()));
+        let (status, _) = h.sign_in(&mut phone, &phone_id, &stranger).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
 
         // Listed, renamed, removed; the last factor stays.
@@ -1426,7 +1703,7 @@ mod flow_tests {
                 "PATCH",
                 &format!("/v1/auth/passkeys/{laptop_hex}"),
                 Some(&token),
-                Some(serde_json::json!({ "label": "Work laptop" })),
+                Some(json!({ "label": "Work laptop" })),
             )
             .await;
         assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
@@ -1435,11 +1712,12 @@ mod flow_tests {
             .call(
                 "DELETE",
                 &format!("/v1/auth/passkeys/{laptop_hex}"),
-                Some(&aged(&token, 600)),
+                Some(&h.aged(&token, 600).await),
                 None,
             )
             .await;
-        assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(body["code"], "reauth_required");
         let (status, body) = h
             .call(
                 "DELETE",
@@ -1471,7 +1749,7 @@ mod flow_tests {
                     method,
                     &format!("/v1/auth/passkeys/{id}"),
                     Some(&token),
-                    Some(serde_json::json!({ "label": "x" })),
+                    Some(json!({ "label": "x" })),
                 )
                 .await;
             assert!(
@@ -1485,26 +1763,268 @@ mod flow_tests {
 
         // A credential id is registered once, across every key and tenant.
         let mut scope = h.pool.begin_tenant(&TenantId(h.tenant)).await.unwrap();
-        let mut row = webauthn_store::list(scope.conn(), key_id)
+        let row = webauthn_store::list(scope.conn(), h.tenant, key_id)
             .await
             .unwrap()
             .remove(0);
         drop(scope);
-        let (other, _) = h.key("other").await;
-        row.api_key_id = other;
-        let mut scope = h.pool.begin_tenant(&TenantId(h.tenant)).await.unwrap();
-        let refused = webauthn_store::add(scope.conn(), &row).await;
-        assert!(
-            matches!(refused, Err(wslvault_core::VaultError::ValidationError { ref field, .. }) if field == "passkey"),
-            "{refused:?}"
-        );
-        drop(scope);
+        let (here, _) = h.key("other").await;
+        let (there, _) = h.key_in(h.other_tenant, "elsewhere", &[]).await;
+        for (tenant, key) in [(h.tenant, here), (h.other_tenant, there)] {
+            let mut copy = row.clone();
+            (copy.tenant_id, copy.api_key_id) = (tenant, key);
+            let mut scope = h.pool.begin_tenant(&TenantId(tenant)).await.unwrap();
+            let refused = webauthn_store::add(scope.conn(), &copy).await;
+            assert!(
+                matches!(refused, Err(wslvault_core::VaultError::ValidationError { ref field, .. }) if field == "passkey"),
+                "{refused:?}"
+            );
+        }
 
         h.cleanup().await;
     }
 
+    /// A passkey signs in only for a live key of a live tenant.
+    #[tokio::test]
+    async fn a_sign_in_needs_a_live_key_and_tenant() {
+        let Some(h) = Harness::new().await else {
+            return;
+        };
+        let (key_id, api_key) = h.key("phone").await;
+        let token = h.session(&api_key).await;
+        let mut phone = SoftPasskey::new(true);
+        let (id, handle) = h.register(&mut phone, &token, "Phone").await;
+        let (status, body) = h.sign_in(&mut phone, &id, &handle).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+
+        for (gone, back) in [
+            (
+                "UPDATE shared.api_keys SET expires_at = now() - interval '1 minute' WHERE id = $1",
+                "UPDATE shared.api_keys SET expires_at = NULL WHERE id = $1",
+            ),
+            (
+                "UPDATE system.tenants SET deleted_at = now()
+                  WHERE id = (SELECT tenant_id FROM shared.api_keys WHERE id = $1)",
+                "UPDATE system.tenants SET deleted_at = NULL
+                  WHERE id = (SELECT tenant_id FROM shared.api_keys WHERE id = $1)",
+            ),
+            (
+                "UPDATE shared.api_keys SET revoked_at = now() WHERE id = $1",
+                "SELECT $1",
+            ),
+        ] {
+            h.sql(gone, key_id).await;
+            let (status, body) = h.sign_in(&mut phone, &id, &handle).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{gone}: {body}");
+            h.sql(back, key_id).await;
+        }
+        h.cleanup().await;
+    }
+
+    /// A security key whose counter went backwards has been copied: it is
+    /// turned off everywhere, whether the counter moved before the login
+    /// began or during it.
+    #[tokio::test]
+    async fn a_copied_passkey_is_turned_off() {
+        let Some(h) = Harness::new().await else {
+            return;
+        };
+        let (key_id, api_key) = h.key("token").await;
+        let token = h.session(&api_key).await;
+        let raise = "UPDATE shared.webauthn_credentials
+                        SET passkey = jsonb_set(passkey, '{cred,counter}', '1000')
+                      WHERE api_key_id = $1 AND revoked_at IS NULL";
+        let live = |h: &Harness| {
+            let pool = h.pool.clone();
+            let tenant = h.tenant;
+            async move {
+                let mut scope = pool.begin_tenant(&TenantId(tenant)).await.unwrap();
+                webauthn_store::list(scope.conn(), tenant, key_id)
+                    .await
+                    .unwrap()
+                    .len()
+            }
+        };
+
+        // As a second factor: raised after the login began, so only the
+        // check against the locked row sees it.
+        let mut first = SoftPasskey::new(true);
+        h.register(&mut first, &token, "First").await;
+        let (_, body) = h.login(&api_key).await;
+        h.sql(raise, key_id).await;
+        let credential = assertion(&mut first, &body["passkey"]);
+        let (status, body) = h
+            .call(
+                "POST",
+                "/v1/auth/mfa/passkey",
+                None,
+                Some(json!({ "challenge": body["challenge"], "credential": credential })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(body["code"], "passkey_revoked");
+        assert_eq!(live(&h).await, 0);
+
+        // Signing in with it alone.
+        let mut second = SoftPasskey::new(true);
+        let (id, handle) = h.register(&mut second, &token, "Second").await;
+        h.sql(raise, key_id).await;
+        let (status, body) = h.sign_in(&mut second, &id, &handle).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(body["code"], "passkey_revoked");
+        assert_eq!(live(&h).await, 0);
+        h.cleanup().await;
+    }
+
+    /// A passkey removed while a login waits on it no longer counts.
+    #[tokio::test]
+    async fn a_passkey_removed_during_a_login_no_longer_counts() {
+        let Some(h) = Harness::new().await else {
+            return;
+        };
+        let (key_id, api_key) = h.key("laptop").await;
+        let token = h.session(&api_key).await;
+        let mut laptop = SoftPasskey::new(true);
+        let (laptop_id, _) = h.register(&mut laptop, &token, "Laptop").await;
+        let mut phone = SoftPasskey::new(true);
+        h.register(&mut phone, &token, "Phone").await;
+
+        let (_, body) = h.login(&api_key).await;
+        let cred_id = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(laptop_id.as_str().unwrap())
+            .unwrap();
+        let mut scope = h.pool.begin_tenant(&TenantId(h.tenant)).await.unwrap();
+        assert!(
+            webauthn_store::revoke(scope.conn(), h.tenant, key_id, &cred_id)
+                .await
+                .unwrap()
+        );
+        scope.commit().await.unwrap();
+
+        let credential = assertion(&mut laptop, &body["passkey"]);
+        let (status, body) = h
+            .call(
+                "POST",
+                "/v1/auth/mfa/passkey",
+                None,
+                Some(json!({ "challenge": body["challenge"], "credential": credential })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+        assert_eq!(body["code"], "passkey_not_accepted");
+        h.cleanup().await;
+    }
+
+    /// A key carrying the platform-admin policy uses its passkey after its
+    /// API key, never alone.
+    #[tokio::test]
+    async fn a_privileged_key_needs_its_api_key_too() {
+        let Some(h) = Harness::new().await else {
+            return;
+        };
+        let admin = wslvault_core::auth::admin_policy_name();
+        let (_, api_key) = h.key_in(h.tenant, "admin", &[admin]).await;
+        let token = h.session(&api_key).await;
+        let mut laptop = SoftPasskey::new(true);
+        let (id, handle) = h.register(&mut laptop, &token, "Laptop").await;
+
+        let (status, body) = h.sign_in(&mut laptop, &id, &handle).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(body["code"], "passkey_needs_api_key");
+
+        let (_, body) = h.login(&api_key).await;
+        let credential = assertion(&mut laptop, &body["passkey"]);
+        let (status, body) = h
+            .call(
+                "POST",
+                "/v1/auth/mfa/passkey",
+                None,
+                Some(json!({ "challenge": body["challenge"], "credential": credential })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        h.cleanup().await;
+    }
+
+    /// Switched off, the routes are gone, but a key that holds a passkey is
+    /// still held to it: it neither signs in on the API key alone nor adds
+    /// an authenticator app by pasting the key. Other keys are untouched.
+    #[tokio::test]
+    async fn switched_off_a_key_is_still_held_to_its_passkeys() {
+        let Some(h) = Harness::new().await else {
+            return;
+        };
+        let (_, api_key) = h.key("laptop").await;
+        let token = h.session(&api_key).await;
+        let mut laptop = SoftPasskey::new(true);
+        h.register(&mut laptop, &token, "Laptop").await;
+        let (_, plain) = h.key("plain").await;
+
+        let off = h.switched_off();
+        for (method, uri) in [
+            ("GET", "/v1/auth/passkey"),
+            ("GET", "/v1/auth/passkeys"),
+            ("POST", "/v1/auth/passkeys/registration"),
+            ("POST", "/v1/auth/passkey/challenge"),
+        ] {
+            let (status, body) = h.call_as(&off, method, uri, Some(&token), None).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{uri}: {body}");
+        }
+
+        let (status, body) = h
+            .call_as(
+                &off,
+                "POST",
+                "/v1/auth/api-key",
+                None,
+                Some(json!({ "api_key": api_key })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+        assert_eq!(body["code"], "passkeys_disabled");
+        assert!(body.get("token").is_none());
+
+        let (status, body) = h
+            .call_as(
+                &off,
+                "POST",
+                "/v1/auth/mfa/totp/enroll",
+                None,
+                Some(json!({ "api_key": api_key })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["code"], "passkey_enrolled");
+
+        let (status, body) = h
+            .call_as(
+                &off,
+                "GET",
+                "/v1/auth/mfa/totp/status",
+                Some(&hs256(&token)),
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["passkeys_enabled"], false);
+        assert_eq!(body["passkeys"], 1);
+
+        let (status, body) = h
+            .call_as(
+                &off,
+                "POST",
+                "/v1/auth/api-key",
+                None,
+                Some(json!({ "api_key": plain })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(body["token"].is_string());
+        h.cleanup().await;
+    }
+
     /// A flood of sign-in starts, which need no credential, leaves room for
-    /// a login's second factor.
+    /// a login's second factor; one key's logins cannot fill that room.
     #[tokio::test]
     async fn sign_ins_cannot_crowd_out_a_second_factor() {
         let passkeys = Passkeys::new("vault.example.com", ORIGIN, "WSLVault").unwrap();
@@ -1544,29 +2064,15 @@ mod flow_tests {
                 .finish_passkey_registration(&cred, &reg)
                 .unwrap()
         };
-        assert!(passkeys.start_second_factor("login", &[pk]).await.is_some());
-    }
-
-    #[tokio::test]
-    async fn switched_off_the_routes_are_not_there() {
-        let Some(h) = Harness::new(false).await else {
-            return;
-        };
-        let (_, api_key) = h.key("laptop").await;
-        let token = h.session(&api_key).await;
-        for (method, uri) in [
-            ("GET", "/v1/auth/passkeys"),
-            ("POST", "/v1/auth/passkeys/registration"),
-            ("POST", "/v1/auth/passkey/challenge"),
-        ] {
-            let (status, body) = h.call(method, uri, Some(&token), None).await;
-            assert_eq!(status, StatusCode::NOT_FOUND, "{uri}: {body}");
+        let (key, other, pks) = (Uuid::new_v4(), Uuid::new_v4(), [pk]);
+        for i in 0..MAX_CEREMONIES_PER_KEY {
+            let login = format!("login {i}");
+            let started = passkeys.start_second_factor(&login, key, &pks);
+            assert!(started.await.is_some());
         }
-        let (status, body) = h
-            .call("GET", "/v1/auth/mfa/totp/status", Some(&token), None)
-            .await;
-        assert_eq!(status, StatusCode::OK, "{body}");
-        assert_eq!(body["passkeys_enabled"], false);
-        h.cleanup().await;
+        let more = passkeys.start_second_factor("one more", key, &pks);
+        assert!(more.await.is_none(), "one key is bounded");
+        let other = passkeys.start_second_factor("other", other, &pks);
+        assert!(other.await.is_some());
     }
 }

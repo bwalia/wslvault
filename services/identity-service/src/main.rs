@@ -519,11 +519,14 @@ async fn main() -> Result<(), anyhow::Error> {
     );
 
     // Passkeys: off unless VAULT_WEBAUTHN_RP_ID is set. A bad setting turns
-    // them off rather than stopping identity, which every login needs.
+    // them off rather than stopping identity, which every login needs. They
+    // need per-tenant signing keys: a passkey is added by a session token,
+    // and an HS256 one can be forged by every service holding the secret.
     let passkeys = match passkeys::Passkeys::from_env() {
-        Ok(Some(_)) if signing_key_pool.is_none() => {
+        Ok(Some(_)) if signing_keys.is_none() => {
             error!(
-                "{} is set but there is no database: passkeys are DISABLED",
+                "{} is set but per-tenant signing keys are not (needs DATABASE_URL and \
+                 CRYPTO_SERVICE_ENDPOINT): passkeys are DISABLED",
                 passkeys::RP_ID_ENV
             );
             None

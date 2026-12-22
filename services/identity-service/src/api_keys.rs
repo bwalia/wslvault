@@ -1260,8 +1260,9 @@ pub struct ApiKeyState {
     pub crypto: Option<crate::crypto_client::CryptoClient>,
     /// Logins that have passed the key check and are waiting on a code.
     pub challenges: crate::mfa::ChallengeStore,
-    /// Passkeys (WebAuthn). `None` unless `VAULT_WEBAUTHN_RP_ID` is set:
-    /// their routes then answer 404, and a key's passkeys count for nothing.
+    /// Passkeys (WebAuthn). `None` unless `VAULT_WEBAUTHN_RP_ID` is set and
+    /// signing keys are configured: their routes then answer 404. A key that
+    /// holds passkeys is still held to them (see `second_factors`).
     pub passkeys: Option<crate::passkeys::Passkeys>,
 }
 
@@ -2027,7 +2028,9 @@ async fn mfa_scope<'p>(
 }
 
 /// The key's second factors: whether its authenticator is confirmed, and its
-/// passkeys, which count only while passkeys are enabled here.
+/// passkeys. Passkeys are listed whether or not they are enabled here: a key
+/// that holds one is held to it, so switching passkeys off never turns its
+/// login back into the API key alone.
 async fn second_factors(
     state: &ApiKeyState,
     api_key_id: Uuid,
@@ -2041,31 +2044,26 @@ async fn second_factors(
         .await
         .map_err(|e| e.to_string())?
         .is_some_and(|e| e.is_active());
-    let passkeys = if state.passkeys.is_some() {
-        let stored = wslvault_storage::webauthn_store::list(scope.conn(), api_key_id)
-            .await
-            .map_err(|e| e.to_string())?;
-        crate::passkeys::parse_passkeys(&stored)
-    } else {
-        Vec::new()
-    };
-    Ok((totp, passkeys))
+    let tenant = Uuid::parse_str(tenant_id.trim()).map_err(|e| e.to_string())?;
+    let stored = wslvault_storage::webauthn_store::list(scope.conn(), tenant, api_key_id)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok((totp, crate::passkeys::parse_passkeys(&stored)))
 }
 
-/// Whether the key holds a live passkey that counts here. An authenticator
-/// added by pasting the key is refused for such a key: the API key alone
-/// would then reach a second factor that bypasses the passkey.
+/// Whether the key holds a live passkey, enabled here or not. An
+/// authenticator added by pasting the key is refused for such a key: the API
+/// key alone would then reach a second factor that bypasses the passkey.
 async fn holds_passkey(
-    state: &ApiKeyState,
     conn: &mut sqlx::PgConnection,
+    tenant_id: Uuid,
     api_key_id: Uuid,
 ) -> Result<bool, wslvault_core::VaultError> {
-    if state.passkeys.is_none() {
-        return Ok(false);
-    }
-    Ok(!wslvault_storage::webauthn_store::list(conn, api_key_id)
-        .await?
-        .is_empty())
+    Ok(
+        !wslvault_storage::webauthn_store::list(conn, tenant_id, api_key_id)
+            .await?
+            .is_empty(),
+    )
 }
 
 fn passkey_holds_the_key() -> axum::response::Response {
@@ -2206,20 +2204,35 @@ pub async fn handle_auth_api_key(
                 if totp {
                     methods.push("totp");
                 }
-                // `second_factors` lists passkeys only while they are on.
                 let mut options = None;
                 if let Some(pk) = state.passkeys.as_ref().filter(|_| !passkeys.is_empty()) {
-                    options = pk.start_second_factor(&challenge, &passkeys).await;
+                    options = pk
+                        .start_second_factor(&challenge, validation_result.key_id, &passkeys)
+                        .await;
                     if options.is_some() {
                         methods.push("passkey");
                     }
                 }
                 if methods.is_empty() {
+                    // Only passkeys, and none could be offered. Fail closed.
+                    state.challenges.take(&challenge).await;
+                    let (code, message) = if state.passkeys.is_none() {
+                        warn!(key_id = %validation_result.key_id,
+                            "key signs in with a passkey, and passkeys are off here; refusing");
+                        (
+                            "passkeys_disabled",
+                            "this key signs in with a passkey, and passkeys are turned off on \
+                             this vault; ask an administrator",
+                        )
+                    } else {
+                        (
+                            "busy",
+                            "could not start the passkey check; try again shortly",
+                        )
+                    };
                     return (
                         StatusCode::SERVICE_UNAVAILABLE,
-                        Json(serde_json::json!({
-                            "message": "could not start the passkey check; try again shortly"
-                        })),
+                        Json(serde_json::json!({ "code": code, "message": message })),
                     )
                         .into_response();
                 }
@@ -2740,10 +2753,11 @@ pub async fn handle_mfa_enroll(
 
     // Refused before anything is made. Confirm checks again, under the key's
     // row lock, for a passkey added while this enrolment is pending.
-    if let Some(pool) = state.mfa_pool.as_ref().filter(|_| state.passkeys.is_some()) {
+    if let Some(pool) = state.mfa_pool.as_ref() {
         let held = async {
+            let tenant = Uuid::parse_str(validated.tenant_id.trim()).map_err(|e| e.to_string())?;
             let mut scope = mfa_scope(pool, &validated.tenant_id).await?;
-            holds_passkey(&state, scope.conn(), validated.key_id)
+            holds_passkey(scope.conn(), tenant, validated.key_id)
                 .await
                 .map_err(|e| e.to_string())
         }
@@ -3007,29 +3021,29 @@ pub async fn handle_mfa_confirm(
             return unavailable();
         }
     }
-    // A passkey added since the enrolment began. The key's row first, as
-    // adding a passkey takes it first: one in flight is seen, or waits for
-    // this.
-    if state.passkeys.is_some() {
-        let held = async {
-            let key = enrolment.api_key_id;
-            if wslvault_storage::webauthn_store::lock_key(scope.conn(), key, enrolment.tenant_id)
-                .await?
-                .is_none()
-            {
-                return Ok(None);
-            }
-            holds_passkey(&state, scope.conn(), key).await.map(Some)
+    // A passkey added since the enrolment began (here, or by a peer while
+    // passkeys are off here). The key's row first, as adding a passkey takes
+    // it first: one in flight is seen, or waits for this.
+    let held = async {
+        let key = enrolment.api_key_id;
+        if wslvault_storage::webauthn_store::lock_key(scope.conn(), key, enrolment.tenant_id)
+            .await?
+            .is_none()
+        {
+            return Ok(None);
         }
-        .await;
-        match held {
-            Ok(Some(false)) => {}
-            Ok(Some(true)) => return passkey_holds_the_key(),
-            Ok(None) => return ApiKeyError::KeyRevoked.into_response(),
-            Err(e) => {
-                error!(error = %e, "could not read the key's passkeys");
-                return unavailable();
-            }
+        holds_passkey(scope.conn(), enrolment.tenant_id, key)
+            .await
+            .map(Some)
+    }
+    .await;
+    match held {
+        Ok(Some(false)) => {}
+        Ok(Some(true)) => return passkey_holds_the_key(),
+        Ok(None) => return ApiKeyError::KeyRevoked.into_response(),
+        Err(e) => {
+            error!(error = %e, "could not read the key's passkeys");
+            return unavailable();
         }
     }
 
@@ -3179,19 +3193,20 @@ pub async fn handle_mfa_status(
     } else {
         (0, 0)
     };
-    let passkeys = match state.passkeys.as_ref() {
-        None => 0,
-        Some(_) => match wslvault_storage::webauthn_store::list(scope.conn(), key_id).await {
-            Ok(list) => list.len(),
-            Err(e) => {
-                error!(error = %e, "passkey lookup failed");
-                return (
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    Json(serde_json::json!({ "message": "could not read the passkeys" })),
-                )
-                    .into_response();
-            }
-        },
+    // Counted whether or not passkeys are on here: a key that holds one is
+    // held to it (see `second_factors`). The tenant parsed: `mfa_scope` did.
+    let tenant = Uuid::parse_str(identity.tenant_id.trim()).unwrap_or_default();
+    let passkeys = match wslvault_storage::webauthn_store::list(scope.conn(), tenant, key_id).await
+    {
+        Ok(list) => list.len(),
+        Err(e) => {
+            error!(error = %e, "passkey lookup failed");
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(serde_json::json!({ "message": "could not read the passkeys" })),
+            )
+                .into_response();
+        }
     };
 
     // Read-only; dropping rolls back nothing there was to write.
@@ -3494,7 +3509,10 @@ pub fn router(state: ApiKeyState, admin_auth: AdminAuth) -> Router {
             "/v1/auth/passkey/challenge",
             post(crate::passkeys::handle_sign_in_start),
         )
-        .route("/v1/auth/passkey", post(crate::passkeys::handle_sign_in))
+        .route(
+            "/v1/auth/passkey",
+            get(crate::passkeys::handle_available).post(crate::passkeys::handle_sign_in),
+        )
         .route(
             "/v1/auth/mfa/passkey",
             post(crate::passkeys::handle_mfa_passkey),
