@@ -38,7 +38,7 @@ use axum::{
     http::{HeaderMap, StatusCode},
     middleware::Next,
     response::IntoResponse,
-    routing::{delete, get, post},
+    routing::{delete, get, patch, post},
     Extension, Json, Router,
 };
 use chrono::{DateTime, Utc};
@@ -1260,6 +1260,9 @@ pub struct ApiKeyState {
     pub crypto: Option<crate::crypto_client::CryptoClient>,
     /// Logins that have passed the key check and are waiting on a code.
     pub challenges: crate::mfa::ChallengeStore,
+    /// Passkeys (WebAuthn). `None` unless `VAULT_WEBAUTHN_RP_ID` is set:
+    /// their routes then answer 404, and a key's passkeys count for nothing.
+    pub passkeys: Option<crate::passkeys::Passkeys>,
 }
 
 // ---------------------------------------------------------------------------
@@ -2011,7 +2014,7 @@ pub async fn handle_rotate_api_key(
 /// discarding the enrolment and leaving `mfa_required` false.
 ///
 /// A read-only scope may simply be dropped, and two here are:
-/// `mfa_enrolment_active` and the lookup in `handle_mfa_verify`.
+/// `second_factors` and the lookup in `handle_mfa_verify`.
 async fn mfa_scope<'p>(
     pool: &'p wslvault_storage::pool::DbPool,
     tenant_id: &str,
@@ -2023,20 +2026,105 @@ async fn mfa_scope<'p>(
         .map_err(|e| format!("could not open the tenant scope: {e}"))
 }
 
-async fn mfa_enrolment_active(
+/// The key's second factors: whether its authenticator is confirmed, and its
+/// passkeys, which count only while passkeys are enabled here.
+async fn second_factors(
     state: &ApiKeyState,
     api_key_id: Uuid,
     tenant_id: &str,
-) -> Result<bool, String> {
+) -> Result<(bool, Vec<webauthn_rs::prelude::Passkey>), String> {
     let Some(pool) = state.mfa_pool.as_ref() else {
-        return Ok(false);
+        return Ok((false, Vec::new()));
     };
     let mut scope = mfa_scope(pool, tenant_id).await?;
-    Ok(wslvault_storage::mfa_store::find(scope.conn(), api_key_id)
+    let totp = wslvault_storage::mfa_store::find(scope.conn(), api_key_id)
         .await
         .map_err(|e| e.to_string())?
-        .map(|e| e.is_active())
-        .unwrap_or(false))
+        .is_some_and(|e| e.is_active());
+    let passkeys = if state.passkeys.is_some() {
+        let stored = wslvault_storage::webauthn_store::list(scope.conn(), api_key_id)
+            .await
+            .map_err(|e| e.to_string())?;
+        crate::passkeys::parse_passkeys(&stored)
+    } else {
+        Vec::new()
+    };
+    Ok((totp, passkeys))
+}
+
+/// Whether the key holds a live passkey that counts here. An authenticator
+/// added by pasting the key is refused for such a key: the API key alone
+/// would then reach a second factor that bypasses the passkey.
+async fn holds_passkey(
+    state: &ApiKeyState,
+    conn: &mut sqlx::PgConnection,
+    api_key_id: Uuid,
+) -> Result<bool, wslvault_core::VaultError> {
+    if state.passkeys.is_none() {
+        return Ok(false);
+    }
+    Ok(!wslvault_storage::webauthn_store::list(conn, api_key_id)
+        .await?
+        .is_empty())
+}
+
+fn passkey_holds_the_key() -> axum::response::Response {
+    (
+        StatusCode::CONFLICT,
+        Json(serde_json::json!({
+            "code": "passkey_enrolled",
+            "message": "this key signs in with a passkey; an authenticator app cannot be added \
+                        by pasting the key"
+        })),
+    )
+        .into_response()
+}
+
+/// Mint the session for a key that has passed its login and its second
+/// factor: the token, its lease, and the response. `method` names the
+/// second factor, for the log.
+pub(crate) async fn finish_login(
+    state: &ApiKeyState,
+    key_id: Uuid,
+    tenant_id: &str,
+    policies: Vec<String>,
+    superuser: bool,
+    method: &str,
+) -> axum::response::Response {
+    let subject = key_id.to_string();
+    let (token, expires_at) =
+        match issue_for_tenant(state, &subject, tenant_id, policies.clone(), superuser).await {
+            Ok(pair) => pair,
+            Err(err) => return err.into_response(),
+        };
+    if superuser {
+        warn!(
+            key_id = %key_id,
+            method,
+            "SUPERUSER token issued after MFA — grants cross-tenant access"
+        );
+    }
+    info!(key_id = %key_id, method, "MFA accepted; token issued");
+
+    let lease_id = crate::lease_client::try_create_token_lease(
+        tenant_id,
+        &subject,
+        &token,
+        API_KEY_JWT_TTL_SECONDS,
+    )
+    .await;
+
+    (
+        StatusCode::OK,
+        Json(ApiKeyAuthResponse {
+            token,
+            expires_at,
+            tenant_id: tenant_id.to_string(),
+            policies,
+            lease_id,
+        }),
+    )
+        .into_response()
 }
 
 /// Mint an API-key session token. See [`crate::signing_keys::issue`].
@@ -2098,14 +2186,14 @@ pub async fn handle_auth_api_key(
     // per key so machine clients — ESO, CI, the SDKs — keep the one-step
     // exchange; a service account cannot read an authenticator app.
     if validation_result.mfa_required {
-        match mfa_enrolment_active(
+        match second_factors(
             &state,
             validation_result.key_id,
             &validation_result.tenant_id,
         )
         .await
         {
-            Ok(true) => {
+            Ok((totp, passkeys)) if totp || !passkeys.is_empty() => {
                 let challenge = state
                     .challenges
                     .issue(crate::mfa::PendingChallenge {
@@ -2114,19 +2202,45 @@ pub async fn handle_auth_api_key(
                         expires_at: crate::mfa::challenge_expiry(),
                     })
                     .await;
+                let mut methods = Vec::new();
+                if totp {
+                    methods.push("totp");
+                }
+                // `second_factors` lists passkeys only while they are on.
+                let mut options = None;
+                if let Some(pk) = state.passkeys.as_ref().filter(|_| !passkeys.is_empty()) {
+                    options = pk.start_second_factor(&challenge, &passkeys).await;
+                    if options.is_some() {
+                        methods.push("passkey");
+                    }
+                }
+                if methods.is_empty() {
+                    return (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        Json(serde_json::json!({
+                            "message": "could not start the passkey check; try again shortly"
+                        })),
+                    )
+                        .into_response();
+                }
                 info!(
                     key_id = %validation_result.key_id,
-                    "api key accepted; awaiting authenticator code"
+                    methods = ?methods,
+                    "api key accepted; awaiting the second factor"
                 );
-                return crate::mfa::challenge_response(challenge);
+                return crate::mfa::challenge_response(
+                    challenge,
+                    methods,
+                    options.and_then(|o| serde_json::to_value(o).ok()),
+                );
             }
-            Ok(false) => {
+            Ok(_) => {
                 // The key demands a second factor and none is enrolled. Fail
                 // closed: issuing a token here would silently make the
                 // requirement optional, which is the same as not having it.
                 warn!(
                     key_id = %validation_result.key_id,
-                    "key requires MFA but has no confirmed authenticator; refusing"
+                    "key requires MFA but has no confirmed authenticator or passkey; refusing"
                 );
                 return (
                     StatusCode::FORBIDDEN,
@@ -2350,46 +2464,15 @@ pub async fn handle_mfa_verify(
         SecondFactor::LockedOut(secs) => return mfa_locked_out(pending.api_key_id, secs),
     }
 
-    let (token, expires_at) = match issue_for_tenant(
+    finish_login(
         &state,
-        &pending.api_key_id.to_string(),
+        pending.api_key_id,
         &pending.tenant_id,
-        key.policies.clone(),
+        key.policies,
         key.is_superuser,
+        "totp",
     )
     .await
-    {
-        Ok(pair) => pair,
-        Err(err) => return err.into_response(),
-    };
-
-    if key.is_superuser {
-        warn!(
-            key_id = %pending.api_key_id,
-            "SUPERUSER token issued after MFA — grants cross-tenant access"
-        );
-    }
-    info!(key_id = %pending.api_key_id, "MFA accepted; token issued");
-
-    let lease_id = crate::lease_client::try_create_token_lease(
-        &pending.tenant_id,
-        &pending.api_key_id.to_string(),
-        &token,
-        API_KEY_JWT_TTL_SECONDS,
-    )
-    .await;
-
-    (
-        StatusCode::OK,
-        Json(ApiKeyAuthResponse {
-            token,
-            expires_at,
-            tenant_id: pending.tenant_id.clone(),
-            policies: key.policies,
-            lease_id,
-        }),
-    )
-        .into_response()
 }
 
 /// 429 for a key locked out after too many wrong MFA codes, for `secs` more.
@@ -2719,6 +2802,19 @@ pub async fn handle_mfa_enroll(
         }
     };
 
+    match holds_passkey(&state, scope.conn(), validated.key_id).await {
+        Ok(false) => {}
+        Ok(true) => return passkey_holds_the_key(),
+        Err(e) => {
+            error!(error = %e, "could not read the key's passkeys");
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(serde_json::json!({ "message": "MFA is temporarily unavailable" })),
+            )
+                .into_response();
+        }
+    }
+
     if let Err(e) = wslvault_storage::mfa_store::upsert_pending(
         scope.conn(),
         validated.key_id,
@@ -2900,6 +2996,31 @@ pub async fn handle_mfa_confirm(
             return unavailable();
         }
     }
+    // A passkey added since the enrolment began. The key's row first, as
+    // adding a passkey takes it first: one in flight is seen, or waits for
+    // this.
+    if state.passkeys.is_some() {
+        let held = async {
+            let key = enrolment.api_key_id;
+            if wslvault_storage::webauthn_store::lock_key(scope.conn(), key, enrolment.tenant_id)
+                .await?
+                .is_none()
+            {
+                return Ok(None);
+            }
+            holds_passkey(&state, scope.conn(), key).await.map(Some)
+        }
+        .await;
+        match held {
+            Ok(Some(false)) => {}
+            Ok(Some(true)) => return passkey_holds_the_key(),
+            Ok(None) => return ApiKeyError::KeyRevoked.into_response(),
+            Err(e) => {
+                error!(error = %e, "could not read the key's passkeys");
+                return unavailable();
+            }
+        }
+    }
 
     let now = chrono::Utc::now().timestamp();
     let Some(step) = crate::mfa::verify_code(&secret, &req.code, now) else {
@@ -3047,6 +3168,20 @@ pub async fn handle_mfa_status(
     } else {
         (0, 0)
     };
+    let passkeys = match state.passkeys.as_ref() {
+        None => 0,
+        Some(_) => match wslvault_storage::webauthn_store::list(scope.conn(), key_id).await {
+            Ok(list) => list.len(),
+            Err(e) => {
+                error!(error = %e, "passkey lookup failed");
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(serde_json::json!({ "message": "could not read the passkeys" })),
+                )
+                    .into_response();
+            }
+        },
+    };
 
     // Read-only; dropping rolls back nothing there was to write.
     (
@@ -3057,6 +3192,8 @@ pub async fn handle_mfa_status(
             "confirmed_at": confirmed_at,
             "recovery_codes_total": total,
             "recovery_codes_remaining": unused,
+            "passkeys_enabled": state.passkeys.is_some(),
+            "passkeys": passkeys,
         })),
     )
         .into_response()
@@ -3339,6 +3476,30 @@ pub fn router(state: ApiKeyState, admin_auth: AdminAuth) -> Router {
         // Status is about the caller's own key, so it is the one MFA route
         // authorised by the session token rather than by a pasted key.
         .route("/v1/auth/mfa/totp/status", get(handle_mfa_status))
+        // Passkeys (404 unless configured). Signing in, and the passkey as a
+        // login's second factor, are authorised by the passkey itself; the
+        // rest by the session token, as status is.
+        .route(
+            "/v1/auth/passkey/challenge",
+            post(crate::passkeys::handle_sign_in_start),
+        )
+        .route("/v1/auth/passkey", post(crate::passkeys::handle_sign_in))
+        .route(
+            "/v1/auth/mfa/passkey",
+            post(crate::passkeys::handle_mfa_passkey),
+        )
+        .route(
+            "/v1/auth/passkeys",
+            get(crate::passkeys::handle_list).post(crate::passkeys::handle_register_finish),
+        )
+        .route(
+            "/v1/auth/passkeys/registration",
+            post(crate::passkeys::handle_register_start),
+        )
+        .route(
+            "/v1/auth/passkeys/:id",
+            patch(crate::passkeys::handle_rename).delete(crate::passkeys::handle_remove),
+        )
         .with_state(state);
 
     management.merge(exchange)
@@ -3367,6 +3528,7 @@ mod tests {
             mfa_pool: None,
             crypto: None,
             challenges: crate::mfa::ChallengeStore::new(),
+            passkeys: None,
             manager: ApiKeyManager::new(),
             token_manager: make_token_manager(),
         }
@@ -4587,6 +4749,7 @@ mod rotation_tests {
             mfa_pool: Some(pool.clone()),
             crypto,
             challenges: crate::mfa::ChallengeStore::new(),
+            passkeys: None,
             manager: ApiKeyManager::with_pool(pool.clone()),
             token_manager: TokenManager::new(b"test-secret-that-is-at-least-32-bytes-long!!"),
         }
@@ -5854,6 +6017,7 @@ mod lockout_tests {
             mfa_pool: Some(pool.clone()),
             crypto: Some(crypto.clone()),
             challenges: crate::mfa::ChallengeStore::new(),
+            passkeys: None,
             manager: ApiKeyManager::with_pool(pool.clone()),
             token_manager: token_manager.clone(),
         };
@@ -5917,6 +6081,7 @@ mod lockout_tests {
             mfa_pool: Some(pool.clone()),
             crypto: Some(crypto.clone()),
             challenges: crate::mfa::ChallengeStore::new(),
+            passkeys: None,
             manager: ApiKeyManager::with_pool(pool.clone()),
             token_manager: token_manager.clone(),
         };

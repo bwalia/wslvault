@@ -352,6 +352,12 @@ pub struct ChallengeResponse {
     /// Opaque id to return with the code.
     pub challenge: String,
     pub expires_in_seconds: i64,
+    /// The second factors the key can answer with: `totp`
+    /// (`POST /v1/auth/mfa/totp`) and `passkey` (`POST /v1/auth/mfa/passkey`).
+    pub methods: Vec<&'static str>,
+    /// For `passkey`: the options for `navigator.credentials.get()`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub passkey: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -361,13 +367,19 @@ pub struct VerifyRequest {
     pub code: String,
 }
 
-pub fn challenge_response(challenge: String) -> Response {
+pub fn challenge_response(
+    challenge: String,
+    methods: Vec<&'static str>,
+    passkey: Option<serde_json::Value>,
+) -> Response {
     (
         StatusCode::OK,
         Json(ChallengeResponse {
             mfa_required: true,
             challenge,
             expires_in_seconds: CHALLENGE_TTL_SECONDS,
+            methods,
+            passkey,
         }),
     )
         .into_response()

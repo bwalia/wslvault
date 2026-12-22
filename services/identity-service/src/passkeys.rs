@@ -32,9 +32,9 @@ use uuid::Uuid;
 use webauthn_rs::prelude::{
     CreationChallengeResponse, DiscoverableAuthentication, Passkey, PasskeyAuthentication,
     PasskeyRegistration, PublicKeyCredential, RegisterPublicKeyCredential,
-    RequestChallengeResponse, ResidentKeyRequirement, Url, Webauthn, WebauthnBuilder,
-    WebauthnError,
+    RequestChallengeResponse, Url, Webauthn, WebauthnBuilder, WebauthnError,
 };
+use webauthn_rs_proto::ResidentKeyRequirement;
 use wslvault_core::types::tenant::TenantId;
 use wslvault_storage::{api_key_store, webauthn_store};
 
@@ -635,8 +635,8 @@ pub async fn handle_remove(
     };
     // The key's row first, as adding a passkey and a TOTP confirm take it:
     // two removals of a key's last two passkeys cannot both see the other.
-    let key_row = match api_key_store::find_by_id_for_update(scope.conn(), key, tenant).await {
-        Ok(Some(k)) => k,
+    let mfa_required = match webauthn_store::lock_key(scope.conn(), key, tenant).await {
+        Ok(Some(m)) => m,
         Ok(None) => return ApiKeyError::KeyRevoked.into_response(),
         Err(e) => return unavailable("API key lookup failed", e),
     };
@@ -651,7 +651,7 @@ pub async fn handle_remove(
         Ok(e) => e.is_some_and(|e| e.is_active()),
         Err(e) => return unavailable("could not read the key's authenticator", e),
     };
-    if key_row.mfa_required && !totp && live.len() == 1 {
+    if mfa_required && !totp && live.len() == 1 {
         return reply(
             StatusCode::CONFLICT,
             "last_factor",
@@ -777,22 +777,32 @@ pub async fn handle_mfa_passkey(
         }
     };
     // Removed since the login started: it no longer counts.
-    let Some(stored) = live
-        .iter()
-        .find(|p| p.cred_id.as_slice() == result.cred_id().as_ref())
-    else {
+    let Some(stored) = live.iter().find(|p| p.cred_id[..] == result.cred_id()[..]) else {
         warn!(key_id = %key.id, "passkey second factor refused: the passkey was removed");
         return not_accepted();
     };
-    if let Err(e) =
-        webauthn_store::record_use(scope.conn(), key.id, &stored.cred_id, counted(stored, &result).as_ref()).await
+    if let Err(e) = webauthn_store::record_use(
+        scope.conn(),
+        key.id,
+        &stored.cred_id,
+        counted(stored, &result).as_ref(),
+    )
+    .await
     {
         return unavailable("could not record a passkey's use", e);
     }
     if let Err(e) = scope.commit().await {
         return unavailable("could not record a passkey's use", e);
     }
-    finish_login(&state, key.id, &pending.tenant_id, key.policies, key.is_superuser, "passkey").await
+    finish_login(
+        &state,
+        key.id,
+        &pending.tenant_id,
+        key.policies,
+        key.is_superuser,
+        "passkey",
+    )
+    .await
 }
 
 /// `POST /v1/auth/passkey/challenge` — start signing in with a passkey alone.
@@ -852,7 +862,7 @@ pub async fn handle_sign_in(
         let mut scope = pool
             .begin_cross_tenant("passkey sign-in: the credential names the tenant")
             .await?;
-        let found = webauthn_store::find_for_sign_in(scope.conn(), cred_id).await?;
+        let found = webauthn_store::find_for_sign_in(scope.conn(), cred_id, user_handle).await?;
         scope.commit().await?;
         Ok::<_, wslvault_core::VaultError>(found)
     }
@@ -862,22 +872,25 @@ pub async fn handle_sign_in(
         Err(e) => return unavailable("could not look up a passkey", e),
     };
     let stored = match found.as_slice() {
-        [one] if one.user_handle == user_handle => one.clone(),
-        [] | [_] => {
+        [one] => one.clone(),
+        [] => {
             warn!(cred_id = %hex::encode(cred_id), "passkey sign-in: no live key holds this passkey");
             return not_accepted();
         }
         _ => {
-            // Two live keys share it only while a rotation's revocation is
-            // on its way from another region. Picking one could pick the
-            // wrong one, so neither, until it arrives.
+            // Registration refuses an id any key holds, so only two regions
+            // registering the same id at once get here. Picking one could
+            // pick the wrong one, so neither.
             error!(cred_id = %hex::encode(cred_id), keys = found.len(),
                 "passkey sign-in: more than one live key holds this passkey; refusing");
             return not_accepted();
         }
     };
     let Ok(passkey) = serde_json::from_value::<Passkey>(stored.passkey.clone()) else {
-        return unavailable("a stored passkey does not parse", hex::encode(&stored.cred_id));
+        return unavailable(
+            "a stored passkey does not parse",
+            hex::encode(&stored.cred_id),
+        );
     };
     let result = match passkeys.webauthn.finish_discoverable_authentication_v2(
         &req.credential,
@@ -899,17 +912,22 @@ pub async fn handle_sign_in(
         Err(e) => return unavailable("could not open the tenant scope", e),
     };
     // Read again in the tenant's own scope, as every login reads its key.
-    let key = match api_key_store::find_by_id(scope.conn(), stored.api_key_id, stored.tenant_id).await
-    {
-        Ok(Some(k)) if k.revoked_at.is_none() => k,
-        Ok(_) => return ApiKeyError::KeyRevoked.into_response(),
-        Err(e) => return unavailable("API key lookup failed", e),
-    };
+    let key =
+        match api_key_store::find_by_id(scope.conn(), stored.api_key_id, stored.tenant_id).await {
+            Ok(Some(k)) if k.revoked_at.is_none() => k,
+            Ok(_) => return ApiKeyError::KeyRevoked.into_response(),
+            Err(e) => return unavailable("API key lookup failed", e),
+        };
     if key.expires_at.is_some_and(|t| chrono::Utc::now() > t) {
         return ApiKeyError::KeyExpired.into_response();
     }
-    if let Err(e) =
-        webauthn_store::record_use(scope.conn(), key.id, &stored.cred_id, counted(&stored, &result).as_ref()).await
+    if let Err(e) = webauthn_store::record_use(
+        scope.conn(),
+        key.id,
+        &stored.cred_id,
+        counted(&stored, &result).as_ref(),
+    )
+    .await
     {
         return unavailable("could not record a passkey's use", e);
     }
@@ -950,7 +968,10 @@ mod tests {
         assert!(signed_in_within(&at(now - 10), 300, now));
         assert!(signed_in_within(&at(now - 300), 300, now));
         assert!(!signed_in_within(&at(now - 301), 300, now));
-        assert!(!signed_in_within(&at(now + 3600), 300, now), "a token from the future");
+        assert!(
+            !signed_in_within(&at(now + 3600), 300, now),
+            "a token from the future"
+        );
         assert!(!signed_in_within(&bearer(serde_json::json!({})), 300, now));
         assert!(!signed_in_within(&HeaderMap::new(), 300, now));
     }
@@ -984,14 +1005,12 @@ mod tests {
     #[test]
     fn configuration_is_checked() {
         assert!(Passkeys::new("vault.example.com", "https://vault.example.com", "V").is_ok());
-        assert!(
-            Passkeys::new(
-                "vault.example.com",
-                "https://vault.example.com, https://a.vault.example.com",
-                "V"
-            )
-            .is_ok()
-        );
+        assert!(Passkeys::new(
+            "vault.example.com",
+            "https://vault.example.com, https://a.vault.example.com",
+            "V"
+        )
+        .is_ok());
         assert!(Passkeys::new("vault.example.com", "", "V").is_err());
         assert!(Passkeys::new("vault.example.com", "not a url", "V").is_err());
         assert!(

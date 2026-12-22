@@ -121,6 +121,26 @@ pub async fn add(conn: &mut PgConnection, p: &StoredPasskey) -> Result<(), Vault
     Ok(())
 }
 
+/// Lock a live key's row, which adding a passkey also takes first, before a
+/// decision that depends on the key's passkeys: removing its last factor, or
+/// confirming an authenticator beside a passkey. Its `mfa_required`, or
+/// `None` if the key is revoked or not the tenant's.
+pub async fn lock_key(
+    conn: &mut PgConnection,
+    api_key_id: Uuid,
+    tenant_id: Uuid,
+) -> Result<Option<bool>, VaultError> {
+    sqlx::query_scalar(
+        "SELECT mfa_required FROM shared.api_keys
+          WHERE id = $1 AND tenant_id = $2 AND revoked_at IS NULL FOR UPDATE",
+    )
+    .bind(api_key_id)
+    .bind(tenant_id)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(|e| db_err("lock the key", e))
+}
+
 /// Rename a live passkey. A trigger stamps `updated_at` after the previous
 /// label's, so the rename wins in every region even where a peer's clock runs
 /// ahead (059). `false` if the key holds no such live passkey.
