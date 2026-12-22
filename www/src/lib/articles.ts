@@ -230,8 +230,18 @@ const FETCH_MAX_PAGES = 20;
 export type ArticlesResult = { articles: Article[]; error: boolean };
 
 /**
+ * The last list and posts OpsAPI served. Without them, a page rebuilt during an
+ * OpsAPI outage would be cached empty or "unavailable", replacing a good one. On
+ * globalThis because each route's bundle can hold its own copy of this module.
+ */
+type LastGood = { list?: Article[]; posts: Map<string, ArticleDetail> };
+const store = globalThis as typeof globalThis & { __wslvaultLastGood?: LastGood };
+const lastGood: LastGood = (store.__wslvaultLastGood ??= { posts: new Map() });
+
+/**
  * Every published article in the namespace, newest first, without bodies.
- * Never throws: OpsAPI trouble gives { articles: [], error: true }.
+ * Never throws: OpsAPI trouble gives the last list that loaded, or
+ * { articles: [], error: true } if none has since this server started.
  * Cached per request (React cache) and in the fetch cache for 5 minutes.
  */
 export const getAllArticles = cache(async (): Promise<ArticlesResult> => {
@@ -261,10 +271,15 @@ export const getAllArticles = cache(async (): Promise<ArticlesResult> => {
     );
 
     const unique = new Map(articles.map((a) => [a.slug, a]));
-    return { articles: [...unique.values()].sort(newestFirst), error: false };
+    const sorted = [...unique.values()].sort(newestFirst);
+    lastGood.list = sorted;
+    // Drop posts that are no longer published, so the map can't grow forever.
+    for (const slug of lastGood.posts.keys()) if (!unique.has(slug)) lastGood.posts.delete(slug);
+    return { articles: sorted, error: false };
   } catch (err) {
     if (err instanceof OpsapiConfigError) throw err; // dev only: fail loudly
     console.error("[articles] list failed:", err instanceof Error ? err.message : err);
+    if (lastGood.list) return { articles: lastGood.list, error: false };
     return { articles: [], error: true };
   }
 });
@@ -281,7 +296,10 @@ export type ArticleResult =
   | { status: "not-found" }
   | { status: "error" };
 
-/** One published article by slug, with its sanitised body. Never throws. */
+/**
+ * One published article by slug, with its sanitised body. Never throws: OpsAPI
+ * trouble gives the copy that last loaded, or "error" if there is none.
+ */
 export const getArticle = cache(async (slug: string): Promise<ArticleResult> => {
   if (!slug || slug.length > 200) return { status: "not-found" };
   try {
@@ -290,24 +308,24 @@ export const getArticle = cache(async (slug: string): Promise<ArticleResult> => 
     const embeds = mapEmbeds(p.embeds);
     const content = sanitizeArticleHtml(str(p.content_html));
     const readingMinutes = Number(p.reading_minutes);
-    return {
-      status: "ok",
-      article: {
-        ...mapArticle(p, content),
-        updatedAt: toIsoDate(p.updated_at),
-        seoTitle: str(p.seo_title) || null,
-        seoDescription: str(p.seo_description) || null,
-        readingMinutes: Number.isFinite(readingMinutes) && readingMinutes > 0 ? readingMinutes : null,
-        embeds,
-        faq: mapFaq(p.content_meta?.faq),
-        sources: mapSources(p.content_meta?.sources),
-      },
+    const article: ArticleDetail = {
+      ...mapArticle(p, content),
+      updatedAt: toIsoDate(p.updated_at),
+      seoTitle: str(p.seo_title) || null,
+      seoDescription: str(p.seo_description) || null,
+      readingMinutes: Number.isFinite(readingMinutes) && readingMinutes > 0 ? readingMinutes : null,
+      embeds,
+      faq: mapFaq(p.content_meta?.faq),
+      sources: mapSources(p.content_meta?.sources),
     };
+    lastGood.posts.set(slug, article);
+    return { status: "ok", article };
   } catch (err) {
     if (err instanceof OpsapiConfigError) throw err; // dev only: fail loudly
     if (err instanceof OpsapiError && err.status === 404) return { status: "not-found" };
     console.error(`[articles] get "${slug}" failed:`, err instanceof Error ? err.message : err);
-    return { status: "error" };
+    const kept = lastGood.posts.get(slug);
+    return kept ? { status: "ok", article: kept } : { status: "error" };
   }
 });
 

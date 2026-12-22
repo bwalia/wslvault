@@ -9,8 +9,8 @@
 # the pod on that node (internalTrafficPolicy Local + nativelb); two per node, replaced
 # one at a time. wslvault.org (apex) is redirected to www at the edge.
 #
-# The ISR cache is per pod: /api/revalidate reaches one pod, the others refresh within
-# 5 minutes (revalidate = 300).
+# The ISR cache is per pod: /api/revalidate reaches one pod. The blog-refresh sidecar in
+# each pod keeps the others fresh (within about 10 minutes).
 replicaCount: 4
 environment: prod
 ingress:
