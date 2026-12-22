@@ -48,8 +48,10 @@ pub const RP_NAME_ENV: &str = "VAULT_WEBAUTHN_RP_NAME";
 /// challenge it may belong to.
 const CEREMONY_TTL_SECONDS: i64 = 120;
 
-/// Ceremonies held at once. Starting a sign-in needs no credential, so the
-/// map is bounded: past this a start answers 503 until some expire.
+/// Ceremonies held at once, of each kind. Starting a sign-in needs no
+/// credential, so those are bounded on their own: a flood of them cannot
+/// crowd out the second factor of a login that has passed its key check, or
+/// a registration. Past the bound a start answers 503 until some expire.
 const MAX_CEREMONIES: usize = 10_000;
 
 /// Adding or removing a passkey needs a session this young, so a stolen
@@ -135,12 +137,17 @@ impl Passkeys {
         })
     }
 
-    /// `false` if too many ceremonies are in flight.
+    /// `false` if too many ceremonies of its kind are in flight.
     async fn hold(&self, id: String, ceremony: Ceremony) -> bool {
         let now = chrono::Utc::now().timestamp();
+        let public = matches!(ceremony, Ceremony::SignIn(_));
         let mut held = self.ceremonies.lock().await;
         held.retain(|_, h| h.expires_at > now);
-        if held.len() >= MAX_CEREMONIES {
+        let alike = held
+            .values()
+            .filter(|h| matches!(h.ceremony, Ceremony::SignIn(_)) == public)
+            .count();
+        if alike >= MAX_CEREMONIES {
             return false;
         }
         held.insert(
@@ -265,12 +272,16 @@ async fn caller(headers: &HeaderMap) -> Result<(Uuid, Uuid), Response> {
     let tenant = Uuid::parse_str(identity.tenant_id.trim());
     match (key, tenant) {
         (Ok(k), Ok(t)) => Ok((k, t)),
-        _ => Err(reply(
-            StatusCode::FORBIDDEN,
-            "not_an_api_key",
-            "only a session signed in with an API key has passkeys",
-        )),
+        _ => Err(not_an_api_key()),
     }
+}
+
+fn not_an_api_key() -> Response {
+    reply(
+        StatusCode::FORBIDDEN,
+        "not_an_api_key",
+        "only a session signed in with an API key has passkeys",
+    )
 }
 
 /// Whether the session token in `headers` was issued within the last
@@ -318,14 +329,19 @@ fn parse_label(label: &str) -> Result<String, Response> {
     Ok(label.to_string())
 }
 
+fn passkey_not_found() -> Response {
+    reply(
+        StatusCode::NOT_FOUND,
+        "passkey_not_found",
+        "no such passkey on this key",
+    )
+}
+
 fn parse_cred_id(id: &str) -> Result<Vec<u8>, Response> {
-    hex::decode(id).map_err(|_| {
-        reply(
-            StatusCode::NOT_FOUND,
-            "passkey_not_found",
-            "no such passkey on this key",
-        )
-    })
+    hex::decode(id)
+        .ok()
+        .filter(|c| !c.is_empty())
+        .ok_or_else(passkey_not_found)
 }
 
 // ---------------------------------------------------------------------------
@@ -387,7 +403,9 @@ pub async fn handle_register_start(
     };
     let key = match api_key_store::find_by_id(scope.conn(), key_id, tenant).await {
         Ok(Some(k)) if k.revoked_at.is_none() => k,
-        Ok(_) => return ApiKeyError::KeyRevoked.into_response(),
+        Ok(Some(_)) => return ApiKeyError::KeyRevoked.into_response(),
+        // A service account's subject is a UUID too, but no key's id.
+        Ok(None) => return not_an_api_key(),
         Err(e) => return unavailable("API key lookup failed", e),
     };
     let names = webauthn_store::account_names(scope.conn(), key_id).await;
@@ -595,7 +613,7 @@ pub async fn handle_rename(
             Ok(()) => StatusCode::NO_CONTENT.into_response(),
             Err(e) => unavailable("could not rename a passkey", e),
         },
-        Ok(false) => parse_cred_id("").unwrap_err(),
+        Ok(false) => passkey_not_found(),
         Err(e) => unavailable("could not rename a passkey", e),
     }
 }
@@ -645,7 +663,7 @@ pub async fn handle_remove(
         Err(e) => return unavailable("could not read the key's passkeys", e),
     };
     if !live.iter().any(|p| p.cred_id == cred_id) {
-        return parse_cred_id("").unwrap_err();
+        return passkey_not_found();
     }
     let totp = match wslvault_storage::mfa_store::find(scope.conn(), key).await {
         Ok(e) => e.is_some_and(|e| e.is_active()),
@@ -661,7 +679,7 @@ pub async fn handle_remove(
     }
     match webauthn_store::revoke(scope.conn(), key, &cred_id).await {
         Ok(true) => {}
-        Ok(false) => return parse_cred_id("").unwrap_err(),
+        Ok(false) => return passkey_not_found(),
         Err(e) => return unavailable("could not remove a passkey", e),
     }
     if let Err(e) = scope.commit().await {
@@ -1442,6 +1460,29 @@ mod flow_tests {
         assert_eq!(status, StatusCode::CONFLICT, "{body}");
         assert_eq!(body["code"], "last_factor");
 
+        for (method, id) in [
+            ("PATCH", "ab"),
+            ("DELETE", "ab"),
+            ("DELETE", ""),
+            ("PATCH", "zz"),
+        ] {
+            let (status, body) = h
+                .call(
+                    method,
+                    &format!("/v1/auth/passkeys/{id}"),
+                    Some(&token),
+                    Some(serde_json::json!({ "label": "x" })),
+                )
+                .await;
+            assert!(
+                matches!(
+                    status,
+                    StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED
+                ),
+                "{method} {id}: {status} {body}"
+            );
+        }
+
         // A credential id is registered once, across every key and tenant.
         let mut scope = h.pool.begin_tenant(&TenantId(h.tenant)).await.unwrap();
         let mut row = webauthn_store::list(scope.conn(), key_id)
@@ -1460,6 +1501,50 @@ mod flow_tests {
         drop(scope);
 
         h.cleanup().await;
+    }
+
+    /// A flood of sign-in starts, which need no credential, leaves room for
+    /// a login's second factor.
+    #[tokio::test]
+    async fn sign_ins_cannot_crowd_out_a_second_factor() {
+        let passkeys = Passkeys::new("vault.example.com", ORIGIN, "WSLVault").unwrap();
+        for i in 0..MAX_CEREMONIES {
+            let (_, state) = passkeys
+                .webauthn
+                .start_discoverable_authentication()
+                .unwrap();
+            assert!(passkeys.hold(i.to_string(), Ceremony::SignIn(state)).await);
+        }
+        let (_, state) = passkeys
+            .webauthn
+            .start_discoverable_authentication()
+            .unwrap();
+        assert!(
+            !passkeys
+                .hold("one more".into(), Ceremony::SignIn(state))
+                .await
+        );
+        let pk: Passkey = {
+            let mut soft = SoftPasskey::new(true);
+            let (mut options, reg) = passkeys
+                .webauthn
+                .start_passkey_registration(Uuid::new_v4(), "a", "a", None)
+                .unwrap();
+            options
+                .public_key
+                .authenticator_selection
+                .as_mut()
+                .unwrap()
+                .require_resident_key = false;
+            let cred = soft
+                .do_registration(Url::parse(ORIGIN).unwrap(), options)
+                .unwrap();
+            passkeys
+                .webauthn
+                .finish_passkey_registration(&cred, &reg)
+                .unwrap()
+        };
+        assert!(passkeys.start_second_factor("login", &[pk]).await.is_some());
     }
 
     #[tokio::test]
