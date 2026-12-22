@@ -33,6 +33,7 @@ on:
       - "CHANGELOG.md"
       - "deploy/helm/wslvault-www/**"
       - ".github/workflows/www-deploy.yml"
+      - ".github/scripts/www-blog-smoke.py"
   workflow_dispatch:
     inputs:
       TARGET_ENV:
@@ -207,4 +208,31 @@ jobs:
           echo "/api/health -> $body"
           health_ok "$body" || { echo "::error::/api/health didn't report version $TAG in $RING"; exit 1; }
           want /no-such-page 404
+          done
+
+      # A redesign can keep /blogs at 200 while no post renders, which the step above
+      # can't see. This reads the newest public post from the OpsAPI CMS the ring is
+      # configured with and requires the index, the article, its tag page and the
+      # sitemap to show it (.github/scripts/www-blog-smoke.py). A ring whose CMS has no
+      # public post is checked for the empty blog only.
+      - name: Blog smoke test
+        run: |
+          set -euo pipefail
+          # opsapi.<key> from the ring's values file, else from values.yaml, as helm merges them.
+          opsapi() { local v; for f in "$CHART/values-$RING.yaml" "$CHART/values.yaml"; do
+                       v=$(awk -v k="$1" '/^opsapi:/{o=1;next} /^[^ #]/{o=0}
+                             o && $1==k":"{gsub(/["'\'']/,"",$2); print $2; exit}' "$f")
+                       [ -n "$v" ] && { echo "$v"; return; }; done; }
+          OPSAPI_URL=$(opsapi url); OPSAPI_NS=$(opsapi namespace)
+          [ -n "$OPSAPI_URL" ] && [ -n "$OPSAPI_NS" ] \
+            || { echo "::error::No opsapi.url / opsapi.namespace in $CHART values for $RING"; exit 1; }
+          echo "Ring $RING reads OpsAPI $OPSAPI_URL, namespace $OPSAPI_NS"
+          if [ "$RING" = prod ]; then
+            TARGETS="http://77.68.21.34 http://77.68.126.63"; HOST=prod-edge.wslvault.org
+          else
+            HOST="$RING-www.wslvault.org"; TARGETS="https://$HOST"
+          fi
+          for B in $TARGETS; do
+            echo "== $B (Host: $HOST)"
+            python3 .github/scripts/www-blog-smoke.py "$B" "$HOST" "$OPSAPI_URL" "$OPSAPI_NS"
           done
