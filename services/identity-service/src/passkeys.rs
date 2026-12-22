@@ -22,8 +22,11 @@
 //! - `POST /passkey/challenge`, `POST /passkey`: sign in with a passkey alone.
 //! - `POST /mfa/passkey`: a passkey as the second factor after an API key.
 //! - `GET /passkeys`, `POST /passkeys/registration`, `POST /passkeys`,
-//!   `PATCH`/`DELETE /passkeys/:id`: the caller's own passkeys, by a session
-//!   token this service signed with its own keys (EdDSA; HS256 is refused).
+//!   `PATCH`/`DELETE /passkeys/:id`: the caller's own passkeys, by an API
+//!   key's session token this service signed with its own keys (EdDSA;
+//!   HS256 is refused). Adding one also takes the API key itself, as
+//!   enrolling an authenticator app does: a stolen session token alone must
+//!   not be able to leave its thief a lasting way in.
 
 use std::{
     collections::{hash_map::Entry, BTreeMap, HashMap},
@@ -71,8 +74,8 @@ const MAX_CEREMONIES: usize = 10_000;
 /// leaked key or session cannot fill the store for everyone else.
 const MAX_CEREMONIES_PER_KEY: usize = 10;
 
-/// Adding or removing a passkey needs a session this young, so a stolen
-/// session token cannot quietly add the thief's passkey hours later.
+/// Removing a passkey needs a session this young. (Adding one needs the API
+/// key itself, which is stronger.)
 pub const REAUTH_WINDOW_SECONDS: i64 = 300;
 
 const MAX_LABEL_CHARS: usize = 64;
@@ -274,6 +277,12 @@ impl Passkeys {
         self.ceremonies.lock().await.take(id, now)
     }
 
+    /// Drop the passkey half of a login answered with a code: the login's
+    /// challenge is spent either way, and its place counts against the key.
+    pub(crate) async fn forget(&self, challenge: &str) {
+        self.take(challenge).await;
+    }
+
     /// Start the passkey half of key `key_id`'s MFA login over its
     /// `passkeys`, under the login's `challenge`. The options for the
     /// browser, or `None` if it could not start; the login can still take a
@@ -410,8 +419,10 @@ fn unauthenticated(message: &str) -> Response {
 /// per-tenant keys (EdDSA), and that is not revoked. HS256 is refused here:
 /// every service holds its secret, so any of them could forge a session for
 /// any key, add a passkey to it, and then sign in with that passkey alone.
-/// Only an API key's session has passkeys: the token's subject is the key's
-/// id.
+/// Only an API key's session has passkeys: the token says so (`wslv_login`),
+/// and its subject is the key's id. The mark matters: another login's
+/// subject can be chosen by its user (an LDAP username shaped like a key's
+/// id).
 async fn caller(state: &ApiKeyState, headers: &HeaderMap) -> Result<Caller, Response> {
     let Some(keys) = state.signing_keys.as_ref() else {
         // `main` turns passkeys off without them; this is not reached.
@@ -432,6 +443,9 @@ async fn caller(state: &ApiKeyState, headers: &HeaderMap) -> Result<Caller, Resp
         Ok(true) => return Err(unauthenticated("the session has ended; sign in again")),
         Err(e) => return Err(unavailable("revocation lookup failed", e.0)),
     }
+    if claims.login.as_deref() != Some(crate::token::API_KEY_LOGIN) {
+        return Err(not_an_api_key());
+    }
     match (
         Uuid::parse_str(&claims.sub),
         Uuid::parse_str(claims.tenant_id.trim()),
@@ -449,7 +463,7 @@ fn not_an_api_key() -> Response {
     reply(
         StatusCode::FORBIDDEN,
         "not_an_api_key",
-        "only a session signed in with an API key has passkeys",
+        "only a session signed in with an API key has passkeys: sign in with your key",
     )
 }
 
@@ -538,11 +552,27 @@ pub async fn handle_list(State(state): State<ApiKeyState>, headers: HeaderMap) -
     }
 }
 
-/// `POST /v1/auth/passkeys/registration` — start adding a passkey to the
-/// caller's key. Needs a recent sign-in.
+#[derive(Deserialize)]
+pub struct RegisterStart {
+    pub api_key: String,
+}
+
+fn api_key_required() -> Response {
+    reply(
+        StatusCode::FORBIDDEN,
+        "api_key_required",
+        "paste the API key this session signed in with",
+    )
+}
+
+/// `POST /v1/auth/passkeys/registration` `{api_key}` — start adding a
+/// passkey to the caller's key. Takes the key itself, as enrolling an
+/// authenticator app does: a passkey signs in without the key, so a session
+/// token alone, which every service sees, must not be able to add one.
 pub async fn handle_register_start(
     State(state): State<ApiKeyState>,
     headers: HeaderMap,
+    Json(req): Json<RegisterStart>,
 ) -> Response {
     let Some(passkeys) = state.passkeys.as_ref() else {
         return disabled();
@@ -551,8 +581,12 @@ pub async fn handle_register_start(
         Ok(c) => c,
         Err(r) => return r,
     };
-    if !c.signed_in_within(REAUTH_WINDOW_SECONDS, chrono::Utc::now().timestamp()) {
-        return reauth_required();
+    // Never the key check's own answer: a 401 would sign the console out.
+    match state.manager.validate_key(req.api_key.trim()).await {
+        Ok(v) if v.key_id == c.key && v.tenant_id.trim() == c.tenant.to_string() => {}
+        Ok(_) => return api_key_required(),
+        Err(ApiKeyError::Storage(e)) => return unavailable("API key check failed", e),
+        Err(_) => return api_key_required(),
     }
     let mut scope = match tenant_scope(&state, c.tenant).await {
         Ok(s) => s,
@@ -1329,13 +1363,14 @@ mod flow_tests {
                 tenants.push(tenant);
             }
             setup.commit().await.unwrap();
-            let keys = SigningKeys::new(pool.clone(), crate::crypto_client::fake().await);
+            let crypto = crate::crypto_client::fake().await;
+            let keys = SigningKeys::new(pool.clone(), crypto.clone());
             let state = ApiKeyState {
                 manager: ApiKeyManager::with_pool(pool.clone()),
                 token_manager: TokenManager::new(SECRET.as_bytes()),
                 signing_keys: Some(keys),
                 mfa_pool: Some(pool.clone()),
-                crypto: None,
+                crypto: Some(crypto),
                 challenges: crate::mfa::ChallengeStore::new(),
                 passkeys: Some(Passkeys::new("vault.example.com", ORIGIN, "WSLVault").unwrap()),
             };
@@ -1356,6 +1391,16 @@ mod flow_tests {
         }
 
         async fn key_in(&self, tenant: Uuid, name: &str, policies: &[String]) -> (Uuid, String) {
+            self.key_as(tenant, name, policies, false).await
+        }
+
+        async fn key_as(
+            &self,
+            tenant: Uuid,
+            name: &str,
+            policies: &[String],
+            superuser: bool,
+        ) -> (Uuid, String) {
             let created = self
                 .state
                 .manager
@@ -1367,8 +1412,8 @@ mod flow_tests {
                         path_prefixes: None,
                         expires_in_seconds: None,
                         rate_limit_per_minute: None,
-                        is_superuser: false,
-                        mfa_required: false,
+                        is_superuser: superuser,
+                        mfa_required: superuser,
                     },
                     "op",
                 )
@@ -1444,15 +1489,68 @@ mod flow_tests {
             token
         }
 
-        /// The same session, signed `secs` earlier.
-        async fn aged(&self, token: &str, secs: i64) -> String {
+        /// The same session with its claims changed, signed by its
+        /// tenant's key as identity signs it.
+        async fn resigned(&self, token: &str, change: impl FnOnce(&mut Value)) -> String {
             let mut claims = claims_of(token);
-            claims["iat"] = (claims["iat"].as_i64().unwrap() - secs).into();
+            change(&mut claims);
             let tenant = Uuid::parse_str(claims["tenant_id"].as_str().unwrap()).unwrap();
             let keys = self.state.signing_keys.as_ref().unwrap();
             let signer = keys.signer_for(Some(&tenant)).await.unwrap();
             jsonwebtoken::encode(&SigningKeys::header(&signer.kid), &claims, &signer.encoding)
                 .unwrap()
+        }
+
+        /// The same session, signed `secs` earlier.
+        async fn aged(&self, token: &str, secs: i64) -> String {
+            self.resigned(token, |c| {
+                c["iat"] = (c["iat"].as_i64().unwrap() - secs).into()
+            })
+            .await
+        }
+
+        /// Enrol and confirm an authenticator app on the key, as the routes
+        /// do it. Its secret.
+        async fn totp(&self, api_key: &str) -> String {
+            let (status, body) = self
+                .call(
+                    "POST",
+                    "/v1/auth/mfa/totp/enroll",
+                    None,
+                    Some(json!({ "api_key": api_key })),
+                )
+                .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let secret = body["secret"].as_str().unwrap().to_string();
+            let code = crate::mfa::code_at(&secret, chrono::Utc::now().timestamp());
+            let (status, body) = self
+                .call(
+                    "POST",
+                    "/v1/auth/mfa/totp/confirm",
+                    None,
+                    Some(json!({ "api_key": api_key, "code": code })),
+                )
+                .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            secret
+        }
+
+        /// Sign in with the API key and a code from the step after the one
+        /// confirming spent.
+        async fn totp_session(&self, api_key: &str, secret: &str) -> String {
+            let (status, body) = self.login(api_key).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let code = crate::mfa::code_at(secret, chrono::Utc::now().timestamp() + 30);
+            let (status, body) = self
+                .call(
+                    "POST",
+                    "/v1/auth/mfa/totp",
+                    None,
+                    Some(json!({ "challenge": body["challenge"], "code": code })),
+                )
+                .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            body["token"].as_str().unwrap().to_string()
         }
 
         /// Register a passkey on the session's key. Returns the credential's
@@ -1461,10 +1559,16 @@ mod flow_tests {
             &self,
             authenticator: &mut SoftPasskey,
             token: &str,
+            api_key: &str,
             label: &str,
         ) -> (Value, Value) {
             let (status, body) = self
-                .call("POST", "/v1/auth/passkeys/registration", Some(token), None)
+                .call(
+                    "POST",
+                    "/v1/auth/passkeys/registration",
+                    Some(token),
+                    Some(json!({ "api_key": api_key })),
+                )
                 .await;
             assert_eq!(status, StatusCode::OK, "{body}");
             let mut options: CreationChallengeResponse =
@@ -1568,33 +1672,56 @@ mod flow_tests {
         assert_eq!(body["enabled"], true);
 
         let (key_id, api_key) = h.key("laptop").await;
+        let (_, other_key) = h.key("bystander").await;
         let token = h.session(&api_key).await;
 
-        // Adding one needs a recent sign-in: 403, so the console keeps the
-        // session.
-        let (status, body) = h
-            .call(
-                "POST",
-                "/v1/auth/passkeys/registration",
-                Some(&h.aged(&token, 600).await),
-                None,
-            )
-            .await;
-        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
-        assert_eq!(body["code"], "reauth_required");
+        // Adding one takes the session's own API key, not another's, and a
+        // refusal is a 403 so the console keeps the session.
+        for (sent, why) in [
+            (json!({ "api_key": other_key }), "another key"),
+            (json!({ "api_key": "wslv_not-a-key" }), "no key"),
+        ] {
+            let (status, body) = h
+                .call(
+                    "POST",
+                    "/v1/auth/passkeys/registration",
+                    Some(&token),
+                    Some(sent),
+                )
+                .await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{why}: {body}");
+            assert_eq!(body["code"], "api_key_required", "{why}");
+        }
 
         // A session under the shared secret is refused: any service could
-        // have signed it.
-        for (method, uri) in [
-            ("POST", "/v1/auth/passkeys/registration"),
-            ("GET", "/v1/auth/passkeys"),
+        // have signed it. So is one identity signed that is not an API
+        // key's session (an LDAP login whose username is the key's id).
+        let unmarked = h
+            .resigned(&token, |c| {
+                c.as_object_mut().unwrap().remove("wslv_login");
+            })
+            .await;
+        assert_eq!(claims_of(&token)["wslv_login"], "api_key");
+        let register = json!({ "api_key": api_key });
+        for (session, want) in [
+            (hs256(&token), StatusCode::UNAUTHORIZED),
+            (unmarked, StatusCode::FORBIDDEN),
         ] {
-            let (status, body) = h.call(method, uri, Some(&hs256(&token)), None).await;
-            assert_eq!(status, StatusCode::UNAUTHORIZED, "{uri}: {body}");
+            for (method, uri, body) in [
+                (
+                    "POST",
+                    "/v1/auth/passkeys/registration",
+                    Some(register.clone()),
+                ),
+                ("GET", "/v1/auth/passkeys", None),
+            ] {
+                let (status, got) = h.call(method, uri, Some(&session), body).await;
+                assert_eq!(status, want, "{uri}: {got}");
+            }
         }
 
         let mut laptop = SoftPasskey::new(true);
-        let (laptop_id, _) = h.register(&mut laptop, &token, "Laptop").await;
+        let (laptop_id, _) = h.register(&mut laptop, &token, &api_key, "Laptop").await;
 
         // The key now needs a second factor, and the passkey is offered.
         let (status, body) = h.login(&api_key).await;
@@ -1678,7 +1805,7 @@ mod flow_tests {
 
         // A second one, then sign in with it and nothing else.
         let mut phone = SoftPasskey::new(true);
-        let (phone_id, user_handle) = h.register(&mut phone, &token, "Phone").await;
+        let (phone_id, user_handle) = h.register(&mut phone, &token, &api_key, "Phone").await;
         let (status, body) = h.sign_in(&mut phone, &phone_id, &user_handle).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["tenant_id"], h.tenant.to_string());
@@ -1793,7 +1920,7 @@ mod flow_tests {
         let (key_id, api_key) = h.key("phone").await;
         let token = h.session(&api_key).await;
         let mut phone = SoftPasskey::new(true);
-        let (id, handle) = h.register(&mut phone, &token, "Phone").await;
+        let (id, handle) = h.register(&mut phone, &token, &api_key, "Phone").await;
         let (status, body) = h.sign_in(&mut phone, &id, &handle).await;
         assert_eq!(status, StatusCode::OK, "{body}");
 
@@ -1849,7 +1976,7 @@ mod flow_tests {
         // As a second factor: raised after the login began, so only the
         // check against the locked row sees it.
         let mut first = SoftPasskey::new(true);
-        h.register(&mut first, &token, "First").await;
+        h.register(&mut first, &token, &api_key, "First").await;
         let (_, body) = h.login(&api_key).await;
         h.sql(raise, key_id).await;
         let credential = assertion(&mut first, &body["passkey"]);
@@ -1865,9 +1992,28 @@ mod flow_tests {
         assert_eq!(body["code"], "passkey_revoked");
         assert_eq!(live(&h).await, 0);
 
+        // As a second factor, raised before the login began: the library's
+        // own check against the login's snapshot.
+        let mut early = SoftPasskey::new(true);
+        h.register(&mut early, &token, &api_key, "Early").await;
+        h.sql(raise, key_id).await;
+        let (_, body) = h.login(&api_key).await;
+        let credential = assertion(&mut early, &body["passkey"]);
+        let (status, body) = h
+            .call(
+                "POST",
+                "/v1/auth/mfa/passkey",
+                None,
+                Some(json!({ "challenge": body["challenge"], "credential": credential })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(body["code"], "passkey_revoked");
+        assert_eq!(live(&h).await, 0);
+
         // Signing in with it alone.
         let mut second = SoftPasskey::new(true);
-        let (id, handle) = h.register(&mut second, &token, "Second").await;
+        let (id, handle) = h.register(&mut second, &token, &api_key, "Second").await;
         h.sql(raise, key_id).await;
         let (status, body) = h.sign_in(&mut second, &id, &handle).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
@@ -1885,9 +2031,9 @@ mod flow_tests {
         let (key_id, api_key) = h.key("laptop").await;
         let token = h.session(&api_key).await;
         let mut laptop = SoftPasskey::new(true);
-        let (laptop_id, _) = h.register(&mut laptop, &token, "Laptop").await;
+        let (laptop_id, _) = h.register(&mut laptop, &token, &api_key, "Laptop").await;
         let mut phone = SoftPasskey::new(true);
-        h.register(&mut phone, &token, "Phone").await;
+        h.register(&mut phone, &token, &api_key, "Phone").await;
 
         let (_, body) = h.login(&api_key).await;
         let cred_id = base64::engine::general_purpose::URL_SAFE_NO_PAD
@@ -1926,7 +2072,7 @@ mod flow_tests {
         let (_, api_key) = h.key_in(h.tenant, "admin", &[admin]).await;
         let token = h.session(&api_key).await;
         let mut laptop = SoftPasskey::new(true);
-        let (id, handle) = h.register(&mut laptop, &token, "Laptop").await;
+        let (id, handle) = h.register(&mut laptop, &token, &api_key, "Laptop").await;
 
         let (status, body) = h.sign_in(&mut laptop, &id, &handle).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
@@ -1943,6 +2089,107 @@ mod flow_tests {
             )
             .await;
         assert_eq!(status, StatusCode::OK, "{body}");
+
+        // A superuser key too. It must have a second factor from the start,
+        // so it signs in with an authenticator app first; its session is
+        // signed by the system key.
+        let started = chrono::Utc::now() - chrono::Duration::seconds(1);
+        let (_, root) = h.key_as(h.tenant, "root", &[], true).await;
+        let secret = h.totp(&root).await;
+        let token = h.totp_session(&root, &secret).await;
+        assert_eq!(claims_of(&token)["superuser"], true);
+        let mut phone = SoftPasskey::new(true);
+        let (id, handle) = h.register(&mut phone, &token, &root, "Phone").await;
+        let (status, body) = h.sign_in(&mut phone, &id, &handle).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(body["code"], "passkey_needs_api_key");
+
+        // The system key this may have made, wrapped by the fake.
+        let mut c = h.pool.begin_cross_tenant("test cleanup").await.unwrap();
+        sqlx::query(
+            "DELETE FROM system.tenant_signing_keys WHERE tenant_id IS NULL AND created_at >= $1",
+        )
+        .bind(started)
+        .execute(c.conn())
+        .await
+        .unwrap();
+        c.commit().await.unwrap();
+        h.cleanup().await;
+    }
+
+    /// A key may hold an authenticator app and passkeys. A passkey added
+    /// while an app's enrolment waits for its code stops that enrolment
+    /// (the check under the key's row lock). Switched off, the app alone is
+    /// offered; a login answered with a code releases its passkey half.
+    #[tokio::test]
+    async fn an_authenticator_app_and_passkeys_together() {
+        let Some(h) = Harness::new().await else {
+            return;
+        };
+        let (_, api_key) = h.key("racing").await;
+        let token = h.session(&api_key).await;
+        let (status, body) = h
+            .call(
+                "POST",
+                "/v1/auth/mfa/totp/enroll",
+                None,
+                Some(json!({ "api_key": api_key })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let secret = body["secret"].as_str().unwrap().to_string();
+        let mut laptop = SoftPasskey::new(true);
+        h.register(&mut laptop, &token, &api_key, "Laptop").await;
+        let code = crate::mfa::code_at(&secret, chrono::Utc::now().timestamp());
+        let (status, body) = h
+            .call(
+                "POST",
+                "/v1/auth/mfa/totp/confirm",
+                None,
+                Some(json!({ "api_key": api_key, "code": code })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["code"], "passkey_enrolled");
+
+        // Both: the app first, then a passkey from its session.
+        let (_, api_key) = h.key("both").await;
+        let secret = h.totp(&api_key).await;
+        let token = h.totp_session(&api_key, &secret).await;
+        let mut phone = SoftPasskey::new(true);
+        h.register(&mut phone, &token, &api_key, "Phone").await;
+
+        let (status, body) = h.login(&api_key).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["methods"], json!(["totp", "passkey"]));
+        let held = || async {
+            let passkeys = h.state.passkeys.as_ref().unwrap();
+            passkeys.ceremonies.lock().await.held.len()
+        };
+        assert_eq!(held().await, 1);
+        let (status, _) = h
+            .call(
+                "POST",
+                "/v1/auth/mfa/totp",
+                None,
+                Some(json!({ "challenge": body["challenge"], "code": "000000" })),
+            )
+            .await;
+        assert!(status.is_client_error(), "{status}");
+        assert_eq!(held().await, 0, "the code spent the passkey half too");
+
+        let (status, body) = h
+            .call_as(
+                &h.switched_off(),
+                "POST",
+                "/v1/auth/api-key",
+                None,
+                Some(json!({ "api_key": api_key })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["methods"], json!(["totp"]));
+        assert!(body.get("passkey").is_none());
         h.cleanup().await;
     }
 
@@ -1957,17 +2204,18 @@ mod flow_tests {
         let (_, api_key) = h.key("laptop").await;
         let token = h.session(&api_key).await;
         let mut laptop = SoftPasskey::new(true);
-        h.register(&mut laptop, &token, "Laptop").await;
+        h.register(&mut laptop, &token, &api_key, "Laptop").await;
         let (_, plain) = h.key("plain").await;
 
         let off = h.switched_off();
-        for (method, uri) in [
-            ("GET", "/v1/auth/passkey"),
-            ("GET", "/v1/auth/passkeys"),
-            ("POST", "/v1/auth/passkeys/registration"),
-            ("POST", "/v1/auth/passkey/challenge"),
+        let register = json!({ "api_key": api_key });
+        for (method, uri, sent) in [
+            ("GET", "/v1/auth/passkey", None),
+            ("GET", "/v1/auth/passkeys", None),
+            ("POST", "/v1/auth/passkeys/registration", Some(register)),
+            ("POST", "/v1/auth/passkey/challenge", None),
         ] {
-            let (status, body) = h.call_as(&off, method, uri, Some(&token), None).await;
+            let (status, body) = h.call_as(&off, method, uri, Some(&token), sent).await;
             assert_eq!(status, StatusCode::NOT_FOUND, "{uri}: {body}");
         }
 

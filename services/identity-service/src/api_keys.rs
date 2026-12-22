@@ -2125,7 +2125,8 @@ pub(crate) async fn finish_login(
         .into_response()
 }
 
-/// Mint an API-key session token. See [`crate::signing_keys::issue`].
+/// Mint an API-key session token, marked as one (`wslv_login`). See
+/// [`crate::signing_keys::issue`].
 pub(crate) async fn issue_for_tenant(
     state: &ApiKeyState,
     subject: &str,
@@ -2133,7 +2134,7 @@ pub(crate) async fn issue_for_tenant(
     policies: Vec<String>,
     superuser: bool,
 ) -> Result<(String, chrono::DateTime<chrono::Utc>), ApiKeyError> {
-    crate::signing_keys::issue(
+    crate::signing_keys::issue_as(
         &state.token_manager,
         state.signing_keys.as_ref(),
         subject,
@@ -2141,6 +2142,7 @@ pub(crate) async fn issue_for_tenant(
         policies,
         API_KEY_JWT_TTL_SECONDS,
         superuser,
+        Some(crate::token::API_KEY_LOGIN),
     )
     .await
     .map_err(|e| match e {
@@ -2208,7 +2210,8 @@ pub async fn handle_auth_api_key(
                 if let Some(pk) = state.passkeys.as_ref().filter(|_| !passkeys.is_empty()) {
                     options = pk
                         .start_second_factor(&challenge, validation_result.key_id, &passkeys)
-                        .await;
+                        .await
+                        .and_then(|o| serde_json::to_value(o).ok());
                     if options.is_some() {
                         methods.push("passkey");
                     }
@@ -2216,6 +2219,9 @@ pub async fn handle_auth_api_key(
                 if methods.is_empty() {
                     // Only passkeys, and none could be offered. Fail closed.
                     state.challenges.take(&challenge).await;
+                    if let Some(pk) = state.passkeys.as_ref() {
+                        pk.forget(&challenge).await;
+                    }
                     let (code, message) = if state.passkeys.is_none() {
                         warn!(key_id = %validation_result.key_id,
                             "key signs in with a passkey, and passkeys are off here; refusing");
@@ -2241,11 +2247,7 @@ pub async fn handle_auth_api_key(
                     methods = ?methods,
                     "api key accepted; awaiting the second factor"
                 );
-                return crate::mfa::challenge_response(
-                    challenge,
-                    methods,
-                    options.and_then(|o| serde_json::to_value(o).ok()),
-                );
+                return crate::mfa::challenge_response(challenge, methods, options);
             }
             Ok(_) => {
                 // The key demands a second factor and none is enrolled. Fail
@@ -2376,6 +2378,9 @@ pub async fn handle_mfa_verify(
         )
             .into_response();
     };
+    if let Some(passkeys) = state.passkeys.as_ref() {
+        passkeys.forget(&req.challenge).await;
+    }
 
     let (Some(pool), Some(crypto)) = (state.mfa_pool.as_ref(), state.crypto.as_ref()) else {
         return (
@@ -3194,10 +3199,14 @@ pub async fn handle_mfa_status(
         (0, 0)
     };
     // Counted whether or not passkeys are on here: a key that holds one is
-    // held to it (see `second_factors`). The tenant parsed: `mfa_scope` did.
-    let tenant = Uuid::parse_str(identity.tenant_id.trim()).unwrap_or_default();
-    let passkeys = match wslvault_storage::webauthn_store::list(scope.conn(), tenant, key_id).await
-    {
+    // held to it (see `second_factors`).
+    let listed = match Uuid::parse_str(identity.tenant_id.trim()) {
+        Ok(tenant) => wslvault_storage::webauthn_store::list(scope.conn(), tenant, key_id).await,
+        Err(e) => Err(wslvault_core::VaultError::Internal {
+            reason: format!("tenant is not a UUID: {e}"),
+        }),
+    };
+    let passkeys = match listed {
         Ok(list) => list.len(),
         Err(e) => {
             error!(error = %e, "passkey lookup failed");

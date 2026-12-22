@@ -31,7 +31,21 @@ pub struct TokenClaims {
     pub iat: i64,
     /// Expiry time as a Unix timestamp.
     pub exp: i64,
+    /// How the session signed in: [`API_KEY_LOGIN`] for an API key's
+    /// session, whatever second factor it needed. Absent on every other
+    /// login, and on tokens from before it existed. Passkey management
+    /// requires it, so a login whose subject the user can choose (an LDAP
+    /// username shaped like a key's id) cannot pass for a key's session.
+    #[serde(
+        default,
+        rename = "wslv_login",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub login: Option<String>,
 }
+
+/// [`TokenClaims::login`] of an API key's session.
+pub const API_KEY_LOGIN: &str = "api_key";
 
 /// Default issuer claim when `VAULT_JWT_ISSUER` is not configured.
 pub const DEFAULT_ISSUER: &str = "wslvault";
@@ -120,6 +134,31 @@ impl TokenManager {
         header: jsonwebtoken::Header,
         superuser: bool,
     ) -> Result<(String, DateTime<Utc>), VaultError> {
+        self.issue_token_with_key_as(
+            principal_id,
+            tenant_id,
+            policies,
+            ttl_seconds,
+            signer,
+            header,
+            superuser,
+            None,
+        )
+    }
+
+    /// [`Self::issue_token_with_key`], naming how the session signed in
+    /// ([`TokenClaims::login`]).
+    pub fn issue_token_with_key_as(
+        &self,
+        principal_id: &str,
+        tenant_id: &str,
+        policies: Vec<String>,
+        ttl_seconds: i64,
+        signer: &jsonwebtoken::EncodingKey,
+        header: jsonwebtoken::Header,
+        superuser: bool,
+        login: Option<&str>,
+    ) -> Result<(String, DateTime<Utc>), VaultError> {
         let now = Utc::now();
         let exp = now.timestamp() + ttl_seconds;
         let expires_at = DateTime::from_timestamp(exp, 0).ok_or_else(|| VaultError::Internal {
@@ -135,6 +174,7 @@ impl TokenManager {
             iat: now.timestamp(),
             exp,
             superuser,
+            login: login.map(str::to_string),
         };
 
         let token = encode(&header, &claims, signer).map_err(|e| VaultError::Internal {
@@ -170,6 +210,7 @@ impl TokenManager {
             iat: now.timestamp(),
             exp,
             superuser: false,
+            login: None,
         };
 
         let token =
