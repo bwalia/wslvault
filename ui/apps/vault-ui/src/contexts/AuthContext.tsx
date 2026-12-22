@@ -14,7 +14,12 @@ import type { VaultDirection } from '@/components/VaultTransition'
 import { safeStorage, safeJsonParse } from '@/lib/safe'
 import { api } from '@/lib/api'
 import { ApiError } from '@/lib/fetcher'
-import { afterRequest, signWithPasskey } from '@/lib/webauthn'
+import {
+  afterRequest,
+  quietPrompt,
+  rememberPasskeyDevice,
+  signWithPasskey,
+} from '@/lib/webauthn'
 
 interface AuthState {
   token: string | null
@@ -238,6 +243,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, [])
 
   const logout = useCallback(() => {
+    // Signing out is not asking to sign straight back in: the sign-in page
+    // keeps its passkey prompt shut in this tab.
+    quietPrompt()
     clearStoredSession()
     setState(EMPTY_STATE)
 
@@ -425,6 +433,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         credential,
       })
       establishSession(body as AuthResponse | null)
+      // Next time, the sign-in page asks for the passkey by itself.
+      rememberPasskeyDevice()
     })
   }, [postAuth, establishSession])
 

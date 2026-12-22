@@ -19,6 +19,7 @@ import {
   ceremonyError,
   createPasskey,
   passkeysSupported,
+  rememberPasskeyDevice,
 } from '@/lib/webauthn'
 
 interface Passkey {
@@ -136,6 +137,9 @@ export function PasskeyManager({ onChange }: { onChange?: () => void }) {
           label: name,
           credential,
         })
+        // This browser holds a passkey here now: its sign-in page will ask
+        // for it by itself.
+        rememberPasskeyDevice()
         setAdding(false)
         setLabel('')
         // The key has done its job: don't keep a live credential in state.

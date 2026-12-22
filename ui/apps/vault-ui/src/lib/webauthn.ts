@@ -13,6 +13,7 @@
  */
 
 import { ApiError } from '@/lib/fetcher'
+import { safeStorage } from '@/lib/safe'
 
 type Json = Record<string, unknown>
 
@@ -117,6 +118,46 @@ export function ceremonyError(err: unknown): string | null {
     }
   }
   return err instanceof Error ? err.message : 'The passkey could not be used.'
+}
+
+/**
+ * Set once this browser has signed in here with a passkey alone, or added
+ * one: the sign-in page then opens the passkey prompt by itself, as an Apple
+ * or Google sign-in does. A marker only, no credential.
+ */
+const DEVICE_KEY = 'wslv.passkeyDevice'
+/** Set in this tab by a sign-out or a dismissed prompt: the prompt does not
+ *  open by itself again until the tab is closed. */
+const QUIET_KEY = 'wslv.passkeyQuiet'
+
+export function passkeyDevice(): boolean {
+  return safeStorage.get(DEVICE_KEY) === '1'
+}
+
+export function rememberPasskeyDevice(): void {
+  safeStorage.set(DEVICE_KEY, '1')
+}
+
+export function forgetPasskeyDevice(): void {
+  safeStorage.remove(DEVICE_KEY)
+}
+
+/** Whether to keep the prompt shut in this tab. Storage that cannot be read
+ *  counts as yes: a prompt nobody asked for is the worse mistake. */
+export function promptQuiet(): boolean {
+  try {
+    return window.sessionStorage.getItem(QUIET_KEY) === '1'
+  } catch {
+    return true
+  }
+}
+
+export function quietPrompt(): void {
+  try {
+    window.sessionStorage.setItem(QUIET_KEY, '1')
+  } catch {
+    // Storage blocked: `promptQuiet` already answers yes.
+  }
 }
 
 /** How soon a refusal must come to mean the browser showed no prompt at all:
