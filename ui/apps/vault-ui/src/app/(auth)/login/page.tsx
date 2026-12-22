@@ -18,6 +18,8 @@ export default function LoginPage() {
   const [error, setError] = useState('')
   /** Set once the key is accepted and a second factor is outstanding. */
   const [pending, setPending] = useState<MfaChallenge | null>(null)
+  /** Set when the browser wants one more click to show its passkey prompt. */
+  const [resume, setResume] = useState<(() => Promise<void>) | null>(null)
   const challenge = pending?.challenge ?? null
   /**
    * Whether this vault offers passkeys, and this browser can use them. Asked
@@ -57,6 +59,8 @@ export default function LoginPage() {
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault()
     setError('')
+    // A key sign-in replaces any passkey sign-in left waiting for a click.
+    setResume(null)
     setLoading(true)
     try {
       const result = await login(apiKey)
@@ -142,9 +146,6 @@ export default function LoginPage() {
       setLoading(false)
     }
   }
-
-  /** Set when the browser wants one more click to show its passkey prompt. */
-  const [resume, setResume] = useState<(() => Promise<void>) | null>(null)
 
   const passkeyFailed = (err: unknown) => {
     if (err instanceof TapAgain) {

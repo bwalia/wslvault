@@ -302,6 +302,8 @@ export function PasskeyManager({ onChange }: { onChange?: () => void }) {
               onChange={e => setLabel(e.target.value)}
               placeholder={suggestedLabel()}
               maxLength={64}
+              // Already sent with the registration waiting for Continue.
+              disabled={Boolean(resume)}
               hint="So you can tell your passkeys apart. You can change it later."
               autoFocus
             />

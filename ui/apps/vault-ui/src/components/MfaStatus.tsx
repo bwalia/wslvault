@@ -99,7 +99,7 @@ export function MfaStatus({ onState }: { onState?: (s: MfaState) => void }) {
               Signing in with it asks for your passkey ({passkeys}{' '}
               {passkeys === 1 ? 'passkey' : 'passkeys'}
               {data.passkeys_enabled ? ' below' : ''}).
-              {passkeys === 1
+              {passkeys === 1 && data.passkeys_enabled
                 ? ' Add a second one on another device, so losing this one does not lock you out.'
                 : ''}
             </p>
