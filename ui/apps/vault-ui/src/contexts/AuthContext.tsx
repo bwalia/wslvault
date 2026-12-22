@@ -14,7 +14,7 @@ import type { VaultDirection } from '@/components/VaultTransition'
 import { safeStorage, safeJsonParse } from '@/lib/safe'
 import { api } from '@/lib/api'
 import { ApiError } from '@/lib/fetcher'
-import { signWithPasskey } from '@/lib/webauthn'
+import { afterRequest, signWithPasskey } from '@/lib/webauthn'
 
 interface AuthState {
   token: string | null
@@ -52,7 +52,8 @@ interface AuthContextType extends AuthState {
    * the challenge is unspent and may be tried again.
    */
   verifyPasskey(challenge: MfaChallenge): Promise<void>
-  /** Sign in with a passkey alone: the passkey names the key. */
+  /** Sign in with a passkey alone: the passkey names the key. Throws
+   *  `TapAgain` when the browser wants another click to show its prompt. */
   signInWithPasskey(): Promise<void>
   /** Where to go after the next sign-in, instead of the dashboard. */
   returnAfterSignIn(path: string): void
@@ -417,12 +418,14 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     if (!started?.challenge) {
       throw new ApiError('Malformed response from identity-service', 502)
     }
-    const credential = await signWithPasskey(started.options)
-    const body = await postAuth(api.identity.passkeySignIn(), {
-      challenge: started.challenge,
-      credential,
+    await afterRequest(async () => {
+      const credential = await signWithPasskey(started.options)
+      const body = await postAuth(api.identity.passkeySignIn(), {
+        challenge: started.challenge,
+        credential,
+      })
+      establishSession(body as AuthResponse | null)
     })
-    establishSession(body as AuthResponse | null)
   }, [postAuth, establishSession])
 
   const returnAfterSignIn = useCallback((path: string) => {

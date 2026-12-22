@@ -13,7 +13,13 @@ import { ConfirmModal } from '@/components/ui/ConfirmModal'
 import { Skeleton } from '@/components/ui/Skeleton'
 import { api } from '@/lib/api'
 import { ApiError, errorMessage } from '@/lib/fetcher'
-import { ceremonyError, createPasskey, passkeysSupported } from '@/lib/webauthn'
+import {
+  TapAgain,
+  afterRequest,
+  ceremonyError,
+  createPasskey,
+  passkeysSupported,
+} from '@/lib/webauthn'
 
 interface Passkey {
   /** Hex credential id: what the routes take. */
@@ -73,6 +79,9 @@ export function PasskeyManager({ onChange }: { onChange?: () => void }) {
   const [message, setMessage] = useState('')
   const [needsSignIn, setNeedsSignIn] = useState(false)
   const [renaming, setRenaming] = useState<Passkey | null>(null)
+  const [renameError, setRenameError] = useState('')
+  /** Set when the browser wants one more click to show its passkey prompt. */
+  const [resume, setResume] = useState<(() => Promise<void>) | null>(null)
   const [removing, setRemoving] = useState<Passkey | null>(null)
 
   const supported = passkeysSupported()
@@ -89,9 +98,14 @@ export function PasskeyManager({ onChange }: { onChange?: () => void }) {
       else if (err.code === 'not_an_api_key') setNeedsSignIn(true)
       else if (err.code === 'last_factor')
         setMessage(
-          'This is the only way this key can sign in. Add another passkey (or an authenticator app) first, then remove this one.',
+          'This is the only way this key can sign in. Add another passkey first, then remove this one.',
         )
       else setMessage(errorMessage(err, fallback))
+      return
+    }
+    if (err instanceof TapAgain) {
+      const go = err.resume
+      setResume(() => go)
       return
     }
     const text = ceremonyError(err)
@@ -106,6 +120,7 @@ export function PasskeyManager({ onChange }: { onChange?: () => void }) {
   const add = async () => {
     setBusy(true)
     setMessage('')
+    setResume(null)
     try {
       const started = await vaultMutate<{ challenge: string; options: unknown }>(
         api.identity.passkeyRegistration(),
@@ -113,22 +128,38 @@ export function PasskeyManager({ onChange }: { onChange?: () => void }) {
         { api_key: apiKey.trim() },
       )
       if (!started?.challenge) throw new Error('The server did not start the registration.')
-      const credential = await createPasskey(started.options)
-      await vaultMutate(api.identity.passkeys(), 'POST', {
-        challenge: started.challenge,
-        label: label.trim() || suggestedLabel(),
-        credential,
+      const name = label.trim() || suggestedLabel()
+      await afterRequest(async () => {
+        const credential = await createPasskey(started.options)
+        await vaultMutate(api.identity.passkeys(), 'POST', {
+          challenge: started.challenge,
+          label: name,
+          credential,
+        })
+        setAdding(false)
+        setLabel('')
+        // The key has done its job: don't keep a live credential in state.
+        setApiKey('')
+        await changed()
       })
-      setAdding(false)
-      setLabel('')
-      // The key has done its job: don't keep a live credential in state.
-      setApiKey('')
-      await changed()
     } catch (err) {
       fail(err, 'Could not add the passkey')
     } finally {
       setBusy(false)
     }
+  }
+
+  /** The same registration, its prompt opened by this click. Nothing is
+   *  awaited before `go()`, which would lose the click again. */
+  const continueAdding = () => {
+    const go = resume
+    if (!go) return
+    setResume(null)
+    setMessage('')
+    setBusy(true)
+    go()
+      .catch(err => fail(err, 'Could not add the passkey'))
+      .finally(() => setBusy(false))
   }
 
   const rename = async (next: string) => {
@@ -140,7 +171,16 @@ export function PasskeyManager({ onChange }: { onChange?: () => void }) {
       setRenaming(null)
       await changed()
     } catch (err) {
-      fail(err, 'Could not rename the passkey')
+      if (err instanceof ApiError && err.code === 'passkey_not_found') {
+        setRenaming(null)
+        setMessage('That passkey has been removed, so there is nothing to rename.')
+        await reload()
+      } else if (err instanceof ApiError && err.isAuthError) {
+        logout()
+      } else {
+        // Shown in the dialog, which stays open: the card behind it is hidden.
+        setRenameError(errorMessage(err, 'Could not rename the passkey'))
+      }
     } finally {
       setBusy(false)
     }
@@ -274,20 +314,33 @@ export function PasskeyManager({ onChange }: { onChange?: () => void }) {
               onChange={e => setApiKey(e.target.value)}
               hint="The key this session signed in with. Adding a passkey is authorised by it, so it has to be entered here. It is never stored."
             />
+            {resume && (
+              <p className="text-sm text-ink-muted">
+                Your browser needs one more press to open the passkey prompt.
+              </p>
+            )}
             <div className="flex gap-2">
-              <Button
-                onClick={() => void add()}
-                loading={busy}
-                disabled={!supported || !apiKey.trim() || busy}
-              >
-                <Fingerprint className="w-4 h-4" aria-hidden="true" />
-                Create passkey
-              </Button>
+              {resume ? (
+                <Button onClick={continueAdding} loading={busy}>
+                  <Fingerprint className="w-4 h-4" aria-hidden="true" />
+                  Continue
+                </Button>
+              ) : (
+                <Button
+                  onClick={() => void add()}
+                  loading={busy}
+                  disabled={!supported || !apiKey.trim() || busy}
+                >
+                  <Fingerprint className="w-4 h-4" aria-hidden="true" />
+                  Create passkey
+                </Button>
+              )}
               <Button
                 variant="ghost"
                 onClick={() => {
                   setAdding(false)
                   setApiKey('')
+                  setResume(null)
                   setMessage('')
                 }}
               >
@@ -315,8 +368,15 @@ export function PasskeyManager({ onChange }: { onChange?: () => void }) {
         key={renaming?.id ?? 'none'}
         passkey={renaming}
         busy={busy}
-        onClose={() => setRenaming(null)}
-        onSave={next => void rename(next)}
+        error={renameError}
+        onClose={() => {
+          setRenaming(null)
+          setRenameError('')
+        }}
+        onSave={next => {
+          setRenameError('')
+          void rename(next)
+        }}
       />
 
       <ConfirmModal
@@ -336,11 +396,13 @@ export function PasskeyManager({ onChange }: { onChange?: () => void }) {
 function RenameModal({
   passkey,
   busy,
+  error,
   onClose,
   onSave,
 }: {
   passkey: Passkey | null
   busy: boolean
+  error: string
   onClose: () => void
   onSave: (label: string) => void
 }) {
@@ -370,6 +432,11 @@ function RenameModal({
         maxLength={64}
         autoFocus
       />
+      {error && (
+        <p role="alert" className="mt-3 text-sm text-danger-700 dark:text-danger-400">
+          {error}
+        </p>
+      )}
     </Modal>
   )
 }

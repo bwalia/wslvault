@@ -114,11 +114,18 @@ export default function MfaPage() {
               reissue path the likely errand, but the setup form still has to be
               reachable — one session can enrol any number of *other* keys, which
               is the whole reason it takes a pasted key rather than the session. */}
-          <RecoveryCodeReissue />
+          {/* Recovery codes come with an authenticator app; a key protected
+              by passkeys alone has none to reissue. */}
+          {state?.confirmed && <RecoveryCodeReissue />}
           <TwoFactorSetup
             title="Set up another key"
-            description="This session's key is already protected. Paste a different key to add an authenticator to that one."
+            description={
+              state?.confirmed
+                ? "This session's key is already protected. Paste a different key to add an authenticator to that one."
+                : "This session's key is protected by its passkeys. Paste a different key to add an authenticator to that one."
+            }
           />
+          {!state?.confirmed && <RecoveryCodeReissue />}
         </>
       ) : (
         <>

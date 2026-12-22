@@ -110,7 +110,9 @@ export const api = {
     mfaPasskey: () => '/api/identity/v1/auth/mfa/passkey',
     /** GET — this session's key's passkeys; POST — finish adding one. */
     passkeys: () => '/api/identity/v1/auth/passkeys',
-    /** POST — start adding a passkey. Needs a sign-in in the last 5 minutes. */
+    /** POST `{api_key}` — start adding a passkey. Takes the API key this
+     *  session signed in with. (Removing one needs a sign-in in the last 5
+     *  minutes.) */
     passkeyRegistration: () => '/api/identity/v1/auth/passkeys/registration',
     /** PATCH `{label}` / DELETE — one of this session's key's passkeys. */
     passkey: (id: string) => `/api/identity/v1/auth/passkeys/${encodeSegment(id)}`,

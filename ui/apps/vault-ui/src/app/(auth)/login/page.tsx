@@ -3,7 +3,7 @@ import { useCallback, useEffect, useState } from 'react'
 import { Eye, EyeOff, AlertCircle, ShieldCheck, KeyRound, Fingerprint } from 'lucide-react'
 import { useAuth, type MfaChallenge } from '@/contexts/AuthContext'
 import { api } from '@/lib/api'
-import { ceremonyError, passkeysSupported } from '@/lib/webauthn'
+import { TapAgain, ceremonyError, passkeysSupported } from '@/lib/webauthn'
 import { Button } from '@/components/ui/Button'
 import { motion } from 'framer-motion'
 import { panel } from '@/lib/motion'
@@ -143,18 +143,44 @@ export default function LoginPage() {
     }
   }
 
+  /** Set when the browser wants one more click to show its passkey prompt. */
+  const [resume, setResume] = useState<(() => Promise<void>) | null>(null)
+
+  const passkeyFailed = (err: unknown) => {
+    if (err instanceof TapAgain) {
+      const go = err.resume
+      setResume(() => go)
+      return
+    }
+    const message = ceremonyError(err)
+    if (message) setError(message)
+  }
+
   /** Sign in with a passkey alone. */
   const passkeySignIn = async () => {
     setError('')
+    setResume(null)
     setLoading(true)
     try {
       await signInWithPasskey()
     } catch (err) {
-      const message = ceremonyError(err)
-      if (message) setError(message)
+      passkeyFailed(err)
     } finally {
       setLoading(false)
     }
+  }
+
+  /** The same sign-in, its prompt opened by this click. Nothing is awaited
+   *  before `go()`, which would lose the click again. */
+  const continuePasskey = () => {
+    const go = resume
+    if (!go) return
+    setResume(null)
+    setError('')
+    setLoading(true)
+    go()
+      .catch(passkeyFailed)
+      .finally(() => setLoading(false))
   }
 
   // The key is valid and demands a second factor, but none is enrolled — the
@@ -187,7 +213,9 @@ export default function LoginPage() {
             {challenge
               ? offersPasskey
                 ? 'Confirm it is you with your passkey: your fingerprint, face or device PIN.'
-                : 'Open your authenticator app and enter the 6-digit number it is showing.'
+                : offersCode
+                  ? 'Open your authenticator app and enter the 6-digit number it is showing.'
+                  : 'This key signs in with its passkey.'
               : 'Use the API key your vault operator gave you.'}
           </p>
 
@@ -374,17 +402,35 @@ export default function LoginPage() {
                   or
                   <span className="h-px flex-1 bg-line" />
                 </div>
-                <Button
-                  type="button"
-                  variant="secondary"
-                  className="w-full"
-                  size="lg"
-                  disabled={loading}
-                  onClick={() => void passkeySignIn()}
-                >
-                  <Fingerprint className="w-5 h-5" aria-hidden="true" />
-                  Sign in with a passkey
-                </Button>
+                {resume ? (
+                  <>
+                    <p className="text-sm text-ink-muted text-center">
+                      Your browser needs one more press to open the passkey prompt.
+                    </p>
+                    <Button
+                      type="button"
+                      className="w-full"
+                      size="lg"
+                      disabled={loading}
+                      onClick={continuePasskey}
+                    >
+                      <Fingerprint className="w-5 h-5" aria-hidden="true" />
+                      Continue with your passkey
+                    </Button>
+                  </>
+                ) : (
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    className="w-full"
+                    size="lg"
+                    disabled={loading}
+                    onClick={() => void passkeySignIn()}
+                  >
+                    <Fingerprint className="w-5 h-5" aria-hidden="true" />
+                    Sign in with a passkey
+                  </Button>
+                )}
               </>
             )}
           </form>

@@ -119,6 +119,61 @@ export function ceremonyError(err: unknown): string | null {
   return err instanceof Error ? err.message : 'The passkey could not be used.'
 }
 
+/** How soon a refusal must come to mean the browser showed no prompt at all:
+ *  a person takes longer than this to dismiss one. */
+const UNSHOWN_MS = 800
+
+function unshown(err: unknown, began: number): boolean {
+  return (
+    err instanceof DOMException &&
+    err.name === 'NotAllowedError' &&
+    performance.now() - began < UNSHOWN_MS
+  )
+}
+
+/**
+ * The browser would not open its passkey prompt. Safari opens one only from a
+ * click, and the request to the vault before it can use the click up: the
+ * browser then refuses at once, showing nothing. `resume` runs the ceremony
+ * again, prompt first, and must be called straight from the next click, with
+ * nothing awaited before it.
+ */
+export class TapAgain extends Error {
+  constructor(readonly resume: () => Promise<void>) {
+    super('Press Continue to open the passkey prompt.')
+    this.name = 'TapAgain'
+  }
+}
+
+/**
+ * Run a ceremony that opens the browser's passkey prompt after a request to
+ * the vault. Its first step must be the prompt (`createPasskey` or
+ * `signWithPasskey`), so that `TapAgain.resume` opens it inside the click.
+ * The server's challenge is not spent until the ceremony's answer reaches it,
+ * so resuming within its lifetime needs no new request.
+ */
+export async function afterRequest(ceremony: () => Promise<void>): Promise<void> {
+  const began = performance.now()
+  try {
+    await ceremony()
+  } catch (err) {
+    if (!unshown(err, began)) throw err
+    throw new TapAgain(async () => {
+      const again = performance.now()
+      try {
+        await ceremony()
+      } catch (retry) {
+        if (unshown(retry, again)) {
+          throw new Error(
+            'This browser did not open its passkey prompt. Check that passkeys are allowed for this site, then try again.',
+          )
+        }
+        throw retry
+      }
+    })
+  }
+}
+
 /** Create a passkey from the server's options; returns the JSON to send back. */
 export async function createPasskey(options: unknown): Promise<Json> {
   const cred = (await navigator.credentials.create({
