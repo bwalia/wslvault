@@ -1147,6 +1147,10 @@ impl ApiKeyManager {
     /// Revoke `old_id` and insert `new` in one transaction, moving the old
     /// key's confirmed enrolment to it when `carried` holds it: the wrapped
     /// secret as read, and the same secret wrapped for `new`.
+    ///
+    /// Passkeys are not carried. A rotation replaces a key that may have
+    /// leaked, and a passkey signs in without the key: one registered by
+    /// whoever held the leaked key would sign in to its replacement (059).
     async fn replace_in_db(
         pool: &DbPool,
         old_id: Uuid,
@@ -4928,6 +4932,93 @@ mod rotation_tests {
             .await
             .is_err());
         scope.rollback().await.unwrap();
+
+        let mut cleanup = pool.begin_cross_tenant("test cleanup").await.unwrap();
+        for sql in [
+            "DELETE FROM shared.api_keys WHERE tenant_id = $1",
+            "DELETE FROM system.tenants WHERE id = $1",
+        ] {
+            sqlx::query(sql)
+                .bind(tenant)
+                .execute(cleanup.conn())
+                .await
+                .unwrap();
+        }
+        cleanup.commit().await.unwrap();
+    }
+
+    /// A rotation leaves the key's passkeys with the revoked key: the
+    /// replacement has none, and its event lists none. Needs Postgres.
+    #[tokio::test]
+    async fn a_rotation_leaves_the_passkeys_behind() {
+        let Ok(url) = std::env::var("DATABASE_URL") else {
+            return;
+        };
+        let config = wslvault_core::config::DatabaseConfig {
+            url,
+            ..Default::default()
+        };
+        let pool = DbPool::connect(&config).await.expect("connect");
+        let tenant = Uuid::now_v7();
+        let mut setup = pool.begin_cross_tenant("test setup").await.unwrap();
+        sqlx::query(
+            "INSERT INTO system.tenants (id, slug, display_name, tier, root_key_id)
+             VALUES ($1, $2, 'passkey rotation test', 'shared', 'test')",
+        )
+        .bind(tenant)
+        .bind(format!("pk-rotation-{tenant}"))
+        .execute(setup.conn())
+        .await
+        .unwrap();
+        setup.commit().await.unwrap();
+
+        let state = state_with(&pool, None);
+        let old = state
+            .manager
+            .create_key(key_request(tenant, "laptop", false), "op")
+            .await
+            .unwrap();
+        let mut scope = pool.begin_tenant(&TenantId(tenant)).await.unwrap();
+        sqlx::query(
+            "INSERT INTO shared.webauthn_credentials
+                 (api_key_id, tenant_id, cred_id, user_handle, passkey, label, backup_eligible)
+             VALUES ($1, $2, '\\xaa', gen_random_uuid(), '{\"cred\":{}}', 'Mac', true)",
+        )
+        .bind(old.id)
+        .bind(tenant)
+        .execute(scope.conn())
+        .await
+        .unwrap();
+        scope.commit().await.unwrap();
+
+        let (status, body) = rotate_route(&state, tenant, old.id).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let new_id: Uuid = body["id"].as_str().unwrap().parse().unwrap();
+
+        let mut scope = pool.begin_tenant(&TenantId(tenant)).await.unwrap();
+        let held = |key: Uuid| {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM shared.webauthn_credentials
+                  WHERE api_key_id = $1 AND revoked_at IS NULL",
+            )
+            .bind(key)
+        };
+        assert_eq!(held(new_id).fetch_one(scope.conn()).await.unwrap(), 0);
+        assert_eq!(
+            held(old.id).fetch_one(scope.conn()).await.unwrap(),
+            1,
+            "the revoked key keeps its rows"
+        );
+        let announced: bool = sqlx::query_scalar(
+            "SELECT payload ? 'passkeys' FROM system.replication_events
+              WHERE event_type = 'api_key_upsert' AND payload->>'id' = $1",
+        )
+        .bind(new_id.to_string())
+        .fetch_one(scope.conn())
+        .await
+        .unwrap();
+        assert!(!announced, "the new key's event lists no passkeys");
+        scope.commit().await.unwrap();
 
         let mut cleanup = pool.begin_cross_tenant("test cleanup").await.unwrap();
         for sql in [
