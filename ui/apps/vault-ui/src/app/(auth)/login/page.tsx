@@ -1,7 +1,9 @@
 'use client'
-import { useCallback, useState } from 'react'
-import { Eye, EyeOff, AlertCircle, ShieldCheck, KeyRound } from 'lucide-react'
-import { useAuth } from '@/contexts/AuthContext'
+import { useCallback, useEffect, useState } from 'react'
+import { Eye, EyeOff, AlertCircle, ShieldCheck, KeyRound, Fingerprint } from 'lucide-react'
+import { useAuth, type MfaChallenge } from '@/contexts/AuthContext'
+import { api } from '@/lib/api'
+import { ceremonyError, passkeysSupported } from '@/lib/webauthn'
 import { Button } from '@/components/ui/Button'
 import { motion } from 'framer-motion'
 import { panel } from '@/lib/motion'
@@ -9,13 +11,37 @@ import { VaultDoor } from '@/components/VaultDoor'
 import { OtpInput } from '@/components/ui/OtpInput'
 
 export default function LoginPage() {
-  const { login, verifyMfa } = useAuth()
+  const { login, verifyMfa, verifyPasskey, signInWithPasskey } = useAuth()
   const [apiKey, setApiKey] = useState('')
   const [show, setShow] = useState(false)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
-  /** Set once the key is accepted and an authenticator code is outstanding. */
-  const [challenge, setChallenge] = useState<string | null>(null)
+  /** Set once the key is accepted and a second factor is outstanding. */
+  const [pending, setPending] = useState<MfaChallenge | null>(null)
+  const challenge = pending?.challenge ?? null
+  /**
+   * Whether this vault offers passkeys, and this browser can use them. Asked
+   * once: the button is not shown on a vault that would answer 404.
+   */
+  const [passkeysOn, setPasskeysOn] = useState(false)
+  useEffect(() => {
+    if (!passkeysSupported()) return
+    let live = true
+    fetch(api.identity.passkeyAvailable(), { cache: 'no-store' })
+      .then(res => {
+        if (live && res.ok) setPasskeysOn(true)
+      })
+      .catch(() => {
+        // Unreachable API: the key form reports that on submit.
+      })
+    return () => {
+      live = false
+    }
+  }, [])
+  const offersPasskey = Boolean(
+    pending?.methods.includes('passkey') && pending.passkeyOptions && passkeysSupported(),
+  )
+  const offersCode = pending ? pending.methods.includes('totp') : false
   const [code, setCode] = useState('')
   /**
    * Whether the user is entering a recovery code instead of an app code.
@@ -33,11 +59,14 @@ export default function LoginPage() {
     setError('')
     setLoading(true)
     try {
-      const pending = await login(apiKey)
-      if (pending) {
-        // The key was right; the login just is not finished. Move to the code
-        // step rather than reporting anything as an error.
-        setChallenge(pending.challenge)
+      const result = await login(apiKey)
+      if (result) {
+        // The key was right; the login just is not finished. Move to the
+        // second-factor step rather than reporting anything as an error.
+        setPending(result)
+        if (result.methods.includes('passkey') && !result.methods.includes('totp') && !passkeysSupported()) {
+          setError('This key signs in with a passkey, and this browser cannot use passkeys.')
+        }
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Sign-in failed. Check the key and try again.')
@@ -69,7 +98,7 @@ export default function LoginPage() {
         // A challenge is single-use, so a wrong code invalidates it. Send the
         // user back to the key rather than letting them retype into a challenge
         // the server has already discarded.
-        setChallenge(null)
+        setPending(null)
         setCode('')
         setUseRecovery(false)
         setError(
@@ -87,6 +116,43 @@ export default function LoginPage() {
   const handleVerify = (e: React.FormEvent) => {
     e.preventDefault()
     void submitCode(code)
+  }
+
+  /** Answer the login's challenge with a passkey. */
+  const answerWithPasskey = async () => {
+    if (!pending) return
+    setError('')
+    setLoading(true)
+    try {
+      await verifyPasskey(pending)
+    } catch (err) {
+      const message = ceremonyError(err)
+      if (err instanceof DOMException) {
+        // Nothing reached the server: the challenge stands, try again.
+        if (message) setError(message)
+      } else {
+        // The server refused it, which spends the challenge.
+        setPending(null)
+        setCode('')
+        setError(`${message ?? 'That passkey was not accepted.'} Enter your API key again to retry.`)
+      }
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  /** Sign in with a passkey alone. */
+  const passkeySignIn = async () => {
+    setError('')
+    setLoading(true)
+    try {
+      await signInWithPasskey()
+    } catch (err) {
+      const message = ceremonyError(err)
+      if (message) setError(message)
+    } finally {
+      setLoading(false)
+    }
   }
 
   // The key is valid and demands a second factor, but none is enrolled — the
@@ -117,7 +183,9 @@ export default function LoginPage() {
           </h2>
           <p className="text-base text-ink-muted mt-1.5 mb-7 leading-relaxed">
             {challenge
-              ? 'Open your authenticator app and enter the 6-digit number it is showing.'
+              ? offersPasskey
+                ? 'Confirm it is you with your passkey: your fingerprint, face or device PIN.'
+                : 'Open your authenticator app and enter the 6-digit number it is showing.'
               : 'Use the API key your vault operator gave you.'}
           </p>
 
@@ -142,6 +210,25 @@ export default function LoginPage() {
 
           {challenge ? (
             <form onSubmit={handleVerify} className="space-y-4">
+              {offersPasskey && (
+                <Button
+                  type="button"
+                  className="w-full"
+                  size="lg"
+                  loading={loading}
+                  onClick={() => void answerWithPasskey()}
+                  // The one control on this step when the key has no
+                  // authenticator app.
+                  autoFocus={!offersCode}
+                >
+                  <Fingerprint className="w-5 h-5" aria-hidden="true" />
+                  Use your passkey
+                </Button>
+              )}
+              {offersPasskey && offersCode && (
+                <p className="text-center text-sm text-ink-muted">or enter a code instead</p>
+              )}
+              {offersCode && (
               <div>
                 <label
                   htmlFor={useRecovery ? 'recovery-code' : undefined}
@@ -216,13 +303,22 @@ export default function LoginPage() {
                   </p>
                 )}
               </div>
-              <Button type="submit" className="w-full" size="lg" loading={loading}>
+              )}
+              {offersCode && (
+              <Button
+                type="submit"
+                className="w-full"
+                size="lg"
+                variant={offersPasskey ? 'secondary' : 'primary'}
+                loading={loading}
+              >
                 Verify
               </Button>
+              )}
               <button
                 type="button"
                 onClick={() => {
-                  setChallenge(null)
+                  setPending(null)
                   setCode('')
                   setError('')
                 }}
@@ -269,6 +365,26 @@ export default function LoginPage() {
             <Button type="submit" className="w-full" size="lg" loading={loading}>
               Sign in
             </Button>
+            {passkeysOn && (
+              <>
+                <div className="flex items-center gap-3 text-xs text-ink-faint" aria-hidden="true">
+                  <span className="h-px flex-1 bg-line" />
+                  or
+                  <span className="h-px flex-1 bg-line" />
+                </div>
+                <Button
+                  type="button"
+                  variant="secondary"
+                  className="w-full"
+                  size="lg"
+                  disabled={loading}
+                  onClick={() => void passkeySignIn()}
+                >
+                  <Fingerprint className="w-5 h-5" aria-hidden="true" />
+                  Sign in with a passkey
+                </Button>
+              </>
+            )}
           </form>
           )}
     </motion.div>

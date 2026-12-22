@@ -100,6 +100,21 @@ export const api = {
      */
     mfaStatus: () => '/api/identity/v1/auth/mfa/totp/status',
 
+    /** GET — 200 when this vault offers passkeys, 404 when it does not. Public. */
+    passkeyAvailable: () => '/api/identity/v1/auth/passkey',
+    /** POST — start signing in with a passkey alone; no key typed. Public. */
+    passkeySignInStart: () => '/api/identity/v1/auth/passkey/challenge',
+    /** POST `{challenge, credential}` — finish a passkey sign-in. Public. */
+    passkeySignIn: () => '/api/identity/v1/auth/passkey',
+    /** POST `{challenge, credential}` — answer a login's challenge with a passkey. */
+    mfaPasskey: () => '/api/identity/v1/auth/mfa/passkey',
+    /** GET — this session's key's passkeys; POST — finish adding one. */
+    passkeys: () => '/api/identity/v1/auth/passkeys',
+    /** POST — start adding a passkey. Needs a sign-in in the last 5 minutes. */
+    passkeyRegistration: () => '/api/identity/v1/auth/passkeys/registration',
+    /** PATCH `{label}` / DELETE — one of this session's key's passkeys. */
+    passkey: (id: string) => `/api/identity/v1/auth/passkeys/${encodeSegment(id)}`,
+
     /** GET/POST — invitations for a tenant. Requires an administrator. */
     tenantInvitations: (tenantId: string) =>
       `/api/identity/v1/tenants/${encodeSegment(tenantId)}/invitations`,

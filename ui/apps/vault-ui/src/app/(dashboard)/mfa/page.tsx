@@ -7,6 +7,9 @@ import { Card, CardHeader, CardTitle, CardBody } from '@/components/ui/Card'
 import { TwoFactorSetup } from '@/components/TwoFactorSetup'
 import { RecoveryCodeReissue } from '@/components/RecoveryCodeReissue'
 import { MfaStatus, type MfaState } from '@/components/MfaStatus'
+import { PasskeyManager } from '@/components/PasskeyManager'
+import { mutate as swrMutate } from 'swr'
+import { api } from '@/lib/api'
 import { ShieldCheck, Smartphone, LifeBuoy, ExternalLink } from 'lucide-react'
 
 /**
@@ -29,18 +32,23 @@ export default function MfaPage() {
   // credential that is not an API key, so nothing below is gated on it being
   // present, only reordered when it is.
   const [state, setState] = useState<MfaState>()
-  const alreadyOn = state?.confirmed === true
+  const alreadyOn = state?.confirmed === true || (state?.passkeys ?? 0) > 0
 
   return (
     <div className="space-y-6">
       <PageHeader
         title="Multi-factor authentication"
-        description="Add an authenticator app to a key, so the key alone is not enough to sign in"
+        description="Protect a key with a passkey or an authenticator app, so the key alone is not enough to sign in"
       />
 
       {/* First, because the page's first job is to say whether the thing it
           offers has already been done. */}
       <MfaStatus onState={setState} />
+
+      {/* Only where the vault offers them; elsewhere the routes do not exist. */}
+      {state?.passkeys_enabled && (
+        <PasskeyManager onChange={() => void swrMutate(api.identity.mfaStatus())} />
+      )}
 
       {!alreadyOn && (
       <Card>
