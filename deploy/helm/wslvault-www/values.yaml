@@ -28,6 +28,14 @@ opsapi:
   url: https://opsapi.workstation.co.uk
   namespace: wslvault
   secretName: wslvault-www
+# A sidecar in every pod that loads the blog pages this often, so a new post shows without
+# waiting for a visitor (files/blog-refresh.mjs). Pages still cache for 5 minutes.
+blogRefresh:
+  enabled: true
+  intervalSeconds: 60
+  resources:
+    requests: { cpu: 5m, memory: 48Mi }
+    limits: { memory: 128Mi }
 nodeSelector:
   kubernetes.io/arch: amd64
 tolerations: []

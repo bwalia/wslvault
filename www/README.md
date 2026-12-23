@@ -129,7 +129,11 @@ OpsAPI. This site only reads them, from the public endpoint
 sanitised (`src/lib/sanitize.ts`). Interactive blocks (`<div data-opsapi-form>`
 placeholders) become live iframes, but only those OpsAPI lists in `embeds`.
 
-A new post shows up within 5 minutes (ISR), or at once after:
+A new post shows up within about 10 minutes, with no visitor needed. Pages are
+cached for 5 minutes (ISR) and Next only rebuilds one when it is requested, so
+each pod has a `blog-refresh` sidecar that loads every blog page in the sitemap
+once a minute (`deploy/helm/wslvault-www/files/blog-refresh.mjs`). To skip the
+wait on one pod (prod has four, each with its own cache):
 
 ```bash
 curl -X POST https://www.wslvault.org/api/revalidate \

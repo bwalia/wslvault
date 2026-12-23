@@ -67,6 +67,22 @@ spec:
           volumeMounts:
             - { name: tmp, mountPath: /tmp }
             - { name: next-cache, mountPath: /app/.next/cache }
+        {{- if .Values.blogRefresh.enabled }}
+        # Loads the blog pages from the web container above on a timer, so new posts show without
+        # waiting for a visitor. In every pod because the cache is per pod, and prod's edge nodes
+        # can't reach each other's pods (a CronJob would miss some).
+        - name: blog-refresh
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command: [node, --max-old-space-size=48, --input-type=module, -e]
+          args:
+            - {{ .Files.Get "files/blog-refresh.mjs" | quote }}
+          env:
+            - { name: REFRESH_BASE_URL, value: "http://127.0.0.1:{{ .Values.service.targetPort }}" }
+            - { name: REFRESH_INTERVAL_SECONDS, value: {{ .Values.blogRefresh.intervalSeconds | quote }} }
+          securityContext: { allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: { drop: [ALL] } }
+          resources: {{ toYaml .Values.blogRefresh.resources | nindent 12 }}
+        {{- end }}
       volumes:
         - { name: tmp, emptyDir: {} }
         - { name: next-cache, emptyDir: { sizeLimit: 256Mi } }
